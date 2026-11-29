@@ -55,9 +55,13 @@ jobs:
           - { arch: x86, feature: tamper_kill_guard }
           - { arch: x86, feature: tamper_unload_guard }
           - { arch: x86, feature: tamper_jam_sweep }
-          # A special user APC (NtQueueApcThreadEx) cannot be queued from a 32-bit process under
-          # WOW64: the injector reaches no thread, without the guard as well, so nothing is proven.
+          # From a 32-bit process under WOW64 neither a special user APC (NtQueueApcThreadEx) nor a
+          # plain one reaches the JVM's threads: the injector queues, the library never loads, without
+          # the guard as well, so nothing is proven. inject_apc, inject_apc_queue and _all are the
+          # same technique.
           - { arch: x86, feature: inject_apc }
+          - { arch: x86, feature: inject_apc_queue }
+          - { arch: x86, feature: inject_apc_queue_all }
           - { arch: x86, feature: inject_apc_special }
           - { arch: x86, feature: inject_apc_special_all }
     env:
