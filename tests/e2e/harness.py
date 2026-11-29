@@ -1405,6 +1405,13 @@ SCENARIOS = [
         guard="close:foreign_code", marker="TARGET did ffm-quick-limited-handle",
         title="FFM: VirtualAllocEx(RWX) через хэндл своего процесса без права запроса, выход до обхода",
         build=lambda ctx, native, jar: dict(action="ffm-quick-limited-handle")),
+    # Attach from outside (jcmd, VirtualMachine.attach) and agents loaded into the running JVM: the guard
+    # starts the JVM without either, whatever the profile says.
+    _sc(id="attach_disabled", kind="attack", module="jvm_agents", os=ALL, guard="neutralize",
+        marker="TARGET attach possible",
+        proof=[r"TARGET flags DisableAttachMechanism=true EnableDynamicAgentLoading=false"],
+        title="JVM открыта для attach (jcmd) и для агентов, загружаемых во время работы",
+        build=lambda ctx, native, jar: dict(action="attach-flags", iters=2)),
     # Input posted to the game's window by another program (a background clicker): no real key or button
     # down behind it — dropped, with the WM_CHAR the game's TranslateMessage made of the key.
     _sc(id="posted_input", kind="attack", module="input_source", os=WIN, needs_ffm=True, ingame=True,

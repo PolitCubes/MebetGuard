@@ -335,13 +335,18 @@ int run_jvm(Context& ctx) {
     // its 8.3 form, in turn, made the JVM map the agent once more under another name, and the load
     // gate refused that mapping (210). A guard folder "D:\Игры" on a Western-European Windows, or
     // one named "a=b", never started.
+    static std::string version = read_java_version(ctx.java_home);
     std::vector<std::string> argv = ctx.argv;
-    argv.insert(argv.begin() + (argv.empty() ? 0 : 1), "-agentpath:" + win::to_ansi(win::file_name_of(ctx.agent_path), nullptr));
+    const auto at = argv.begin() + (argv.empty() ? 0 : 1);
+    // Then the guard's own options (no attach, no agent loaded later): before the profile's, which the
+    // allowlist has already judged — none of them may turn attach back on (attach_enabling closes).
+    std::vector<std::string> ours{"-agentpath:" + win::to_ansi(win::file_name_of(ctx.agent_path), nullptr)};
+    for (auto& o : jvmargs::guard_options(version)) ours.push_back(std::move(o));
+    argv.insert(at, ours.begin(), ours.end());
     std::vector<char*> raw;
     raw.reserve(argv.size() + 1);
     for (auto& a : argv) raw.push_back(&a[0]);
     raw.push_back(nullptr);
-    static std::string version = read_java_version(ctx.java_home);
     if (version.empty()) version = "unknown";
     // ТЗ §4 step 10: JLI_Launch(appargc, appargv, 0, NULL, 0, NULL, …) as javaw does.
     return g_jli.launch(static_cast<int>(argv.size()), raw.data(), 0, nullptr, 0, nullptr, version.c_str(),
