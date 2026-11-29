@@ -200,11 +200,14 @@ public class MebetTarget {
         }
     }
 
-    private static String unreadableModule(String src) throws Exception {
-        java.nio.file.Path dir = Paths.get("unreadable-" + ProcessHandle.current().pid()).toAbsolutePath();
+    private static String unreadableModule(String name) throws Exception {
+        // Inside the game's Java (a copy in a folder its user writes into, as the client's is): a JDK
+        // library's publisher is trusted there only.
+        java.nio.file.Path bin = Paths.get(System.getProperty("java.home"), "bin");
+        java.nio.file.Path dir = bin.resolve("unreadable-" + ProcessHandle.current().pid());
         Files.createDirectories(dir);
-        java.nio.file.Path dll = dir.resolve(Paths.get(src).getFileName());
-        Files.copy(Paths.get(src), dll, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        java.nio.file.Path dll = dir.resolve(name);
+        Files.copy(bin.resolve(name), dll, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         System.load(dll.toString());
         icacls(dll, "/deny", "*S-1-1-0:(R)");
         try {

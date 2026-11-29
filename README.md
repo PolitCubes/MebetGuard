@@ -49,7 +49,7 @@ JVM вместо `javaw.exe`, **одна библиотека-агент** ра�
 
 **Во время игры (Windows)**
 - каждая DLL проверяется один раз, в момент загрузки, в потоке, который её грузит
-  (хук `NtCreateSection`): компонент Windows, наша Java (BellSoft), натив игры по SHA-256,
+  (хук `NtCreateSection`): компонент Windows, наша Java (подпись BellSoft — только в папке Java игры), натив игры по SHA-256,
   доверенный издатель (CN + O + класс корня), WHQL-драйвер видеокарты — иначе отказ в
   загрузке и закрытие; подпись Microsoft действует только в Windows, Program Files,
   `ProgramData\Microsoft`, OneDrive (и C-рантайм в `JAVA_HOME\bin`); движки чужого кода —
