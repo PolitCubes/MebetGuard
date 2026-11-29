@@ -1702,6 +1702,13 @@ SCENARIOS = [
         guard="close:foreign_code", marker="TARGET did ffm-bridge-alloc",
         title="FFM: VirtualAlloc(RWX) через user32 CallWindowProcW (первый кадр — модуль ОС) + шелл-код",
         build=lambda ctx, native, jar: dict(action="ffm-bridge-alloc")),
+    # Executable memory from before the guard (an antivirus's trampoline; a test build's wrapper leaves
+    # one): let be by the start-up scan, but no origin — a thread started there is closed.
+    _sc(id="preexisting_thread_start", kind="attack", module="foreign_threads", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:foreign_thread", marker="TARGET did ffm-preexisting-thread",
+        proof=[r"TARGET preexisting memory at 0x[0-9a-f]+"],
+        title="Поток, стартующий в исполняемой памяти, бывшей до стража (трамплин-переход в kernel32)",
+        build=lambda ctx, native, jar: dict(action="ffm-preexisting-thread", extra_env={"MEBET_TEST_PREEXISTING": "1"})),
     # The JVM's code cache is no origin (it is RWX, Java writes into it): a thread started at an FFM upcall
     # stub, a native method bound to one — the stub stands for any code a mod wrote there.
     _sc(id="jit_thread_start", kind="attack", module="foreign_threads", os=WIN, needs_ffm=True, ingame=True,

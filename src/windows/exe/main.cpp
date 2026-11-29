@@ -344,6 +344,41 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         reinterpret_cast<void*>(GetProcAddress(module, mebet::kAgentEntryName)));
     if (!entry) fail(Reason::agent_integrity, agent);
 
+#if defined(_M_X64) || defined(_M_IX86) || defined(_M_ARM64)
+    // Test builds: MEBET_TEST_PREEXISTING=1 leaves executable memory here, before the agent and its hooks,
+    // shaped as an antivirus's trampoline (a jump to kernel32!Sleep) — what the start-up scan lets be as
+    // "preexisting". Its address goes into the environment for the game (e2e preexisting_thread_start).
+    if (mebet::config::kTestBuild) {
+        wchar_t on[4];
+        if (GetEnvironmentVariableW(L"MEBET_TEST_PREEXISTING", on, 4) > 0) {
+            auto* p = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+            const auto target = reinterpret_cast<std::uintptr_t>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "Sleep"));
+            if (p && target) {
+#if defined(_M_X64)
+                const unsigned char jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]
+                std::memcpy(p, jmp, 6);
+                std::memcpy(p + 6, &target, 8);
+#elif defined(_M_IX86)
+                const auto slot = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p) + 6);
+                p[0] = 0xFF;
+                p[1] = 0x25;  // jmp [abs32]
+                std::memcpy(p + 2, &slot, 4);
+                const auto t32 = static_cast<std::uint32_t>(target);
+                std::memcpy(p + 6, &t32, 4);
+#else
+                const std::uint32_t code[2] = {0x58000050u, 0xD61F0200u};  // ldr x16, #8 ; br x16
+                std::memcpy(p, code, 8);
+                std::memcpy(p + 8, &target, 8);
+#endif
+                FlushInstructionCache(GetCurrentProcess(), p, 16);
+                wchar_t at[32];
+                swprintf(at, 32, L"%llx", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(p)));
+                SetEnvironmentVariableW(L"MEBET_TEST_PREEXISTING_AT", at);
+            }
+        }
+    }
+#endif
+
     static std::string exe_utf8 = utf8(exe);
     boot.exe_path = exe_utf8.c_str();
 

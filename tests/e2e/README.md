@@ -196,6 +196,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `hook_self_check` | FFM: страница ntdll с хуками стража сделана записываемой (`PAGE_READWRITE`) | закрыть | 219 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | FFM: `VirtualAlloc(RWX)` через user32 `CallWindowProcW` (первый кадр — модуль ОС) | закрыть | 215 | ✅ (Windows x64/arm64) |
 | `foreign_threads` | FFM: поток, стартующий в заглушке upcall (кэш кода JVM) | закрыть, поток не доходит до старта | 213 | ✅ (Windows x64/arm64) |
+| `foreign_threads` | поток в исполняемой памяти, бывшей до стража (трамплин, тестовая сборка) | закрыть | 213 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | FFM + JNI: `RegisterNatives` перепривязывает `Runtime.gc` к коду в кэше кода JVM | отказ в привязке, закрыть | 215 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | FFM из Java: `VirtualAlloc(RW)` → `VirtualProtect(RX)` + шелл-код | закрыть | 215 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | убить потоки посреди хука (M-07), затем чужая программа (админ с SeDebugPrivilege) пишет исполняемый код в игру мимо всех хуков | обход памяти → закрыть | 215 | ✅ (Windows x64/arm64) |

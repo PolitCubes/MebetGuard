@@ -356,6 +356,7 @@ const char* trust_name(Trust t) {
         case Trust::hash: return "hash";
         case Trust::self: return "self";
         case Trust::exe: return "exe";
+        case Trust::preexisting: return "preexisting";
     }
     return "unknown";
 }

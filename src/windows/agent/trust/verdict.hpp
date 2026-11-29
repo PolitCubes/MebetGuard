@@ -20,6 +20,10 @@ enum class Trust : unsigned char {
     hash,       // game / mod native library, by SHA-256
     self,       // the agent itself
     exe,        // the wrapper executable (the process image)
+    // Executable memory the start-up scan found, made before the guard's hooks (an antivirus's
+    // trampolines): let be, as its jumps lead into allowed modules, but no origin — no thread starts
+    // there, no request for executable memory is its, nothing jumps there honestly.
+    preexisting,
 };
 
 const char* trust_name(Trust t);
