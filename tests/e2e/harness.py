@@ -1420,6 +1420,15 @@ SCENARIOS = [
                r"|shown and (dismissed|closed from another thread) after"],
         build=lambda ctx, native, jar: dict()),
 
+    # A hypervisor under Windows that is neither Microsoft's nor a known VM (a test build stands its vendor
+    # in for CPUID): closed at start. Microsoft's on a PC (Hyper-V, Memory Integrity) is no VM at all.
+    _sc(id="unknown_hypervisor", kind="attack", module="virtual_machine", os=WIN, guard="close:virtual_machine",
+        title="Гипервизор с неизвестным вендором (подмена CPUID в тестовой сборке)", marker="TARGET up pid=",
+        build=lambda ctx, native, jar: dict(extra_env={"MEBET_TEST_HYPERVISOR": "StealthHvX86"})),
+    _sc(id="microsoft_hypervisor", kind="legit", module="virtual_machine", os=WIN, guard="allow",
+        title="Гипервизор Microsoft (Hyper-V / Целостность памяти) без признаков ВМ", marker="TARGET up pid=",
+        build=lambda ctx, native, jar: dict(extra_env={"MEBET_TEST_HYPERVISOR": "Microsoft Hv"})),
+
     # ---- attacks: inside the running game --------------------------------------------------------
     _sc(id="module_trust_load", kind="attack", module="module_trust", os=WIN, needs_native=True, ingame=True,
         guard="close:untrusted_module", title="System.load неподписанной нативной библиотеки",

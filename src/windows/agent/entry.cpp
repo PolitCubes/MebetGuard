@@ -218,7 +218,7 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     // 4. Developer mode and virtual machine — before the start (ТЗ §8). Off only in the
     //    unsigned devtest build, so its layers can be tested on a dev-mode CI runner.
     if (config::enabled(config::Module::dev_mode)) env::check_dev_mode();
-    if (config::enabled(config::Module::virtual_machine)) env::check_virtual_machine();
+    if (config::enabled(config::Module::virtual_machine) || env::vm_test_requested()) env::check_virtual_machine();
     env::tag_kernel_state();
 
     // Start-up self-check: modules, memory and threads that got in before us (ТЗ §5).
