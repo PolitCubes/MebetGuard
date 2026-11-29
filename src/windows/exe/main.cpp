@@ -169,6 +169,13 @@ HANDLE inheritable(DWORD which) {
     si.StartupInfo.hStdError = std_err;
     si.lpAttributeList = have_list ? attrs : nullptr;
 
+    // Created with the game's own DACLs: its process and main thread never have the default one, in which
+    // a program of the user's could open them during the moments the game is still suspended here.
+    static mebet::win::GameSecurity sec;
+    const bool secured = mebet::win::game_security(sec);
+    SECURITY_ATTRIBUTES pa{sizeof(pa), secured ? &sec.process : nullptr, FALSE};
+    SECURITY_ATTRIBUTES ta{sizeof(ta), secured ? &sec.thread : nullptr, FALSE};
+
     // The same command line, the same folder, the same environment (with the stage set).
     const wchar_t* cl = GetCommandLineW();
     std::wstring cmd(cl ? cl : L"");
@@ -177,7 +184,8 @@ HANDLE inheritable(DWORD which) {
     const DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | (have_list ? EXTENDED_STARTUPINFO_PRESENT : 0);
     // Inheriting is on whenever there are standard handles: restricted to them by the list, and without
     // a list only inheritable handles go — the copies made above and what the launcher itself passed on.
-    const BOOL started = CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, count != 0 ? TRUE : FALSE, flags,
+    // The handles CreateProcess returns have every right whatever the DACL: the job and the wait below work.
+    const BOOL started = CreateProcessW(exe.c_str(), &cmd[0], &pa, &ta, count != 0 ? TRUE : FALSE, flags,
                                         nullptr, nullptr, &si.StartupInfo, &pi);
     const DWORD error = GetLastError();
     if (have_list) DeleteProcThreadAttributeList(attrs);

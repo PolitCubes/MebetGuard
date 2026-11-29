@@ -205,6 +205,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `debugger` | юзермод-отладчик | закрыть | 218 | ⬜ |
 | `input_source` | синтетический ввод `SendInput` | отбросить + отчёт | — | ⬜ (Windows) |
 | `process_dacl` | чужая программа: `OpenProcess` на запись памяти и создание потоков | DACL не пускает | — | ✅ (Windows) |
+| `process_dacl` | программа пользователя открывает главный поток игры в первые мгновения (`THREAD_SET_CONTEXT`) | DACL не пускает | — | ✅ (Windows) |
 | `foreign_handles` | родитель игры (лаунчер) читает её память хэндлом от `CreateProcess` | нейтрализовать: хэндл родителя — на первую стадию | — | ✅ (Windows) |
 | `foreign_handles` | своя программа запускает игру мимо первой стадии и держит хэндл от `CreateProcess` | закрыть до JVM | 227 | ✅ (Windows) |
 | `foreign_handles` | программа администратора держит поток игры с `THREAD_SET_CONTEXT` | закрыть | 227 | ⬜ (Windows, админ: только CI) |

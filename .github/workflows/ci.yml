@@ -194,7 +194,7 @@ jobs:
     uses: ./.github/workflows/e2e-windows.yml
     with:
       features: >-
-        ["process_dacl_open", "process_dacl_read", "inject_remote_thread", "inject_apc", "inject_apc_queue",
+        ["process_dacl_open", "process_dacl_read", "process_dacl_main_thread", "inject_remote_thread", "inject_apc", "inject_apc_queue",
          "inject_apc_queue_all", "inject_apc_special", "inject_apc_special_all", "inject_exec_thread",
          "inject_thread_hijack", "inject_manual_map", "inject_manual_run", "foreign_handle_hold",
          "foreign_handles_parent", "foreign_handles_direct", "foreign_handles_thread", "foreign_handles_code_host"]

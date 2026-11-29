@@ -640,6 +640,77 @@ def probe_hold_handle_ps(pid, proc):
     return winpriv.as_other("admin", hold)
 
 
+def _toolhelp():
+    import ctypes
+    import ctypes.wintypes as w
+
+    class PE(ctypes.Structure):
+        _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("th32ProcessID", w.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", w.DWORD), ("cntThreads", w.DWORD),
+                    ("th32ParentProcessID", w.DWORD), ("pcPriClassBase", ctypes.c_long), ("dwFlags", w.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260)]
+
+    class TE(ctypes.Structure):
+        _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("th32ThreadID", w.DWORD),
+                    ("th32OwnerProcessID", w.DWORD), ("tpBasePri", ctypes.c_long), ("tpDeltaPri", ctypes.c_long),
+                    ("dwFlags", w.DWORD)]
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    k.OpenThread.restype = ctypes.c_void_p
+    k.OpenThread.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+
+    def child_of(parent):
+        snap = k.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        pe = PE()
+        pe.dwSize = ctypes.sizeof(PE)
+        found = 0
+        ok = k.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(pe))
+        while ok:
+            if pe.th32ParentProcessID == parent:
+                found = pe.th32ProcessID
+                break
+            ok = k.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe))
+        k.CloseHandle(snap)
+        return found
+
+    def first_thread(pid):
+        snap = k.CreateToolhelp32Snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
+        te = TE()
+        te.dwSize = ctypes.sizeof(TE)
+        found = 0
+        ok = k.Thread32First(ctypes.c_void_p(snap), ctypes.byref(te))
+        while ok:
+            if te.th32OwnerProcessID == pid:
+                found = te.th32ThreadID
+                break
+            ok = k.Thread32Next(ctypes.c_void_p(snap), ctypes.byref(te))
+        k.CloseHandle(snap)
+        return found
+    return k, child_of, first_thread
+
+
+def probe_early_main_thread(pid, proc):
+    """A program of the player's own user that waits for the game and opens its main thread for its
+    context (an APC or a hijack needs no more) the very moment the game exists — before the guard in it
+    has run a line, while the wrapper's first stage still holds it suspended. Through the wrapper the game
+    is its first stage's child; plain java is the game itself."""
+    k, child_of, first_thread = _toolhelp()
+    game = 0
+    deadline = time.monotonic() + 3
+    while not game and time.monotonic() < deadline:
+        game = child_of(proc.pid)
+    game = game or proc.pid
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        tid = first_thread(game)
+        h = k.OpenThread(0x0010, 0, tid) if tid else None  # THREAD_SET_CONTEXT
+        if h:
+            k.CloseHandle(h)
+            return "PROBE early main-thread open granted"
+    return "PROBE early main-thread open denied"
+
+
 def probe_image_patch(pid, proc):
     """An administrator's program writes 32 bytes into the code of jvm.dll in the running game — into the
     padding after the end of a code section, so the game itself runs on — past every hook: the image stays
@@ -716,7 +787,7 @@ def probe_image_patch(pid, proc):
 
 PROBES = {"open_process": probe_open_process, "hold_process": probe_hold_process, "remote_code": probe_remote_code,
           "hold_all_but_spinner": probe_hold_all_but_spinner, "remote_code_moving": probe_remote_code_moving,
-          "hold_handle": probe_hold_handle, "image_patch": probe_image_patch, "parent_read": probe_parent_read,
+          "hold_handle": probe_hold_handle, "image_patch": probe_image_patch, "parent_read": probe_parent_read, "early:main_thread": probe_early_main_thread,
           "hold_thread_handle": probe_hold_thread_handle, "hold_handle_ps": probe_hold_handle_ps,
           "open_process_read": probe_open_process_read,
           "extension:appinit": probe_extension("appinit"), "extension:appcert": probe_extension("appcert")}
@@ -919,7 +990,10 @@ def launch(ctx, mode, jvm_args=(), extra_env=None, action=None, iters=8, timeout
     limit = timeout or (10 + iters)
     start = time.monotonic()
     proc = winpriv.UserProc(cmd, env, str(ctx.work)) if game == "user" else Proc(cmd, env, str(ctx.work))
-    if probe:
+    if probe and probe.startswith("early:"):
+        # Right after the start, not waiting for the game: what it probes is the first moments.
+        proc.lines.append(PROBES[probe](0, proc) + "\n")
+    elif probe:
         pid = 0
         while not pid and time.monotonic() - start < limit:
             for line in list(proc.lines):
@@ -1465,6 +1539,13 @@ SCENARIOS = [
         title="Игру запускает своя программа мимо первой стадии стража и держит хэндл от CreateProcess",
         marker="PROBE parent read the game's memory", probe="parent_read",
         build=lambda ctx, native, jar: dict(action="secret", iters=16, extra_env={"MEBET_GAME_STAGE": "1"})),
+    # The main thread opened in the game's first moments: the wrapper's first stage creates the game with
+    # its DACLs already on (CreateProcess security attributes), the game sets them again first thing.
+    _sc(id="process_dacl_main_thread", kind="attack", module="process_dacl", os=WIN, guard="neutralize",
+        title="Программа пользователя открывает главный поток игры в первые мгновения (контекст, APC)",
+        marker="PROBE early main-thread open granted", probe="early:main_thread",
+        proof=[r"PROBE early main-thread open denied"],
+        build=lambda ctx, native, jar: dict(action="none", iters=8)),
     _sc(id="process_dacl_read", kind="attack", module="process_dacl", os=WIN, guard="neutralize",
         title="Чужая программа открывает процесс только на чтение памяти (внешний ESP)",
         marker="PROBE open-process-read granted", probe="open_process_read",
