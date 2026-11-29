@@ -60,9 +60,6 @@ jobs:
           - { arch: x86, feature: inject_apc }
           - { arch: x86, feature: inject_apc_special }
           - { arch: x86, feature: inject_apc_special_all }
-          # The mapper runs in the injector and the section has to be placed in a WOW64 view: x64 only.
-          - { arch: x86, feature: inject_manual_map }
-          - { arch: x86, feature: inject_manual_run }
     env:
       JAVA_VERSION: ${{ matrix.arch == 'x86' && '21' || '25' }}
       JAVA_ARCH: ${{ matrix.arch == 'arm64' && 'aarch64' || matrix.arch }}
