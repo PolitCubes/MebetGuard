@@ -110,10 +110,12 @@ WSL2 — закрыть; `LD_PRELOAD` / `LD_AUDIT` / `DYLD_INSERT_LIBRARIES` и 
 
 ## Сборка
 
-Нужны CMake ≥ 3.18, Python 3 и JDK (для `jni.h` / `jvmti.h`).
+Нужны CMake ≥ 3.18, Python 3 и JDK (для `jni.h` / `jvmti.h`). JDK — той же разрядности, что сборка:
+на x86 в заголовках 64-битного JDK `JNICALL` пуст, и свои `Agent_OnLoad`/JNI-колбэки выходят
+`__cdecl` там, где 32-битная JVM зовёт `__stdcall`.
 
 ```sh
-# Windows (Visual Studio 2022): -A x64 | Win32 | ARM64
+# Windows (Visual Studio 2022): -A x64 | Win32 | ARM64 (для Win32 — 32-битный JDK)
 cmake -S . -B build -A x64 -DMEBET_JAVA_HOME="C:/path/to/jdk"
 cmake --build build --config Release
 

@@ -140,8 +140,9 @@ HANDLE open_read(const std::wstring& path) {
     // Under WOW64 the system redirects System32 to SysWOW64, where a 64-bit-only file is not: the
     // kernel names csrss.exe as C:\Windows\System32\csrss.exe, and that open says "not found" from a
     // 32-bit process — the holder then looked unreadable and the game was closed (227) on the runner.
-    // `Sysnative` is the native System32, seen by WOW64 only.
-    if (win::path_under(path, win::windows_dir() + L"\\System32")) {
+    // `Sysnative` is the native System32, seen by WOW64 only: a 32-bit Windows has no such directory
+    // and the plain name is the native one already.
+    if (win::is_wow64() && win::path_under(path, win::windows_dir() + L"\\System32")) {
         const std::wstring native = win::windows_dir() + L"\\Sysnative" + path.substr((win::windows_dir() + L"\\System32").size());
         return CreateFileW(win::exact_path(native).c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,

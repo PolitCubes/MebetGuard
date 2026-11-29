@@ -152,19 +152,15 @@ bool image_header(std::uintptr_t base, USHORT* machine, DWORD* size) {
 // any of our code runs: the native ntdll and the WOW64 layer (wow64*.dll; xtajit.dll on ARM64).
 // The 32-bit loader list does not have them, so they looked like images mapped around the
 // loader and the x86 build closed itself (hidden_image, 214) on every 64-bit Windows. Accept
-// exactly those: the OS's native machine type, a WOW64-layer name, mapped from the native
-// System32 (the kernel reports the real path) and Microsoft-signed, checked through Sysnative
-// because a 32-bit process opening System32 is redirected to SysWOW64.
+// exactly those: the OS's native machine type, a WOW64-layer name and Microsoft-signed. The
+// judgement path is the kernel's own name under System32, which `open_read` opens through
+// Sysnative under WOW64.
 bool wow64_layer_image(std::uintptr_t base) {
     static const USHORT native = win::wow64_native_machine();
     if (native == IMAGE_FILE_MACHINE_UNKNOWN) return false;
     USHORT machine = 0;
     DWORD size = 0;
     if (!image_header(base, &machine, &size) || machine != native || size == 0) return false;
-    // The header is only a hint: the range recorded is what the kernel has mapped, and a header
-    // that disagrees with it was rewritten.
-    const std::size_t extent = win::image_extent(base);
-    if (!extent || ((static_cast<std::size_t>(size) + 0xFFF) & ~static_cast<std::size_t>(0xFFF)) != extent) return false;
     const std::wstring path = win::mapped_file_name(reinterpret_cast<void*>(base));
     const std::wstring name = win::file_name_of(path);
     static const wchar_t* const kLayer[] = {L"ntdll.dll",    L"wow64.dll",    L"wow64base.dll", L"wow64con.dll",
@@ -172,7 +168,14 @@ bool wow64_layer_image(std::uintptr_t base) {
     bool layer = false;
     for (const wchar_t* k : kLayer) layer = layer || iequals_ascii(name, k);
     if (!layer || !win::same_path(path, win::windows_dir() + L"\\System32\\" + name)) return false;
-    const trust::Decision d = trust::decide_path(win::windows_dir() + L"\\Sysnative\\" + name);
+    // The header is only a hint and may be smaller than what is mapped (an image grown by pages —
+    // wow64cpu.dll maps 0xF000 for a 0xA000 SizeOfImage): the mapped range must cover the image.
+    const std::size_t extent = win::image_extent(base);
+    if (!extent || extent < static_cast<std::size_t>(size) || extent > static_cast<std::size_t>(size) + 0x10000)
+        return false;
+    // The file sits in the native System32, which a 32-bit open redirects away from — `open_read`
+    // knows `Sysnative`. It must be the OS's own, signed file.
+    const trust::Decision d = trust::decide_path(win::windows_dir() + L"\\System32\\" + name);
     if (!d.verdict.allowed || d.verdict.trust != trust::Trust::os) return false;
     modules::add(base, extent, trust::Trust::os, path);
     return true;
@@ -449,8 +452,12 @@ void sweep_memory(SweepMode mode) {
     std::uintptr_t last_image_base = 0;
     while (addr < max && !guard::closing()) {
         const std::uint64_t forgotten_before = exec::forget_generation();  // before the look (exec::forgotten_since)
+        // WOW64's system calls throw (not return 0) for the last unmapped page before the 2 GB line: no
+        // address from there on can be asked.
+        if (addr >= 0x7FFF0000u) break;
         MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi))) break;
+        const BOOL vq = VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi));
+        if (!vq) break;
         const auto base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
         const std::uintptr_t next = base + mbi.RegionSize;
         if (next <= addr) break;
@@ -479,8 +486,8 @@ void sweep_memory(SweepMode mode) {
             }
             if (!config::enabled(config::Module::hidden_images)) continue;
             if (modules::pending_within(alloc, pending_max_ms())) continue;  // its file is being judged
+            if (wow64_layer_image(alloc)) continue;
             if (loader_knows(alloc)) {
-                // Loaded past the hooks (a direct system call, another process): judge the file now.
                 const std::wstring path = win::mapped_file_name(reinterpret_cast<void*>(alloc));
                 const trust::Decision d = trust::decide_path(path);
                 if (d.verdict.allowed) {
@@ -505,7 +512,6 @@ void sweep_memory(SweepMode mode) {
                 }
                 continue;
             }
-            if (wow64_layer_image(alloc)) continue;  // the system's own WOW64 images (M-01)
             const std::wstring found = win::mapped_file_name(reinterpret_cast<void*>(alloc));
             {
                 // Neither recorded nor listed (at start-up as well: other threads load meanwhile). A

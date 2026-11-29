@@ -9,8 +9,13 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $b = "build/$Dir-$Kind"
+# The headers must be the target arch's own: a 64-bit JDK's jni.h on an x86 build declares JNICALL
+# empty, and then every JNI/JVMTI callback (Agent_OnLoad included) is __cdecl where the 32-bit JVM
+# calls __stdcall — the process dies in the VM before it starts. setup-java puts this job's own JDK
+# in JAVA_HOME.
+if (-not $env:JAVA_HOME) { throw "JAVA_HOME is not set (setup-java must run before the build)" }
 # Quote the -D args: PowerShell does not expand $Kind in a bare token that starts with '-'.
-cmake -S . -B $b -G "Visual Studio 17 2022" -A $Platform "-DMEBET_BUILD_KIND=$Kind" "-DMEBET_JAVA_HOME=$env:JAVA_HOME_21_X64"
+cmake -S . -B $b -G "Visual Studio 17 2022" -A $Platform "-DMEBET_BUILD_KIND=$Kind" "-DMEBET_JAVA_HOME=$env:JAVA_HOME"
 if ($LASTEXITCODE) { throw "configure failed" }
 cmake --build $b --config Release --parallel
 if ($LASTEXITCODE) { throw "build failed" }

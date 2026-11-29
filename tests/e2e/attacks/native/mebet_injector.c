@@ -661,7 +661,8 @@ static int rva_to_off(const IMAGE_NT_HEADERS *nt, DWORD size, DWORD rva, DWORD s
     return 0;
 }
 
-/* The export's RVA: the same number in the file's tables and in a view the kernel maps from them. */
+/* The export's RVA: the same number in the file's tables and in a view the kernel maps from them.
+ * A 32-bit __stdcall export is decorated in the table ("_Name@4"): the arguments are matched too. */
 static int export_offset(const BYTE *img, DWORD size, const char *want, DWORD *out) {
     const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)img;
     if (size < sizeof(*dos) || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return 0;
@@ -686,7 +687,12 @@ static int export_offset(const BYTE *img, DWORD size, const char *want, DWORD *o
         if (!rva_to_off(nt, size, names[i], 1, &name_off)) continue;
         DWORD end = name_off;
         while (end < size && img[end]) ++end;
-        if (end >= size || strcmp((const char *)img + name_off, want) != 0) continue;
+        if (end >= size) continue;
+        const char *got = (const char *)img + name_off;
+        if (got[0] == '_') ++got;  /* a 32-bit __stdcall export: "_Name@4" */
+        if (strncmp(got, want, strlen(want)) != 0) continue;
+        const char *at = got + strlen(want);
+        if (*at != '\0' && *at != '@') continue;
         *out = fns[ords[i]];
         return 1;
     }
@@ -767,12 +773,14 @@ static int load_and_run(DWORD pid, const wchar_t *dll) {
 /* Every call is made from here, on the target's handle: no code of the injector runs inside the
  * target, so nothing of its imports means anything there. The kernel maps the image from the file
  * and the marker export is called on a thread. Nothing of the loader runs: no module list entry, no
- * load notification. x64 only — an x86 image is mapped by WOW64 in another address space. */
+ * load notification. Under WOW64 the same works for a 32-bit target (both sides are the WOW64
+ * process's 32-bit address space); on native 32-bit Windows the kernel still maps an x86 image the
+ * same way, so the technique itself needs no x64 host. */
 static int manual_map(DWORD pid, const wchar_t *dll) {
-#if !defined(_M_X64) && !defined(__x86_64__)
+#if !defined(_M_X64) && !defined(__x86_64__) && !defined(_M_IX86) && !defined(__i386__)
     (void)pid;
     (void)dll;
-    printf("INJECTOR manual-map skipped (x64 only)\n");
+    printf("INJECTOR manual-map skipped (no x64/x86 host)\n");
     return 3;
 #else
     static const ACCESS_MASK section_all = 0x000F001F; /* SECTION_ALL_ACCESS */

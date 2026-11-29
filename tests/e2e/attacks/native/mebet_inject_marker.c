@@ -52,15 +52,20 @@ static int name_is(const Unic *u, const char *want) {
 
 /* kernel32.dll's base, from the loader's in-memory list (this process here). */
 static BYTE *kernel32_base(void) {
-#if defined(_M_X64) || defined(__x86_64__)
-    const BYTE *teb = (const BYTE *)__readgsqword(0x30);
-#elif defined(_M_IX86) || defined(__i386__)
-    const BYTE *teb = (const BYTE *)__readfsdword(0x18);
+    /* The PEB is at TEB+0x30 on x86 and TEB+0x60 on x64/ARM64, and the Ldr after it at +0x0C and
+     * +0x18: reading an x64 offset in a 32-bit process walks off the TEB and faults. */
+    const BYTE *peb;
+    const PebLdrData *ldr;
+#if defined(_M_IX86) || defined(__i386__)
+    peb = *(const BYTE *const *)((const BYTE *)__readfsdword(0x18) + 0x30);
+    ldr = *(const PebLdrData *const *)(peb + 0x0C);
 #elif defined(_M_ARM64) || defined(__aarch64__)
-    const BYTE *teb = (const BYTE *)__getReg(18);
+    peb = *(const BYTE *const *)((const BYTE *)__getReg(18) + 0x60);
+    ldr = *(const PebLdrData *const *)(peb + 0x18);
+#else
+    peb = *(const BYTE *const *)((const BYTE *)__readgsqword(0x30) + 0x60);
+    ldr = *(const PebLdrData *const *)(peb + 0x18);
 #endif
-    const BYTE *peb = *(const BYTE *const *)(teb + 0x60);
-    const PebLdrData *ldr = *(const PebLdrData *const *)(peb + 0x18);
     for (const LIST_ENTRY *e = ldr->InMemoryOrder.Flink; e != &ldr->InMemoryOrder; e = e->Flink) {
         /* InMemoryOrderLinks is the second field of the entry: back off two pointers to its start. */
         const LdrEntry *m = (const LdrEntry *)((const BYTE *)e - 2 * sizeof(void *));

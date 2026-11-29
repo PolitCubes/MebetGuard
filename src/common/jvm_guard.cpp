@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -205,6 +206,10 @@ using namespace mebet;
 
 // The wrapper adds -agentpath:<this library>; the JVM finds the already loaded library
 // and calls this function (ТЗ §4 step 9).
+// JNICALL matters: on 32-bit Windows it is __stdcall, and the JVM calls the agent entry __stdcall.
+// Get it wrong (a 64-bit JDK's jni.h on an x86 build: JNICALL empty there) and the callee leaves
+// the stack in __cdecl shape — the JVM's own compiler-cleaned frame is off by 4 bytes, its saved
+// registers come back zeroed and it dies in JNI_CreateJavaVM just after this returns.
 extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char*, void*) {
     if (jvm::g_started.exchange(true)) return JNI_OK;  // loaded twice through an old -agentlib
     jvmtiEnv* jvmti = nullptr;
