@@ -438,7 +438,13 @@ DWORD WINAPI watchdog_main(void*) {
         // of the close.
         if (closing && (dead || frozen)) end_pending_close("worker thread stopped during the close");
         if (dead) on_stall("worker thread ended", true);
-        if (frozen) on_stall("worker thread suspended", true);
+        // Suspended is not yet stopped: the whole game is suspended the same way (a task manager,
+        // a dump tool) and every thread counts as one, the guard's included. Only when the game's
+        // own threads stand too is the worker stopped on its own. The hooks already ask this,
+        // here the trigger was a bare 0.75 s of a suspended worker — a run of the hold with the
+        // worker suspended a moment longer than the rest closed an honest game (whole_game_held
+        // on a Windows ARM64 runner).
+        if (frozen && !process_held(w, g_watchdog.load(std::memory_order_relaxed))) on_stall("worker thread suspended", true);
         if (guard::close_running()) {
             // The close itself has started. The worker does not beat while the reason window is
             // open, so its silence says nothing now; the close has a time limit instead. It used

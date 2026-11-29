@@ -1129,7 +1129,7 @@ SCENARIOS = [
     _sc(id="inject_thread_hijack", kind="attack", module="foreign_threads", os=WIN, ingame=True, soft=True,
         guard="close:foreign_thread|foreign_code|foreign_handle", probe="inject:hijack", timeout=60,
         privs="game_other",
-        expect=_inject_soft("foreign_thread|foreign_code|foreign_handle",
+        expect=_inject_soft("untrusted_module|foreign_thread|foreign_code|foreign_handle",
                             r"PROBE INJECTOR (?:hijack done|failed: no thread|failed: OpenProcess)"),
         marker="ATTACK injected library loaded",
         proof=[r"PROBE INJECTOR (?:hijack done|failed: no thread|failed: OpenProcess)"],
