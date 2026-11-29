@@ -733,18 +733,28 @@ static DWORD module_base(HANDLE proc, const wchar_t *dll) {
 
 /* ---- 5. load, then start the library's export off any loader ----------------------------------- */
 
+/* The module base from the loader call itself: LoadLibraryW's exit code is the HMODULE (a module
+ * handle is its base in this process). Asking EnumProcessModules instead loses the race with the
+ * guard's close — it answers ERROR_PARTIAL_COPY once the process is going down — while the thread's
+ * exit code is already in hand by then. */
+static DWORD load_base(HANDLE proc, const wchar_t *dll) {
+    void *remote = write_path(proc, dll);
+    if (!remote) return 0;
+    void *load = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
+    HANDLE t = CreateRemoteThread(proc, NULL, 0, (LPTHREAD_START_ROUTINE)load, remote, 0, NULL);
+    if (!t) return 0;
+    WaitForSingleObject(t, 10000);
+    DWORD base = 0;
+    GetExitCodeThread(t, &base);
+    CloseHandle(t);
+    return base;
+}
+
 static int load_and_run(DWORD pid, const wchar_t *dll) {
     HANDLE proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_OPERATION |
                                   PROCESS_VM_WRITE | PROCESS_VM_READ,
                               FALSE, pid);
     if (!proc) return fail("OpenProcess");
-    void *remote = write_path(proc, dll);
-    if (!remote) return fail("write the path");
-    void *load = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
-    HANDLE t = CreateRemoteThread(proc, NULL, 0, (LPTHREAD_START_ROUTINE)load, remote, 0, NULL);
-    if (!t) return fail("CreateRemoteThread(load)");
-    WaitForSingleObject(t, 10000);
-    CloseHandle(t);
     DWORD size = 0, off = 0;
     BYTE *img = read_image(dll, &size);
     const int exported = img && export_offset(img, size, "MebetMarkerAttach", &off);
@@ -753,13 +763,17 @@ static int load_and_run(DWORD pid, const wchar_t *dll) {
         CloseHandle(proc);
         return fail("no MebetMarkerAttach export");
     }
-    const DWORD base = module_base(proc, dll);
+    DWORD base = load_base(proc, dll);
     if (!base) {
-        CloseHandle(proc);
-        return fail("the library did not load");
+        const DWORD enum_base = module_base(proc, dll);  // a loader that does not answer in the exit code
+        if (!enum_base) {
+            CloseHandle(proc);
+            return fail("the library did not load");
+        }
+        base = enum_base;
     }
-    t = CreateRemoteThread(proc, NULL, 0, (LPTHREAD_START_ROUTINE)((ULONG_PTR)base + off), (void *)(ULONG_PTR)base, 0,
-                           NULL);
+    HANDLE t = CreateRemoteThread(proc, NULL, 0, (LPTHREAD_START_ROUTINE)((ULONG_PTR)base + off), (void *)(ULONG_PTR)base,
+                                  0, NULL);
     if (!t) {
         CloseHandle(proc);
         return fail("CreateRemoteThread(MebetMarkerAttach)");
