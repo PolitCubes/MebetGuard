@@ -55,13 +55,13 @@ def main():
                     h.update(chunk)
             rows.add((path, os.path.getsize(full), h.hexdigest()))
     # LF on every OS: the list is a build input and .gitattributes keeps text files LF.
-    out = open(sys.stdout.fileno(), "w", encoding="utf-8", newline="
-", closefd=False)
+    out = open(sys.stdout.fileno(), "w", encoding="utf-8", newline="\n", closefd=False)
     out.write("# profile: %s\n" % profile)
     out.write("# snapped: %s by tools/snap_client.py\n" % datetime.date.today().isoformat())
     out.write("# columns: sha256  size  path\n")
     for path, size, digest in sorted(rows):
         out.write("%s  %d  %s\n" % (digest, size, path))
+    out.flush()
 
 
 if __name__ == "__main__":
