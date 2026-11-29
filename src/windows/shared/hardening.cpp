@@ -17,6 +17,10 @@ constexpr int kProcessExtensionPointDisablePolicy = 6;
 struct ExtensionPointDisablePolicy {
     DWORD Flags;  // bit 0: DisableExtensionPoints
 };
+constexpr int kProcessImageLoadPolicy = 10;
+struct ImageLoadPolicy {
+    DWORD Flags;  // bit 0: NoRemoteImages, bit 1: NoLowMandatoryLabelImages, bit 2: PreferSystem32Images
+};
 
 using SetDefaultDllDirectoriesFn = BOOL(WINAPI*)(DWORD);
 using SetProcessMitigationPolicyFn = BOOL(WINAPI*)(int, PVOID, SIZE_T);
@@ -101,6 +105,18 @@ void harden_process(BootInfo& boot) {
                 reinterpret_cast<SetProcessMitigationPolicyFn>(kernel32_proc("SetProcessMitigationPolicy"))) {
             ExtensionPointDisablePolicy p{1};
             if (set_policy(kProcessExtensionPointDisablePolicy, &p, sizeof(p))) boot.hardening |= kBootExtPointsDisabled;
+        }
+    }
+
+    // 2b. Images from where the game never loads one (Windows 10+): a network share (NoRemoteImages) and
+    //     a file with a low integrity label — what a sandboxed browser or a low-integrity process wrote
+    //     (NoLowMandatoryLabelImages). The kernel refuses them before the load gate is even asked. Not
+    //     PreferSystem32Images: the client's Java loads its own C runtime from its bin folder.
+    if (config::enabled(config::Module::module_trust)) {
+        if (auto set_policy =
+                reinterpret_cast<SetProcessMitigationPolicyFn>(kernel32_proc("SetProcessMitigationPolicy"))) {
+            ImageLoadPolicy p{0x1 | 0x2};
+            if (set_policy(kProcessImageLoadPolicy, &p, sizeof(p))) boot.hardening |= kBootImageLoadPolicy;
         }
     }
 
