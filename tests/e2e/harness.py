@@ -1249,6 +1249,19 @@ SCENARIOS = [
     _sc(id="trusted_native_load", kind="legit", module="module_trust", os=WIN, guard="allow",
         title="System.load библиотеки самой Java (sunmscapi.dll)", marker="TARGET did load-native",
         build=lambda ctx, native, jar: dict(action="load-native " + str(ctx.java_home / "bin" / "sunmscapi.dll"))),
+    # A check that takes longer than verify_timeout_ms (10 s) — a cold catalog cache, an antivirus reading
+    # the file first — and finds the file allowed: it stays allowed (a test build delays that one file's
+    # check, MEBET_TEST_SLOW_VERIFY). The same delay on an unsigned file: closed with the timeout's code.
+    _sc(id="slow_verify_allowed", kind="legit", module="module_trust", os=WIN, guard="allow", timeout=90,
+        title="Проверка подписанной DLL самой Java дольше лимита (11 с) — пропустить", marker="TARGET did load-native",
+        build=lambda ctx, native, jar: dict(action="load-native " + str(ctx.java_home / "bin" / "sunmscapi.dll"),
+                                            extra_env={"MEBET_TEST_SLOW_VERIFY": "sunmscapi.dll:11000"}, iters=30)),
+    _sc(id="slow_verify_refused", kind="attack", module="module_trust", os=WIN, needs_native=True, ingame=True,
+        guard="close:verify_timeout", timeout=90, marker="TARGET did load-native",
+        title="Проверка неподписанной DLL дольше лимита — закрыть с кодом таймаута",
+        build=lambda ctx, native, jar: dict(action="load-native " + str(native),
+                                            extra_env={"MEBET_TEST_SLOW_VERIFY": Path(str(native)).name + ":11000"},
+                                            iters=30)),
     _sc(id="ffm_benign", kind="legit", module="foreign_exec_memory", needs_ffm=True, guard="allow",
         title="Обычный нативный вызов через FFM", marker="TARGET did ffm-benign",
         build=lambda ctx, native, jar: dict(action="ffm-benign")),
