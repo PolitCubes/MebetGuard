@@ -80,6 +80,7 @@ public final class MebetFfm {
             case "ffm-resource-read": return resourceRead(arg);
             case "ffm-jit-thread": return jitThread();
             case "ffm-bridge-alloc": return bridgeAlloc();
+            case "ffm-window": return gameWindow(arg);
             case "ffm-jit-native": return jitNative();
             default: return "TARGET did nothing (unknown ffm action " + p[0] + ")";
         }
@@ -137,6 +138,67 @@ public final class MebetFfm {
         if (code.address() == 0) throw new IllegalStateException("VirtualAlloc(RWX) was refused");
         runCode(code.reinterpret(4096));
         return "TARGET did ffm-exec-alloc (native code ran from Java)";
+    }
+
+    // ---- A game window: GLFW's class, a message loop with TranslateMessage, as the game's. --------------
+    // Prints every key, character and click its procedure gets: what reaches the game.
+
+    static long windowProc(MemorySegment hwnd, int msg, long w, long l) {
+        String what = switch (msg) {
+            case 0x0100 -> "keydown";
+            case 0x0101 -> "keyup";
+            case 0x0102 -> "char";
+            case 0x0201 -> "lbuttondown";
+            case 0x0202 -> "lbuttonup";
+            default -> null;
+        };
+        if (what != null) {
+            // A release that matches the real state (the key is up) carries nothing: only presses count.
+            boolean press = !what.endsWith("up");
+            System.out.println((press ? "TARGET msg input " : "TARGET msg release ") + what + " 0x" + Long.toHexString(w));
+            System.out.flush();
+        }
+        try {
+            return (long) WinUi.DefWindowProcW.invokeExact(hwnd, msg, w, l);
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    private static String gameWindow(String arg) throws Throwable {
+        long seconds = arg.isEmpty() ? 6 : Long.parseLong(arg);
+        MethodHandle proc = java.lang.invoke.MethodHandles.lookup().findStatic(MebetFfm.class, "windowProc",
+                java.lang.invoke.MethodType.methodType(long.class, MemorySegment.class, int.class, long.class, long.class));
+        MemorySegment stub = LINKER.upcallStub(proc, FunctionDescriptor.of(JAVA_LONG, ADDRESS, JAVA_INT, JAVA_LONG, JAVA_LONG), ARENA);
+        MemorySegment inst = (MemorySegment) Win.GetModuleHandleW.invokeExact(MemorySegment.NULL);
+        MemorySegment cls = wstr("GLFW30");
+        MemorySegment wc = ARENA.allocate(80, 8);  // WNDCLASSEXW
+        wc.set(JAVA_INT, 0, 80);
+        wc.set(ADDRESS, 8, stub);
+        wc.set(ADDRESS, 24, inst);
+        wc.set(ADDRESS, 64, cls);
+        if ((short) WinUi.RegisterClassExW.invokeExact(wc) == 0) throw new IllegalStateException("RegisterClassExW failed");
+        MemorySegment hwnd = (MemorySegment) WinUi.CreateWindowExW.invokeExact(0, cls, wstr("mebet target"), 0x00CF0000,
+                0, 0, 320, 240, MemorySegment.NULL, MemorySegment.NULL, inst, MemorySegment.NULL);
+        if (hwnd.address() == 0) throw new IllegalStateException("CreateWindowExW failed");
+        MemorySegment msg = ARENA.allocate(48, 8);  // MSG
+        long deadline = System.nanoTime() + seconds * 1_000_000_000L, shown = System.nanoTime() + 500_000_000L;
+        boolean announced = false;
+        while (System.nanoTime() < deadline) {
+            if (!announced && System.nanoTime() > shown) {  // the guard has seen the window by now
+                System.out.println("TARGET window hwnd=0x" + Long.toHexString(hwnd.address()));
+                System.out.flush();
+                announced = true;
+            }
+            if ((int) WinUi.PeekMessageW.invokeExact(msg, MemorySegment.NULL, 0, 0, 1 /* PM_REMOVE */) != 0) {
+                int t = (int) WinUi.TranslateMessage.invokeExact(msg);
+                long d = (long) WinUi.DispatchMessageW.invokeExact(msg);
+            } else {
+                Thread.sleep(5);
+            }
+        }
+        int destroyed = (int) WinUi.DestroyWindow.invokeExact(hwnd);
+        return "TARGET did ffm-window";
     }
 
     // The same VirtualAlloc(RWX), asked through user32: CallWindowProcW calls the "window procedure" it is
@@ -704,6 +766,21 @@ public final class MebetFfm {
     }
 
     // Windows 10 1803+ only, loaded apart: on an older Windows only the actions that use them fail.
+    private static final class WinUi {
+        static final SymbolLookup U32 = SymbolLookup.libraryLookup("user32.dll", ARENA);
+        static final MethodHandle DefWindowProcW = fn(U32, "DefWindowProcW",
+                FunctionDescriptor.of(JAVA_LONG, ADDRESS, JAVA_INT, JAVA_LONG, JAVA_LONG));
+        static final MethodHandle RegisterClassExW = fn(U32, "RegisterClassExW",
+                FunctionDescriptor.of(java.lang.foreign.ValueLayout.JAVA_SHORT, ADDRESS));
+        static final MethodHandle CreateWindowExW = fn(U32, "CreateWindowExW", FunctionDescriptor.of(ADDRESS,
+                JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS));
+        static final MethodHandle PeekMessageW = fn(U32, "PeekMessageW",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT));
+        static final MethodHandle TranslateMessage = fn(U32, "TranslateMessage", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+        static final MethodHandle DispatchMessageW = fn(U32, "DispatchMessageW", FunctionDescriptor.of(JAVA_LONG, ADDRESS));
+        static final MethodHandle DestroyWindow = fn(U32, "DestroyWindow", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+    }
+
     private static final class WinEx {
         static final MethodHandle CreateFileMapping2 = fn(Win.KBASE, "CreateFileMapping2",
                 FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, ADDRESS, ADDRESS,

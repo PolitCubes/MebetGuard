@@ -36,7 +36,7 @@ GetCurrentInputMessageSourceFn g_source = nullptr;
 HWINEVENTHOOK g_hook = nullptr;
 
 struct Counters {
-    std::atomic<std::uint64_t> hardware{0}, clicks{0}, keys{0}, moves{0}, raw{0}, posted{0}, peak{0};
+    std::atomic<std::uint64_t> hardware{0}, clicks{0}, keys{0}, moves{0}, raw{0}, posted{0}, posted_dropped{0}, peak{0};
     std::atomic<std::uint64_t> second{0}, in_second{0};
 };
 Counters g_counters;
@@ -62,9 +62,64 @@ bool is_click(UINT m) {
            m == WM_XBUTTONDBLCLK || m == WM_MOUSEWHEEL || m == WM_MOUSEHWHEEL;
 }
 bool is_key(UINT m) { return m == WM_KEYDOWN || m == WM_KEYUP || m == WM_SYSKEYDOWN || m == WM_SYSKEYUP; }
+bool is_char(UINT m) { return m == WM_CHAR || m == WM_SYSCHAR || m == WM_DEADCHAR || m == WM_SYSDEADCHAR; }
+
+// A key or a button message that did not come through the input queue (posted, or sent from another
+// thread: a background clicker's PostMessage(WM_LBUTTONDOWN), a key sender's PostMessage(WM_KEYDOWN))
+// is let through only when the real state of that key or button agrees with it — down while it is
+// down, up while it is up. Systems that re-post a real keystroke (an IME) do so while the key is held.
+// The wheel has no state, and touchpad drivers post it themselves: counted, never dropped.
+bool real_state_agrees(UINT m, WPARAM w) {
+    int vk = 0;
+    bool down = false;
+    switch (m) {
+        case WM_KEYDOWN: case WM_SYSKEYDOWN: vk = static_cast<int>(w & 0xFF); down = true; break;
+        case WM_KEYUP: case WM_SYSKEYUP: vk = static_cast<int>(w & 0xFF); break;
+        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: vk = VK_LBUTTON; down = true; break;
+        case WM_LBUTTONUP: vk = VK_LBUTTON; break;
+        case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: vk = VK_RBUTTON; down = true; break;
+        case WM_RBUTTONUP: vk = VK_RBUTTON; break;
+        case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: vk = VK_MBUTTON; down = true; break;
+        case WM_MBUTTONUP: vk = VK_MBUTTON; break;
+        case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK: case WM_XBUTTONUP:
+            vk = GET_XBUTTON_WPARAM(w) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2;
+            down = m != WM_XBUTTONUP;
+            break;
+        default: return true;  // the wheel
+    }
+    if (!vk) return true;
+    // GetAsyncKeyState tells the physical buttons; the messages are logical (left-handed: swapped).
+    if ((vk == VK_LBUTTON || vk == VK_RBUTTON) && GetSystemMetrics(SM_SWAPBUTTON))
+        vk = vk == VK_LBUTTON ? VK_RBUTTON : VK_LBUTTON;
+    return ((GetAsyncKeyState(vk) & 0x8000) != 0) == down;
+}
+
+// TranslateMessage made a character of a key message before the window saw it: of a dropped one too.
+// That WM_CHAR carries the key message's lParam (scan code, repeat, flags) — dropped with it.
+struct DroppedKey {
+    std::atomic<LPARAM> lparam{0};
+    std::atomic<std::uint64_t> at{0};
+};
+DroppedKey g_dropped_keys[8];
+std::atomic<unsigned> g_dropped_next{0};
+
+void remember_dropped_key(LPARAM l) {
+    DroppedKey& d = g_dropped_keys[g_dropped_next.fetch_add(1, std::memory_order_relaxed) % 8];
+    d.lparam.store(l, std::memory_order_relaxed);
+    d.at.store(GetTickCount64(), std::memory_order_release);
+}
+
+bool of_dropped_key(LPARAM l) {
+    const std::uint64_t now = GetTickCount64();
+    for (DroppedKey& d : g_dropped_keys) {
+        const std::uint64_t at = d.at.load(std::memory_order_acquire);
+        if (at && now - at < 500 && d.lparam.load(std::memory_order_relaxed) == l) return true;
+    }
+    return false;
+}
 
 // true = drop the message (ТЗ §9: injected input is dropped by default and counted).
-bool filter_input(UINT m, LPARAM l) {
+bool filter_input(UINT m, WPARAM w, LPARAM l) {
     if (m == WM_INPUT) {
         RAWINPUTHEADER h{};
         UINT size = sizeof(h);
@@ -77,16 +132,29 @@ bool filter_input(UINT m, LPARAM l) {
         g_counters.hardware.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    if (is_char(m)) {
+        if (!of_dropped_key(l)) return false;
+        g_counters.posted_dropped.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     const bool click = is_click(m), key = is_key(m), move = m == WM_MOUSEMOVE;
     if (!click && !key && !move) return false;
+    // Sent from another thread, the message is no input at all, whatever the last input's source was.
+    const DWORD sent = InSendMessageEx(nullptr);
     InputMessageSource src{};
-    if (!g_source(&src)) return false;
-    if (src.originId == kImoInjected) {
+    const bool have_source = sent == ISMEX_NOSEND && g_source(&src);
+    if (sent == ISMEX_NOSEND && !have_source) return false;
+    if (have_source && src.originId == kImoInjected) {
         count_injected(click ? g_counters.clicks : key ? g_counters.keys : g_counters.moves);
         return true;
     }
-    if (src.originId == kImoUnavailable && src.deviceType == kImdtUnavailable) {
-        g_counters.posted.fetch_add(1, std::memory_order_relaxed);  // counted, not dropped
+    if (!have_source || (src.originId == kImoUnavailable && src.deviceType == kImdtUnavailable)) {
+        g_counters.posted.fetch_add(1, std::memory_order_relaxed);
+        if ((click || key) && !real_state_agrees(m, w)) {
+            g_counters.posted_dropped.fetch_add(1, std::memory_order_relaxed);
+            if (key) remember_dropped_key(l);
+            return true;
+        }
     } else {
         g_counters.hardware.fetch_add(1, std::memory_order_relaxed);
     }
@@ -120,7 +188,7 @@ LRESULT CALLBACK game_proc(HWND hwnd, UINT m, WPARAM w, LPARAM l) {
             return r;
         }
         default:
-            if (g_source && config::enabled(config::Module::input_source) && filter_input(m, l)) {
+            if (g_source && config::enabled(config::Module::input_source) && filter_input(m, w, l)) {
                 return m == WM_INPUT ? DefWindowProcW(hwnd, m, w, l) : 0;
             }
             break;
@@ -189,6 +257,7 @@ InputCounters counters() {
     c.injected_moves = g_counters.moves.load();
     c.injected_raw = g_counters.raw.load();
     c.posted = g_counters.posted.load();
+    c.posted_dropped = g_counters.posted_dropped.load();
     c.peak_injected_per_s = g_counters.peak.load();
     return c;
 }
@@ -211,6 +280,7 @@ void report_input(bool final_report) {
     w.field("moves", c.injected_moves);
     w.field("raw_input", c.injected_raw);
     w.field("posted", c.posted);
+    w.field("posted_dropped", c.posted_dropped);
     w.field("hardware", c.hardware);
     const double share = c.hardware + injected ? static_cast<double>(injected) / static_cast<double>(c.hardware + injected) : 0.0;
     w.key("injected_share").value_double(share);
