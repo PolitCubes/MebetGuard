@@ -814,12 +814,14 @@ static int load_and_run(DWORD pid, const wchar_t *dll) {
  * and the marker export is called on a thread. Nothing of the loader runs: no module list entry, no
  * load notification. Under WOW64 the same works for a 32-bit target (both sides are the WOW64
  * process's 32-bit address space); on native 32-bit Windows the kernel still maps an x86 image the
- * same way, so the technique itself needs no x64 host. */
+ * same way. Nothing in it is architecture-specific — the same view is mapped with the target's own
+ * NtMapViewOfSection, whatever host the injector itself was built for. */
 static int manual_map(DWORD pid, const wchar_t *dll) {
-#if !defined(_M_X64) && !defined(__x86_64__) && !defined(_M_IX86) && !defined(__i386__)
+#if !defined(_M_X64) && !defined(__x86_64__) && !defined(_M_IX86) && !defined(__i386__) && \
+    !defined(_M_ARM64) && !defined(__aarch64__)
     (void)pid;
     (void)dll;
-    printf("INJECTOR manual-map skipped (no x64/x86 host)\n");
+    printf("INJECTOR manual-map skipped (unknown host architecture)\n");
     return 3;
 #else
     static const ACCESS_MASK section_all = 0x000F001F; /* SECTION_ALL_ACCESS */
