@@ -43,6 +43,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # The JDK of the arch, for jni.h and jvmti.h. Temurin, not the image's default 64-bit JDK:
+      # the build job of this workflow must not depend on which JDKs the image happens to preinstall
+      # (it did, once the x86 build started to need a 32-bit one). setup-java puts it in JAVA_HOME
+      # and in JAVA_HOME_<version>_<ARCH>, both of which build-win.ps1 looks at.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.arch == 'x86' && '21' || '17' }}
+          architecture: ${{ matrix.arch }}
       - name: build
         shell: pwsh
         run: ./tools/ci/build-win.ps1 -Platform ${{ matrix.platform }} -Kind ${{ matrix.kind }} -Dir ${{ matrix.dir }}
