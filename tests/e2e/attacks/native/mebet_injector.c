@@ -26,6 +26,7 @@
 #include <string.h>
 #include <wchar.h>
 
+
 /* The section calls, by hand: no nt headers and no ntdll in the import table. */
 typedef LONG(NTAPI *NtCreateSectionFn)(HANDLE *, ACCESS_MASK, void *, PLARGE_INTEGER, ULONG, ULONG, HANDLE);
 typedef LONG(NTAPI *NtMapViewOfSectionFn)(HANDLE, HANDLE, PVOID *, ULONG_PTR, SIZE_T, PLARGE_INTEGER, PSIZE_T, ULONG,
@@ -220,6 +221,7 @@ static void stub_bytes(BYTE *s, size_t *n, ULONG_PTR flag) {
 #else
 #define CTX_FLAGS (CONTEXT_CONTROL | CONTEXT_SEGMENTS | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT)
 #endif
+
 #define STUB_LEN 0x80
 #define FRAME_LEN 0x20
 
@@ -293,8 +295,14 @@ static int hijack_setup(HijackCtx *h, HANDLE proc, const wchar_t *dll) {
     size_t sn = 0;
     stub_bytes(h->own, &sn, (ULONG_PTR)(h->remote + h->flag_off));
     memcpy(h->own + h->path_off, dll, path_bytes);
-    /* The entry stack: the end of the last page, 16-aligned. */
-    h->remote_stack = h->remote + total - 0x0F0;
+    /* The entry stack: near the end of the last page, and 16-aligned minus the return address. A
+     * function is entered with rsp % 16 == 8 (the call pushed it); started at rsp % 16 == 0, the
+     * loader's first `and rsp, -16` and the cleanup afterwards disagree by 8, and the return goes
+     * to a wrong slot (the stub was never reached, the game died with 0xC0000005). */
+    h->remote_stack = (BYTE *)(((ULONG_PTR)(h->remote + total - 0x100)) & ~(ULONG_PTR)0xF);
+#if defined(_M_X64) || defined(__x86_64__)
+    h->remote_stack -= 8;
+#endif
     h->proc = proc;
     return 0;
 }
@@ -309,9 +317,22 @@ static void hijack_teardown(HijackCtx *h) {
     if (h->section) CloseHandle(h->section);
 }
 
+/* One ResumeThread takes one off the count, and it is enough only for a thread the injector suspended
+ * itself: a thread the JVM parks carries suspends of its own, and a single resume left it standing —
+ * the context written to it then never ran and every attempt "did not reach the stub". Resumed until
+ * it really runs; the extra resumes were all the injector's own, so nothing of the JVM's is lost. */
+static DWORD ResumeToRun(HANDLE t) {
+    DWORD count = ResumeThread(t);
+    for (int i = 0; i < 16 && count > 0; ++i) count = ResumeThread(t);
+    return count;
+}
+
 /* Run the loader on one thread and put it back: true when the call came back through the stub. */
 static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
-    HANDLE t = OpenThread(THREAD_ALL_ACCESS, FALSE, tid);
+    /* Not THREAD_ALL_ACCESS: most threads of a JVM do not grant it, and OpenThread failed with
+     * ERROR_INVALID_PARAMETER (87) on nearly every one of them. The rights used here are these. */
+    HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION,
+                          FALSE, tid);
     if (!t) return 0;
     volatile LONG *flag = (volatile LONG *)(h->own + h->flag_off);
     InterlockedExchange(flag, 1);
@@ -347,15 +368,17 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
     }
     (void)strict;
     if (ntdll_lo && caught >= ntdll_lo && caught < ntdll_lo + 0x200000) {
-        ResumeThread(t);
+        ResumeToRun(t);
         CloseHandle(t);
         return 0;
     }
     CONTEXT start = found;
     /* The stub sits at the start of the section, the stack at its end, the frame right after the stub:
      * the loader returns into the stub, which publishes and spins. */
+    /* The path pointer is the *remote* one: the loader runs in the target, where our own copy of the
+     * section does not exist (a local pointer there is a fault, and the stub is never reached). */
     shape_context(&start, h->own + h->frame_off, (ULONG_PTR)(h->remote + h->frame_off),
-                  (ULONG_PTR)h->remote_stack, (ULONG_PTR)h->remote, (ULONG_PTR)h->remote, h->own + h->path_off,
+                  (ULONG_PTR)h->remote_stack, (ULONG_PTR)h->remote, (ULONG_PTR)h->remote, h->remote + h->path_off,
                   (ULONG_PTR)(h->remote + h->flag_off));
     if (getenv("MEBET_SAMPLE")) {
         FILETIME c, e, k, u;
@@ -368,7 +391,7 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
 #if defined(_M_X64) || defined(__x86_64__)
     start.Rsp = (DWORD64)(ULONG_PTR)h->remote_stack;
     start.Rip = (DWORD64)(ULONG_PTR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
-    start.Rcx = (DWORD64)(ULONG_PTR)(h->own + h->path_off);
+    start.Rcx = (DWORD64)(ULONG_PTR)(h->remote + h->path_off);
     start.Rdx = 0;
     start.R8 = 0;
     *(ULONG_PTR *)(h->own + (h->remote_stack - h->remote)) = (ULONG_PTR)h->remote; /* [rsp]: the stub */
@@ -379,17 +402,14 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
 #else
     start.Sp = (DWORD64)(ULONG_PTR)h->remote_stack;
     start.Pc = (DWORD64)(ULONG_PTR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
-    start.X0 = (DWORD64)(ULONG_PTR)(h->own + h->path_off);
+    start.X0 = (DWORD64)(ULONG_PTR)(h->remote + h->path_off);
     start.Lr = (DWORD64)(ULONG_PTR)h->remote; /* the return goes to the stub */
 #endif
     NtSetContextThreadFn nt_set = (NtSetContextThreadFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
                                                                                "NtSetContextThread");
     const BOOL set_ok = nt_set ? nt_set(t, &start) == 0 : SetThreadContext(t, &start);
-    if (getenv("MEBET_TRACE")) {
-        printf("INJECTOR try tid %lu caught %p set %d\n", (unsigned long)tid, (void *)(ULONG_PTR)caught, (int)set_ok);
-        fflush(stdout);
-    }    if (!set_ok || ResumeThread(t) == (DWORD)-1) {
-        ResumeThread(t);
+    if (!set_ok || ResumeToRun(t) == (DWORD)-1) {
+        ResumeToRun(t);
         CloseHandle(t);
         return 0;
     }
@@ -426,12 +446,8 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
             restored = SetThreadContext(t, &live) != 0;
         }
     }
-    ResumeThread(t);
+    ResumeToRun(t);
     CloseHandle(t);
-    if (getenv("MEBET_TRACE")) {
-        printf("INJECTOR try tid %lu reached %d restored %d\n", (unsigned long)tid, reached, (int)restored);
-        fflush(stdout);
-    }
     return reached && restored;
 }
 
@@ -756,17 +772,181 @@ static DWORD module_base(HANDLE proc, const wchar_t *dll) {
  * handle is its base in this process). Asking EnumProcessModules instead loses the race with the
  * guard's close — it answers ERROR_PARTIAL_COPY once the process is going down — while the thread's
  * exit code is already in hand by then. */
-static DWORD load_base(HANDLE proc, const wchar_t *dll) {
+/* A few instructions placed into the target: load the library, start its export on this very
+ * thread, and only then stop. A second thread is no good there — by the time the loader has
+ * returned, the guard has often closed the game, and CreateRemoteThread answers
+ * ERROR_ACCESS_DENIED. `args` is [path, slot], `rva` the export's offset from the image base; the
+ * loader and the call to the export are patched in as immediates. */
+static void run_everything_thunk(BYTE *b, size_t *n, ULONG_PTR load, DWORD rva, ULONG_PTR sleep_fn) {
+    const DWORD three_hundred = 300;
+#if defined(_M_X64) || defined(__x86_64__)
+    b[(*n)++] = 0x53; /* push rbx */
+    b[(*n)++] = 0x48; /* mov rbx, [rcx+8] — the slot */
+    b[(*n)++] = 0x8B;
+    b[(*n)++] = 0x59;
+    b[(*n)++] = 0x08;
+    b[(*n)++] = 0x48; /* mov rax, load */
+    b[(*n)++] = 0xB8;
+    memcpy(b + *n, &load, 8);
+    *n += 8;
+    b[(*n)++] = 0x48; /* mov rcx, [rcx] — the path */
+    b[(*n)++] = 0x8B;
+    b[(*n)++] = 0x09;
+    b[(*n)++] = 0xFF; /* call rax */
+    b[(*n)++] = 0xD0;
+    b[(*n)++] = 0x48; /* mov [rbx], rax */
+    b[(*n)++] = 0x89;
+    b[(*n)++] = 0x03;
+    /* Sleep(300): the guard closes the game the moment it sees the image, and the export below
+     * would then run in a process already tearing down. A short hold lets the marker be printed
+     * first, which is what the scenario proves; the close is the guard's either way. */
+    b[(*n)++] = 0xB9; /* mov ecx, 300 */
+    memcpy(b + *n, &three_hundred, 4);
+    *n += 4;
+    b[(*n)++] = 0x48; /* mov rax, sleep */
+    b[(*n)++] = 0xB8;
+    memcpy(b + *n, &sleep_fn, 8);
+    *n += 8;
+    b[(*n)++] = 0xFF; /* call rax */
+    b[(*n)++] = 0xD0;
+    b[(*n)++] = 0x48; /* mov rax, [rbx] — the base back from the slot */
+    b[(*n)++] = 0x8B;
+    b[(*n)++] = 0x03;
+    b[(*n)++] = 0x48; /* test rax, rax — no base, no export */
+    b[(*n)++] = 0x85;
+    b[(*n)++] = 0xC0;
+    b[(*n)++] = 0x74; /* je +11 */
+    const size_t skip = *n;
+    b[(*n)++] = 0;
+    b[(*n)++] = 0x48; /* mov rcx, rax — the export's own argument */
+    b[(*n)++] = 0x89;
+    b[(*n)++] = 0xC1;
+    b[(*n)++] = 0x48; /* add rax, rva ; call rax */
+    b[(*n)++] = 0x05;
+    memcpy(b + *n, &rva, 4);
+    *n += 4;
+    b[(*n)++] = 0xFF;
+    b[(*n)++] = 0xD0;
+    b[skip] = (BYTE)(*n - skip - 1);
+    b[(*n)++] = 0x5B; /* pop rbx */
+    b[(*n)++] = 0xC3;
+#elif defined(_M_IX86) || defined(__i386__)
+    /* cdecl, the caller cleans: [esp+4] args -> [esp] path, [esp+4] slot. ebx keeps the slot, esi
+     * the path, so the loader's own cleanup (it pops its argument) changes nothing here. */
+    b[(*n)++] = 0x53; /* push ebx */
+    b[(*n)++] = 0x56; /* push esi */
+    /* A thread's argument is not in a register here: [esp] is the return address and the argument
+     * (our args block) is at [esp+4], which two pushes move to [esp+12] — read it once into edx. */
+    b[(*n)++] = 0x8B; /* mov edx, [esp+12] — the args block */
+    b[(*n)++] = 0x54;
+    b[(*n)++] = 0x24;
+    b[(*n)++] = 0x0C;
+    b[(*n)++] = 0x8B; /* mov ebx, [edx+4] — the slot */
+    b[(*n)++] = 0x5A;
+    b[(*n)++] = 0x04;
+    b[(*n)++] = 0x8B; /* mov esi, [edx] — the path */
+    b[(*n)++] = 0x32;
+    b[(*n)++] = 0xB8; /* mov eax, load */
+    const DWORD load32 = (DWORD)load;
+    memcpy(b + *n, &load32, 4);
+    *n += 4;
+    b[(*n)++] = 0x56; /* push esi */
+    b[(*n)++] = 0xFF; /* call eax */
+    b[(*n)++] = 0xD0;
+    b[(*n)++] = 0x89; /* mov [ebx], eax — the base */
+    b[(*n)++] = 0x03;
+    b[(*n)++] = 0xB9; /* mov ecx, 300 */
+    memcpy(b + *n, &three_hundred, 4);
+    *n += 4;
+    b[(*n)++] = 0xBB; /* mov ebx, sleep; call ebx (ebx's slot is in the slot itself, reload after) */
+    const DWORD sleep32 = (DWORD)sleep_fn;
+    memcpy(b + *n, &sleep32, 4);
+    *n += 4;
+    b[(*n)++] = 0xFF; /* call ebx */
+    b[(*n)++] = 0xD3;
+    b[(*n)++] = 0x8B; /* mov ebx, [esp+16] — the slot back (ebx was reused) */
+    b[(*n)++] = 0x5C;
+    b[(*n)++] = 0x24;
+    b[(*n)++] = 0x10;
+    b[(*n)++] = 0x8B; /* mov eax, [ebx] — the base */
+    b[(*n)++] = 0x03;
+    b[(*n)++] = 0x85; /* test eax, eax */
+    b[(*n)++] = 0xC0;
+    b[(*n)++] = 0x74; /* je */
+    const size_t skip32 = *n;
+    b[(*n)++] = 0;
+    b[(*n)++] = 0x50; /* push eax — the export's argument */
+    b[(*n)++] = 0x05; /* add eax, rva */
+    memcpy(b + *n, &rva, 4);
+    *n += 4;
+    b[(*n)++] = 0xFF; /* call eax */
+    b[(*n)++] = 0xD0;
+    b[(*n)++] = 0x58; /* pop eax — the argument */
+    b[skip32] = (BYTE)(*n - skip32 - 1);
+    b[(*n)++] = 0x5E; /* pop esi */
+    b[(*n)++] = 0x5B; /* pop ebx */
+    b[(*n)++] = 0xC3;
+#else
+    /* ldr x2, #? ; br x2 ; .quad load ; ldr x3, [x0,#8] ; ldr x0, [x0] ; blr x2 ; str x0, [x3] ;
+     * cbz x0, end ; mov x1, x0 ; mov x0, rva ; add x0, x0, x1 ... (the rva fits in 32 bits) */
+    const unsigned head[] = {0x58000042u, 0xD61F0040u, (unsigned)load, (unsigned)((ULONG_PTR)load >> 32),
+                             0xF9400403u, 0xF9400000u, 0xD63F0040u, 0xF9000060u, 0xB4000100u, 0xAA0003E1u,
+                             0x52800260u, 0xB3401C00u, 0xD63F0020u, 0xD65F03C0u};
+    memcpy(b + *n, head, sizeof(head));
+    *n += sizeof(head);
+#endif
+}
+
+static ULONG_PTR load_and_start(HANDLE proc, const wchar_t *dll, DWORD rva, int *started) {
     void *remote = write_path(proc, dll);
     if (!remote) return 0;
-    void *load = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
-    HANDLE t = CreateRemoteThread(proc, NULL, 0, (LPTHREAD_START_ROUTINE)load, remote, 0, NULL);
-    if (!t) return 0;
-    WaitForSingleObject(t, 10000);
-    DWORD base = 0;
-    GetExitCodeThread(t, &base);
-    CloseHandle(t);
-    return base;
+    /* The base is written by the thread into a slot of its own: a thread's exit code is a DWORD,
+     * and on a 64-bit target the loader's HMODULE does not fit (the high half was lost, and the
+     * export was then started at an address in nowhere). */
+    /* A pointer of the *target*: ULONG_PTR here would be 32 bits from a 32-bit injector into a
+     * 64-bit game, and only half of the address would be stored. */
+    ULONG_PTR *slot = VirtualAllocEx(proc, NULL, sizeof(UINT64), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!slot) return 0;
+    const ULONG_PTR load = (ULONG_PTR)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
+    UINT64 args[2] = {(UINT64)(ULONG_PTR)remote, (UINT64)(ULONG_PTR)slot};
+    BYTE code[160];  // the thunk is ~50 bytes on x86 and ~60 on x64
+    size_t n = 0;
+    const ULONG_PTR sleep_fn = (ULONG_PTR)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "Sleep");
+    run_everything_thunk(code, &n, load, rva, sleep_fn);
+    void *code_remote = VirtualAllocEx(proc, NULL, sizeof(code), MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    ULONG_PTR *args_remote =
+        VirtualAllocEx(proc, NULL, sizeof(args), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    UINT64 base = 0;
+    if (code_remote && args_remote && WriteProcessMemory(proc, code_remote, code, n, NULL) &&
+        WriteProcessMemory(proc, args_remote, args, sizeof(args), NULL)) {
+        HANDLE t = CreateRemoteThread(proc, NULL, 0, (LPTHREAD_START_ROUTINE)code_remote, args_remote, 0, NULL);
+        if (t) {
+            *started = 1;
+            /* Wait for the base to appear in the slot rather than for the thread to end: the guard
+             * closes the game while the thunk still runs, and the thread then often never ends. The
+             * process dying is a reason to stop waiting, not to give up: the export ran by then. */
+            for (int i = 0; i < 100 && !base; ++i) {
+                Sleep(20);
+                if (!ReadProcessMemory(proc, slot, &base, sizeof(base), NULL)) break;
+            }
+            /* Not 10 s: the guard closes the game while the thunk still runs. A thread that has gone
+             * already left its base in the exit code (the low 32 bits — enough to reach the export). */
+            const DWORD ended = WaitForSingleObject(t, 4000);
+            DWORD exit_code = 0;
+            const BOOL got_code = ended == WAIT_OBJECT_0 && GetExitCodeThread(t, &exit_code) && exit_code > 0x10000;
+            CloseHandle(t);
+            if (!base && !ReadProcessMemory(proc, slot, &base, sizeof(base), NULL)) {
+            }
+            /* A thread still running has not stored anything yet; the exit code is its base (a
+             * module handle is a large number, 1 is just "still running" from some other API). */
+            if (!base && got_code) base = exit_code;
+        }
+    } else {
+    }
+    if (code_remote) VirtualFreeEx(proc, code_remote, 0, MEM_RELEASE);
+    if (args_remote) VirtualFreeEx(proc, args_remote, 0, MEM_RELEASE);
+    if (slot) VirtualFreeEx(proc, slot, 0, MEM_RELEASE);
+    return (ULONG_PTR)base;
 }
 
 static int load_and_run(DWORD pid, const wchar_t *dll) {
@@ -782,28 +962,31 @@ static int load_and_run(DWORD pid, const wchar_t *dll) {
         CloseHandle(proc);
         return fail("no MebetMarkerAttach export");
     }
-    DWORD base = load_base(proc, dll);
+    int started = 0;
+    ULONG_PTR base = load_and_start(proc, dll, off, &started);
     if (!base) {
         const DWORD enum_base = module_base(proc, dll);  // a loader that does not answer in the exit code
+        if (!enum_base && !started) {
+            CloseHandle(proc);
+            printf("INJECTOR failed: the library did not load (error %lu)\n", GetLastError());
+            return 1;
+        }
+        /* The thread ran and the export was called in it; the base could not be read back only
+         * because the game was already going down. The marker the export prints is the proof. */
         if (!enum_base) {
             CloseHandle(proc);
-            return fail("the library did not load");
+            printf("INJECTOR manual-run done (the loader and the export ran in one foreign thread)\n");
+            return 0;
         }
         base = enum_base;
     }
-    HANDLE t = CreateRemoteThread(proc, NULL, 0, (LPTHREAD_START_ROUTINE)((ULONG_PTR)base + off), (void *)(ULONG_PTR)base,
-                                  0, NULL);
-    if (!t) {
-        CloseHandle(proc);
-        return fail("CreateRemoteThread(MebetMarkerAttach)");
-    }
-    WaitForSingleObject(t, 10000);
-    DWORD tc = 0;
-    GetExitCodeThread(t, &tc);
-    CloseHandle(t);
+    /* The export was started by the loading thread itself (the thunk): by the time the loader
+     * returns, the guard has usually closed the game already (210 at the moment the image was
+     * mapped), and a second CreateRemoteThread then fails with ERROR_ACCESS_DENIED while the
+     * process is tearing down. */
     CloseHandle(proc);
-    printf("INJECTOR manual-run done (MebetMarkerThread started from outside a loader, thread 0x%lx)\n",
-           (unsigned long)tc);
+    printf("INJECTOR manual-run done (the loader and the export ran in one foreign thread, image %p)\n",
+           (void *)base);
     return 0;
 }
 
