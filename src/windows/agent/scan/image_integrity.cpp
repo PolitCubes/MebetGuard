@@ -317,23 +317,25 @@ bool honest_run(const unsigned char* mem, const unsigned char* file, std::uint32
                 std::uintptr_t page, std::uintptr_t base) {
     if (hooks::in_own_patch(page + s, page + e)) return true;
     // The whole run is a table of pointers (an import table inside a code section, a hook's slot) and
-    // every one of them is honest. A system RVA turned into a pointer of its own at load is honest
-    // too (user32's service tables: no relocation entry, an RVA in the file, at init the loader writes
-    // the address of its own private bookkeeping — a heap address, not even inside the image): the
-    // file must hold an RVA into the image there and the memory a pointer far above the image's RVAs.
+    // every slot it touches is honest: into allowed code, or a system RVA of the file turned into a
+    // pointer of its own at load (user32's service tables: no relocation entry, an RVA in the file, at
+    // init the loader writes the address of its own private bookkeeping — a heap address, not even
+    // inside the image; then the file must hold an RVA into the image there, the memory a pointer far
+    // above the image's RVAs). A slot the run only half covers counts with the bytes it has.
     const std::uint32_t step = sizeof(void*);
-    if (s % step == 0 && e % step == 0) {
-        bool all = e > s;
-        for (std::uint32_t slot = s; all && slot + step <= e && slot + step <= kPage; slot += step) {
-            std::uintptr_t v, fv;
-            std::memcpy(&v, mem + slot, sizeof(v));
-            if (leads_to_allowed(v)) continue;
-            std::memcpy(&fv, file + slot, sizeof(fv));
-            modules::Record rec;
-            all = fv >= 0x1000 && fv < (modules::record_at(base, &rec) ? rec.size : 0) && v >= 0x10000 && v != fv;
-        }
-        if (all) return true;
+    const std::uint32_t first = s & ~(step - 1);
+    const std::uint32_t last = (e + step - 1) & ~(step - 1);
+    bool all = first < last;
+    for (std::uint32_t slot = first; all && slot < last && slot + step <= kPage; slot += step) {
+        if (std::memcmp(mem + slot, file + slot, step) == 0) continue;  // untouched here
+        std::uintptr_t v, fv;
+        std::memcpy(&v, mem + slot, sizeof(v));
+        if (leads_to_allowed(v)) continue;
+        std::memcpy(&fv, file + slot, sizeof(fv));
+        modules::Record rec;
+        all = fv >= 0x1000 && fv < (modules::record_at(base, &rec) ? rec.size : 0) && v >= 0x10000 && v != fv;
     }
+    if (all) return true;
     if (e - s > 24) return false;  // longer than any hook: code laid in, a body rewritten
     for (std::uint32_t back = 0; back <= 8 && back <= s; ++back)
         if (honest_jump(mem, s - back, e, page)) return true;
