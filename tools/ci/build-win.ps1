@@ -11,11 +11,37 @@ $ErrorActionPreference = 'Stop'
 $b = "build/$Dir-$Kind"
 # The headers must be the target arch's own: a 64-bit JDK's jni.h on an x86 build declares JNICALL
 # empty, and then every JNI/JVMTI callback (Agent_OnLoad included) is __cdecl where the 32-bit JVM
-# calls __stdcall — the process dies in the VM before it starts. setup-java puts this job's own JDK
-# in JAVA_HOME.
-if (-not $env:JAVA_HOME) { throw "JAVA_HOME is not set (setup-java must run before the build)" }
+# calls __stdcall — the process dies in the VM before it starts.
+#
+# The JDK for the arch: JAVA_HOME (setup-java's, itself taken from a path to a 32-bit JDK for Win32),
+# else the tool cache, else the machine. Only a JDK whose PE machine type is the target's is used.
+function Jdk-Machine([string]$jdk) {
+  $exe = Join-Path $jdk 'bin\java.exe'
+  if (-not (Test-Path $exe)) { return 0 }
+  $bytes = [System.IO.File]::ReadAllBytes($exe)
+  $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+  return [BitConverter]::ToUInt16($bytes, $pe + 4)  # 0x14c x86, 0x8664 x64, 0xaa64 arm64
+}
+$want = @{ 'x64' = 0x8664; 'Win32' = 0x14c; 'ARM64' = 0xaa64 }[$Platform]
+$candidates = @()
+if ($env:JAVA_HOME) { $candidates += $env:JAVA_HOME.TrimEnd('\') }
+$bits = @{ 'x64' = 'X64'; 'Win32' = 'X86'; 'ARM64' = 'ARM64' }[$Platform]
+$candidates += @(Get-ChildItem "$env:RUNNER_TOOL_CACHE\Java\*\$bits" -Directory -ErrorAction Ignore |
+                 Sort-Object Name -Descending | ForEach-Object FullName)
+# "<vendor>\<jdk>\include" -> the JDK is the folder holding include.
+$roots = @("$env:ProgramFiles", "${env:ProgramFiles(x86)}") | Where-Object { $_ }
+$candidates += @($roots | ForEach-Object { Get-ChildItem "$_\*\*\include" -ErrorAction Ignore } |
+                 ForEach-Object { Split-Path $_.FullName })
+$jdk = $null
+foreach ($c in $candidates) {
+  if ((Jdk-Machine $c) -eq $want) { $jdk = $c; break }
+}
+if (-not $jdk) {
+  throw "no $Platform JDK found (JAVA_HOME=$env:JAVA_HOME, tool cache, Program Files)"
+}
+Write-Host "jdk: $jdk"
 # Quote the -D args: PowerShell does not expand $Kind in a bare token that starts with '-'.
-cmake -S . -B $b -G "Visual Studio 17 2022" -A $Platform "-DMEBET_BUILD_KIND=$Kind" "-DMEBET_JAVA_HOME=$env:JAVA_HOME"
+cmake -S . -B $b -G "Visual Studio 17 2022" -A $Platform "-DMEBET_BUILD_KIND=$Kind" "-DMEBET_JAVA_HOME=$jdk"
 if ($LASTEXITCODE) { throw "configure failed" }
 cmake --build $b --config Release --parallel
 if ($LASTEXITCODE) { throw "build failed" }
