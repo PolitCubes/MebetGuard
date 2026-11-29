@@ -177,7 +177,8 @@ jobs:
     uses: ./.github/workflows/e2e-windows.yml
     with:
       features: >-
-        ["module_trust_load", "jvm_agent_module", "ex_image_map", "overwrite_cached_dll"]
+        ["module_trust_load", "jvm_agent_module", "ex_image_map", "overwrite_cached_dll",
+         "module_trust_ms_elsewhere", "module_trust_code_host"]
 
   e2e-win-code:
     needs: build-windows-binaries

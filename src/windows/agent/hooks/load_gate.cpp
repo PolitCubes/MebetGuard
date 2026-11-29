@@ -129,6 +129,22 @@ bool java_agent_module(const std::wstring& path) {
     return false;
 }
 
+// Engines that run code they are handed, whatever signs them: scripts (JScript, VBScript, Chakra, a
+// scriptlet), the .NET runtime (managed code JIT-compiled in the game, under Microsoft's signature).
+// Nothing in the game needs one; any of them is a way to bring unsigned code in on a signed host (an
+// in-process COM server registered per user would load one for the game itself).
+bool code_host_module(const std::wstring& path) {
+    static const wchar_t* const kNames[] = {
+        L"scrobj.dll", L"jscript.dll", L"jscript9.dll", L"jscript9legacy.dll", L"chakra.dll", L"chakracore.dll",
+        L"vbscript.dll", L"msscript.ocx", L"mscoree.dll", L"mscoreei.dll", L"mscorwks.dll", L"clr.dll",
+        L"coreclr.dll", L"clrjit.dll", L"hostfxr.dll", L"hostpolicy.dll",
+    };
+    const std::wstring name = win::file_name_of(path);
+    for (const wchar_t* n : kNames)
+        if (iequals_ascii(name, n)) return true;
+    return false;
+}
+
 void deny_java_agent(const trust::Decision& d) {
     report::Event ev;
     ev.type = "close.jvm_agent_module";
@@ -148,6 +164,13 @@ bool decide_and_apply(const trust::Decision& d, const char* phase) {
     if (d.verdict.allowed && java_agent_module(d.facts.path) && config::enabled(config::Module::jvm_agents)) {
         deny_java_agent(d);
         return !config::closes(config::Module::jvm_agents);
+    }
+    if (d.verdict.allowed && code_host_module(d.facts.path)) {
+        trust::Decision refused = d;
+        refused.verdict.allowed = false;
+        refused.verdict.rule = "code_host";
+        deny_module(refused, config::Reason::untrusted_module, phase);
+        return !config::closes(config::Module::module_trust);
     }
     if (d.verdict.allowed) {
         report_inventory(d);

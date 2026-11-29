@@ -1084,6 +1084,19 @@ def _edit_net_properties(java):
         fh.write("\n# changed by the e2e java_files scenario\n")
 
 
+def _system32():
+    return Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+
+
+def _ms_copy(ctx):
+    """A library signed by Microsoft (catalog-signed: the copy still verifies) copied next to the game."""
+    dst = ctx.work / "ms-copy" / "msimg32.dll"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not dst.exists():
+        shutil.copyfile(_system32() / "msimg32.dll", dst)
+    return dict(action="load-native " + str(dst))
+
+
 def _mods_game(ctx):
     """A game folder of its own whose mods/ holds the unlisted jar, handed over as Minecraft does
     (--gameDir); the target loads every jar of it the way a mod loader would."""
@@ -1272,6 +1285,14 @@ SCENARIOS = [
         title="Опция JVM не из списка: свой системный загрузчик классов (-Djava.system.class.loader)",
         marker="ATTACK system class loader ran",
         build=lambda ctx, native, jar: dict(jvm_args=["-Djava.system.class.loader=MebetMarkerLoader"])),
+    # Microsoft's signature where Microsoft's files are not, and engines that run any code on a signed host.
+    _sc(id="module_trust_ms_elsewhere", kind="attack", module="module_trust", os=WIN, ingame=True,
+        guard="close:untrusted_module", title="Копия подписанной Microsoft библиотеки вне системных папок (рядом с игрой)",
+        marker="TARGET did load-native", build=lambda ctx, native, jar: _ms_copy(ctx)),
+    _sc(id="module_trust_code_host", kind="attack", module="module_trust", os=WIN, ingame=True,
+        guard="close:untrusted_module", title="Движок скриптов Microsoft в игре (jscript9.dll из System32)",
+        marker="TARGET did load-native",
+        build=lambda ctx, native, jar: dict(action="load-native " + str(_system32() / "jscript9.dll"))),
     # The game's own files (client_files): a jar on config/client/<profile>.txt runs, any other jar on the
     # classpath or in <gameDir>/mods closes the game before the JVM starts.
     _sc(id="client_files_listed", kind="legit", module="client_files", os=WIN, guard="allow",
@@ -1371,7 +1392,7 @@ SCENARIOS = [
     _sc(id="overwrite_cached_dll", kind="attack", module="module_trust", os=WIN, needs_ffm=True, needs_native=True,
         ingame=True, guard="close:untrusted_module", marker="TARGET did ffm-quick-overwrite",
         proof=[r"TARGET first load allowed"],
-        title="FFM: DLL Microsoft выгружена и перезаписана на месте неподписанной того же размера",
+        title="FFM: подписанная DLL выгружена и перезаписана на месте неподписанной того же размера",
         build=lambda ctx, native, jar: dict(action="ffm-quick-overwrite " + str(native))),
     # Code written from outside and kept moving (probe remote_code_moving): found once, closed.
     _sc(id="foreign_exec_moving", kind="attack", module="foreign_exec_memory", os=WIN, ingame=True, needs_admin=True,
