@@ -111,7 +111,8 @@
 - Обновление Java клиента (новая Liberica в `updates/java25-…`): новый снимок
   `tools/snap_java.py <LaunchServer>/updates/<java> <ос>/<арх> > config/java/<ос>-<арх>.txt` и пересборка
   стража — иначе клиент закроется с кодом 231. Для платформы без снимка проверка не работает.
-- Профили: `-XX:-EnableDynamicAgentLoading`; `-Dorg.lwjgl.opengl.libname` с полным путём к
+- Профили: `-XX:+DisableAttachMechanism` и `-XX:-EnableDynamicAgentLoading` страж с 0.12.0 добавляет сам (в
+  профиле они не мешают и больше не обязательны); `-Dorg.lwjgl.opengl.libname` с полным путём к
   `opengl32.dll` из System32; `-Dsun.java2d.d3d=false`; токен ванильного главного класса
   в командной строке (`-DFabricMcEmu= net.minecraft.client.main.Main `) — для профиля
   NVIDIA, обёртка сама выставляет только `SHIM_MCCOMPAT`.

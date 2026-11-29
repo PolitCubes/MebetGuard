@@ -276,6 +276,23 @@ void jvm_signal(config::Module m, config::Reason r, const std::string& detail, r
     signal(m, r, detail, std::move(ev));
 }
 
+// JAVA_VERSION from the runtime's release file ("25", "21.0.2"), or empty.
+std::string release_java_version(const std::string& java_home) {
+    FILE* f = std::fopen((java_home + "/release").c_str(), "r");
+    if (!f) return std::string();
+    char line[512];
+    std::string out;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, "JAVA_VERSION=", 13) != 0) continue;
+        out = line + 13;
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == '"')) out.pop_back();
+        if (!out.empty() && out.front() == '"') out.erase(0, 1);
+        break;
+    }
+    std::fclose(f);
+    return out;
+}
+
 int run_jli(int argc, char** argv) {
 #if defined(__APPLE__)
     const std::string jli = g_java_home + "/lib/libjli.dylib";
@@ -341,7 +358,10 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot) {
     std::vector<int> remove;
     check_agent_args(in, remove);
     for (auto it = remove.rbegin(); it != remove.rend(); ++it) argv.erase(argv.begin() + *it);
-    argv.insert(argv.begin() + (argv.empty() ? 0 : 1), "-agentpath:" + g_agent_path);
+    // Our agent, then the guard's own options (no attach listener, no agent loaded later).
+    std::vector<std::string> ours{"-agentpath:" + g_agent_path};
+    for (auto& o : jvmargs::guard_options(release_java_version(g_java_home))) ours.push_back(std::move(o));
+    argv.insert(argv.begin() + (argv.empty() ? 0 : 1), ours.begin(), ours.end());
     g_argv = argv;
 
     jvm::Platform p;

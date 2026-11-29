@@ -169,7 +169,7 @@ jobs:
     with:
       features: >-
         ["env_hardening_jto", "env_hardening_jdk", "jvm_agents_javaagent", "jvm_agents_agentpath",
-         "jvm_options_unlisted", "client_files_classpath", "client_files_mods", "dev_mode"]
+         "jvm_options_unlisted", "client_files_classpath", "client_files_mods", "dev_mode", "attach_disabled"]
 
   e2e-win-modules:
     needs: build-windows-binaries
@@ -243,7 +243,7 @@ jobs:
         arch: [x64, arm64]
         feature: [clean_launch, thread_churn, jit_hot, ffm_benign,
                   env_hardening_jto, env_hardening_jdk, jvm_agents_javaagent, jvm_agents_agentpath, jvm_options_unlisted,
-                  preload_foreign]
+                  attach_disabled, preload_foreign]
         include:
           - { arch: x64,   runner: ubuntu-24.04,     dir: x86-64-linux }
           - { arch: arm64, runner: ubuntu-24.04-arm, dir: arm64-linux }
@@ -299,13 +299,14 @@ jobs:
       matrix:
         arch: [x64, arm64]
         feature: [clean_launch, thread_churn, jit_hot, ffm_benign,
-                  env_hardening_jto, env_hardening_jdk, jvm_agents_javaagent, jvm_agents_agentpath, jvm_options_unlisted]
+                  env_hardening_jto, env_hardening_jdk, jvm_agents_javaagent, jvm_agents_agentpath, jvm_options_unlisted,
+                  attach_disabled]
         include:
           - { arch: x64,   runner: macos-15-intel, dir: x86-64-macosx }
           - { arch: arm64, runner: macos-15,       dir: arm64-macosx }
           # The release build — what players get — on the start scenarios (no VM check on macOS).
-          - { arch: x64,   feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents or jvm_options", runner: macos-15-intel, dir: x86-64-macosx }
-          - { arch: arm64, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents or jvm_options", runner: macos-15, dir: arm64-macosx }
+          - { arch: x64,   feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents or jvm_options or attach_disabled", runner: macos-15-intel, dir: x86-64-macosx }
+          - { arch: arm64, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents or jvm_options or attach_disabled", runner: macos-15, dir: arm64-macosx }
           # Awkward paths (tests/e2e/paths.py): every scenario of the OS again, one job per variant
           - { arch: arm64, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
           - { arch: arm64, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }

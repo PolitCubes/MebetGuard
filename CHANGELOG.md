@@ -5,6 +5,33 @@
 защиты были у клиента. У каждой записи: что защита ловит, как работает, с каким кодом закрывает и сколько
 стоит.
 
+## 0.12.0 — attach и поздние агенты выключены самим стражем
+
+- **Что ловит.** Подключение к JVM игры снаружи: `jcmd`, `jconsole`, `VirtualMachine.attach` от
+  программы игрока, а также агент, загруженный в уже работающую JVM (`loadAgent`,
+  `jcmd JVMTI.agent_load`).
+  - Раньше это закрывал только профиль: `-XX:+DisableAttachMechanism` в нём есть,
+    `-XX:-EnableDynamicAgentLoading` — рекомендация. Профиль без них или новый профиль от
+    LaunchServer открывал attach.
+  - На Linux и macOS attach делает любой процесс того же пользователя: DACL там нет. На Windows
+    процессу пользователя мешает DACL, но не администратору.
+  - Страж замечал уже случившееся: поток Attach Listener через JVMTI, закрытие.
+- **Как работает.**
+  - Сразу за своим `-agentpath` страж добавляет `-XX:+DisableAttachMechanism`, а для Java 21+
+    (JEP 451) ещё и `-XX:-EnableDynamicAgentLoading`: `jvmargs::guard_options`, Windows и POSIX.
+  - Версия берётся из `JAVA_VERSION` в файле `release` рантайма. У Java старше 21 этого флага нет,
+    а незнакомый флаг не даёт JVM стартовать, поэтому там добавляется только первый.
+  - Опции профиля идут после стража и проверены allowlist. Включить attach обратно они не могут:
+    `-XX:-DisableAttachMechanism`, `-XX:+EnableDynamicAgentLoading`, `-XX:+StartAttachListener`
+    закрывают (`attach_enabling`), как и раньше.
+- **Код выхода.** Нет: подключаться не к чему.
+- **Цена.** Ноль.
+- **Тест.**
+  - `attach_disabled` (Windows, Linux, macOS): игра читает свои флаги через
+    `HotSpotDiagnosticMXBean`. Без стража attach открыт, со стражем
+    `DisableAttachMechanism=true EnableDynamicAgentLoading=false`.
+  - Вручную: запуск с аргументами настоящих профилей modern и classic — флаги стоят, exit 0.
+
 ## 0.11.0 — присланные клавиши и клики без реального нажатия
 
 - **Что ловит.** Фоновые кликеры и отправители клавиш, которые не трогают очередь ввода, а шлют

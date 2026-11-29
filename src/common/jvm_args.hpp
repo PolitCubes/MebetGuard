@@ -71,4 +71,13 @@ bool allowed_value(std::string_view option, std::string_view value);
 // "-Xbootclasspath/a"), never its value, which may be a path.
 std::string option_name(std::string_view arg);
 
+// The options the guard adds itself, right after its own -agentpath, whatever the profile says: no
+// attach listener (jcmd, jconsole, VirtualMachine.attach find nothing to talk to) and, from Java 21
+// on (JEP 451), no agent loaded into the running JVM. `java_version` is JAVA_VERSION from the
+// runtime's release file ("25", "21.0.2", "1.8.0_402"). An older or unknown one gets only the first,
+// which every HotSpot knows: an option the JVM does not know keeps it from starting at all.
+std::vector<std::string> guard_options(const std::string& java_version);
+// 8 for "1.8.0_402", 21 for "21.0.2", 0 when it cannot be read.
+int java_major(const std::string& java_version);
+
 }  // namespace mebet::jvmargs

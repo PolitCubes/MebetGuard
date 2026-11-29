@@ -115,6 +115,12 @@ public class MebetTarget {
             } else if (action.startsWith("jit-hot ")) {
                 long ms = Long.parseLong(action.substring("jit-hot ".length()).trim());
                 System.out.println("TARGET did jit-hot " + jitHot(ms));
+            } else if (action.equals("attach-flags")) {
+                // Can anything attach to this JVM from outside (jcmd, an agent loaded into it later)?
+                String attach = vmOption("DisableAttachMechanism"), dynamic = vmOption("EnableDynamicAgentLoading");
+                System.out.println("TARGET flags DisableAttachMechanism=" + attach + " EnableDynamicAgentLoading=" + dynamic);
+                if (!"true".equals(attach) || "true".equals(dynamic)) System.out.println("TARGET attach possible");
+                System.out.println("TARGET did attach-flags");
             } else if (action.equals("secret")) {
                 // A value in native memory and its address, for a program that reads the game's memory
                 // (the parent-handle scenarios): it proves the read reached this very process.
@@ -169,6 +175,18 @@ public class MebetTarget {
     // A library loaded fine (a copy of a JDK one, made by the game itself), whose file then cannot be
     // opened any more — its permissions changed, as when a share drops or a folder is locked: it was
     // judged when it loaded, and the game must go on. Its permissions are put back afterwards.
+    // A HotSpot flag's value, or "absent" on a JVM that does not know it (EnableDynamicAgentLoading
+    // before Java 21: loading agents later is then always allowed).
+    private static String vmOption(String name) {
+        try {
+            com.sun.management.HotSpotDiagnosticMXBean b =
+                    java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class);
+            return b.getVMOption(name).getValue();
+        } catch (IllegalArgumentException e) {
+            return name.equals("EnableDynamicAgentLoading") ? "true" : "absent";
+        }
+    }
+
     private static String unreadableModule(String src) throws Exception {
         java.nio.file.Path dir = Paths.get("unreadable-" + ProcessHandle.current().pid()).toAbsolutePath();
         Files.createDirectories(dir);

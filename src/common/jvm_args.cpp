@@ -209,4 +209,30 @@ void prescan_switches(const std::string& raw, bool& reports_enabled, bool& error
     if (off("-Dmebet.errors=")) errors_enabled = false;
 }
 
+int java_major(const std::string& v) {
+    std::size_t i = 0;
+    auto number = [&]() {
+        int n = 0;
+        bool any = false;
+        while (i < v.size() && v[i] >= '0' && v[i] <= '9' && n < 10000) {
+            n = n * 10 + (v[i++] - '0');
+            any = true;
+        }
+        return any ? n : -1;
+    };
+    const int first = number();
+    if (first < 0) return 0;
+    if (first != 1) return first;
+    if (i >= v.size() || v[i] != '.') return 1;
+    ++i;
+    const int second = number();  // "1.8.0_402": the old scheme, the major is the second number
+    return second < 0 ? 0 : second;
+}
+
+std::vector<std::string> guard_options(const std::string& java_version) {
+    std::vector<std::string> out{"-XX:+DisableAttachMechanism"};
+    if (java_major(java_version) >= 21) out.push_back("-XX:-EnableDynamicAgentLoading");
+    return out;
+}
+
 }  // namespace mebet::jvmargs
