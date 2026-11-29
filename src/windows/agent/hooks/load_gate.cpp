@@ -12,6 +12,7 @@
 #include "core/timing.hpp"
 #include "core/watchdog.hpp"
 #include "core/win_util.hpp"
+#include "trust/file_identity.hpp"
 #include "json_writer.hpp"
 #include "mebet_trust_data.hpp"
 #include "report/cards.hpp"
@@ -220,8 +221,60 @@ bool own_read_on_this_thread() { return t_own_read > 0; }
 bool jvm_started() { return g_jvm_started.load(std::memory_order_acquire); }
 void set_jvm_started() { g_jvm_started.store(true, std::memory_order_release); }
 
+namespace {
+
+// The file of the ntdll the guard's hooks are in, as loaded (for WOW64: this process's own one).
+struct LoadedNtdll {
+    bool known = false;
+    trust::FileIdentity id{};
+};
+const LoadedNtdll& loaded_ntdll() {
+    static const LoadedNtdll n = [] {
+        LoadedNtdll r;
+        const HANDLE h = trust::open_read(win::module_path(GetModuleHandleW(L"ntdll.dll")));
+        if (h != INVALID_HANDLE_VALUE) {
+            r.known = trust::identity_of(h, r.id);
+            CloseHandle(h);
+        }
+        return r;
+    }();
+    return n;
+}
+
+// A second ntdll that can run code: an image section of a file named ntdll.dll (wherever it lies) or of
+// the very file the loaded one came from. The process's ntdll is mapped by the kernel when the process is
+// made; nothing in it creates one again — except to call its system-call stubs past the guard's hooks,
+// which are in the first. It has no imports to resolve: mapped, it works at once.
+bool second_ntdll(HANDLE file) {
+    const std::wstring path = trust::final_path(file);
+    if (iequals_ascii(win::file_name_of(path), L"ntdll.dll")) return true;
+    const LoadedNtdll& n = loaded_ntdll();
+    trust::FileIdentity id{};
+    return n.known && trust::identity_of(file, id) && id == n.id;
+}
+
+bool refuse_second_ntdll(HANDLE file) {
+    const std::wstring path = trust::final_path(file);
+    report::Event ev;
+    ev.type = "close.second_system_dll";
+    ev.level = report::Level::error;
+    ev.title = "Closed: a second copy of ntdll mapped as code (a way past the guard's hooks)";
+    JsonWriter w;
+    w.begin_object();
+    w.field("file", truncate_utf8(cards::anonymize(path), 512));
+    w.key("loaded_by").raw(cards::address_json(load_requester()));
+    w.end_object();
+    ev.extra_json = w.take();
+    ev.fingerprint = {ev.type, "ntdll"};
+    guard::signal(config::Module::hook_self_check, config::Reason::hook_tampered, L"ntdll.dll", std::move(ev));
+    return !config::closes(config::Module::hook_self_check);
+}
+
+}  // namespace
+
 bool on_image_section(HANDLE file) {
     if (!config::enabled(config::Module::module_trust)) return true;
+    if (config::enabled(config::Module::hook_self_check) && second_ntdll(file)) return refuse_second_ntdll(file);
     if (t_gate.busy) {
         // A load while this thread is verifying another file: the crypto providers were
         // warmed up before the hooks, so this should not happen; when it does, only a

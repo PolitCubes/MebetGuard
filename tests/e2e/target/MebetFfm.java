@@ -75,6 +75,7 @@ public final class MebetFfm {
             case "ffm-jam-sweep": return jamSweep();
             case "ffm-quick-alloc2": return quickAlloc2();
             case "ffm-quick-map-image": return quickMapImage(arg);
+            case "ffm-quick-second-ntdll": return quickSecondNtdll();
             case "ffm-quick-stale-unmap": return quickStaleUnmap();
             case "ffm-quick-limited-handle": return quickLimitedHandle();
             case "ffm-resource-read": return resourceRead(arg);
@@ -378,6 +379,35 @@ public final class MebetFfm {
                 0, PAGE_READONLY, MemorySegment.NULL, 0);
         if (view.address() == 0) throw new IllegalStateException("MapViewOfFile3 was refused");
         return "TARGET did ffm-quick-map-image (an unsigned image mapped at 0x" + Long.toHexString(view.address()) + ")";
+    }
+
+    // ntdll mapped once more from System32 (signed by Microsoft, in its place): its system-call stubs are
+    // not the ones the guard hooked. NtAllocateVirtualMemory(RWX) through the copy, shell code run — the
+    // allocation hooks never saw it; the game exits before any sweep could.
+    private static String quickSecondNtdll() throws Throwable {
+        String path = System.getenv("SystemRoot") + "\\System32\\ntdll.dll";
+        MemorySegment file = (MemorySegment) Win.CreateFileW.invokeExact(wstr(path), GENERIC_READ | GENERIC_EXECUTE,
+                FILE_SHARE_READ, MemorySegment.NULL, OPEN_EXISTING, 0, MemorySegment.NULL);
+        if (file.address() == 0 || file.address() == -1L) throw new IllegalStateException("cannot open " + path);
+        MemorySegment map = (MemorySegment) WinEx.CreateFileMapping2.invokeExact(file, MemorySegment.NULL,
+                SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_EXECUTE, PAGE_READONLY, SEC_IMAGE, 0L,
+                MemorySegment.NULL, MemorySegment.NULL, 0);
+        int closed = (int) Win.CloseHandle.invokeExact(file);
+        if (map.address() == 0) throw new IllegalStateException("CreateFileMapping2(SEC_IMAGE) of ntdll was refused");
+        MemorySegment proc = (MemorySegment) Win.GetCurrentProcess.invokeExact();
+        MemorySegment view = (MemorySegment) WinEx.MapViewOfFile3.invokeExact(map, proc, MemorySegment.NULL, 0L, 0L,
+                0, PAGE_READONLY, MemorySegment.NULL, 0);
+        if (view.address() == 0) throw new IllegalStateException("MapViewOfFile3 of ntdll was refused");
+        MemorySegment real = (MemorySegment) Win.GetModuleHandleW.invokeExact(wstr("ntdll.dll"));
+        long rva = Win.NTDLL.find("NtAllocateVirtualMemory").orElseThrow().address() - real.address();
+        MethodHandle alloc = LINKER.downcallHandle(MemorySegment.ofAddress(view.address() + rva),
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_INT, JAVA_INT));
+        MemorySegment base = ARENA.allocate(ADDRESS), size = ARENA.allocate(JAVA_LONG);
+        size.set(JAVA_LONG, 0, 4096L);
+        int st = (int) alloc.invokeExact(proc, base, 0L, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (st != 0) throw new IllegalStateException("NtAllocateVirtualMemory through the copy: 0x" + Integer.toHexString(st));
+        runCode(base.get(ADDRESS, 0).reinterpret(4096));
+        return "TARGET did ffm-quick-second-ntdll (RWX memory through a second ntdll, code ran)";
     }
 
     // A trusted image mapped as a view (MapViewOfFile: through the hooks, recorded as the module) and
