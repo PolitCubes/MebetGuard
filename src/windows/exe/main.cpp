@@ -10,7 +10,10 @@
 // Imports are kernel32 only; user32 is delay-loaded for the single error box below, so
 // AppInit_DLLs and global hooks cannot get in before the policy is set (ТЗ §4).
 
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <string>
 
 #include "agent_hash.hpp"
@@ -39,11 +42,16 @@ std::string utf8(const std::wstring& w);
 
 struct FailBox {
     std::wstring title, text;
+    int result = -1;     // what MessageBoxW answered: IDOK dismissed, 0 the call failed
+    DWORD error = 0;     // and why it failed
 };
 
 DWORD WINAPI fail_box_main(void* p) {
-    const auto* box = static_cast<const FailBox*>(p);
-    MessageBoxW(nullptr, box->text.c_str(), box->title.c_str(), MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+    auto* box = static_cast<FailBox*>(p);
+    SetLastError(0);
+    box->result = MessageBoxW(nullptr, box->text.c_str(), box->title.c_str(),
+                              MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+    box->error = GetLastError();
     return 0;
 }
 
@@ -51,6 +59,8 @@ DWORD WINAPI fail_box_main(void* p) {
 // The reason goes to the launcher log first; the window is skipped in test builds with
 // MEBET_TEST_NO_UI (a damaged-files close in a test hung on it), and it waits for the player at most
 // close_window_max_ms — a window nobody dismisses no longer keeps the process alive for good.
+bool reason_to_launcher_stage(const std::wstring& title, const std::wstring& text);
+
 [[noreturn]] void fail(Reason r, const std::wstring& detail) {
     const auto& d = mebet::config::reason(r);
     const std::string line = std::string("[Mebet] closed: ") + d.id + " (code " + std::to_string(d.exit_code) + ") " +
@@ -71,6 +81,9 @@ DWORD WINAPI fail_box_main(void* p) {
         box.text += std::to_wstring(d.exit_code);
         box.title = L"Mebet Anticheat — ";
         box.title += ru ? d.title_ru : d.title_en;
+        // The game's stage hands its window to the launcher's stage, which shows it once this process
+        // is gone (show_game_reason) — the game does not wait for the player.
+        if (reason_to_launcher_stage(box.title, box.text)) ExitProcess(static_cast<UINT>(d.exit_code));
         // No thread for it (out of resources): no box — shown here it would wait with no time limit.
         if (HANDLE t = CreateThread(nullptr, 0, &fail_box_main, &box, 0, nullptr)) {
             WaitForSingleObject(t, mebet::config::opt::close_window_max_ms);
@@ -125,6 +138,60 @@ bool read_all(HANDLE f, std::string& out) {
 // PROCESS_QUERY_LIMITED_INFORMATION on it, lets it run and hands its exit code back. The game itself
 // lets nobody hold more (scan/handles.cpp has no exception for the parent any more).
 constexpr wchar_t kGameStageVar[] = L"MEBET_GAME_STAGE";
+// The write end of a pipe from the launcher's stage, in the game's environment (its handle value): the
+// reason of a close goes there, and the launcher's stage shows the window after the game has ended.
+constexpr wchar_t kReasonPipeVar[] = L"MEBET_REASON_PIPE";
+
+bool reason_to_launcher_stage(const std::wstring& title, const std::wstring& text) {
+    wchar_t v[32];
+    const DWORD n = GetEnvironmentVariableW(kReasonPipeVar, v, 32);
+    if (!n || n >= 32) return false;
+    const HANDLE pipe = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(wcstoull(v, nullptr, 16)));
+    if (!pipe || GetFileType(pipe) != FILE_TYPE_PIPE) return false;
+    std::wstring msg = title;
+    msg.push_back(L'\0');
+    msg += text;
+    DWORD written = 0;
+    return WriteFile(pipe, msg.data(), static_cast<DWORD>(msg.size() * sizeof(wchar_t)), &written, nullptr) &&
+           written == msg.size() * sizeof(wchar_t);
+}
+
+// The game has ended. When it closed itself for a reason, the reason is in the pipe (title, NUL, text):
+// the window comes now, from this process — the game no longer runs behind it while it waits for the
+// player. The same rules as everywhere: none in test builds with MEBET_TEST_NO_UI, and no wait longer
+// than close_window_max_ms. What became of it goes to the launcher log, as the agent said it before.
+void show_game_reason(HANDLE pipe) {
+    DWORD avail = 0;
+    if (!pipe || !PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr) || avail < 4 || avail > 64 * 1024) return;
+    static std::wstring buf;
+    buf.assign(avail / sizeof(wchar_t), L'\0');
+    DWORD got = 0;
+    if (!ReadFile(pipe, &buf[0], avail, &got, nullptr)) return;
+    buf.resize(got / sizeof(wchar_t));
+    const auto sep = buf.find(L'\0');
+    if (sep == std::wstring::npos) return;
+    static FailBox box;  // lives until the process ends: the window thread is not waited for to the end
+    box.title = buf.substr(0, sep);
+    box.text = buf.substr(sep + 1);
+    wchar_t no_ui[2] = {};
+    if (mebet::config::kTestBuild && GetEnvironmentVariableW(L"MEBET_TEST_NO_UI", no_ui, 2) > 0) return;
+    std::string line;
+    const ULONGLONG t0 = GetTickCount64();
+    if (HANDLE t = CreateThread(nullptr, 0, &fail_box_main, &box, 0, nullptr)) {
+        const bool waited = WaitForSingleObject(t, mebet::config::opt::close_window_max_ms) == WAIT_TIMEOUT;
+        CloseHandle(t);
+        line = waited            ? "shown, not closed in " + std::to_string(mebet::config::opt::close_window_max_ms / 1000) +
+                                       " s: the launcher stage ends without it"
+               : box.result == 0 ? "the call failed (error " + std::to_string(box.error) + "), the launcher stage ends without it"
+                                 : "shown and dismissed after " + std::to_string(GetTickCount64() - t0) + " ms";
+    } else {
+        line = "no thread for it, the launcher stage ends without it";
+    }
+    line = "[Mebet] the reason window: " + line + " (by the launcher stage, the game already ended)\n";
+    DWORD written = 0;
+    const HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    if (err && err != INVALID_HANDLE_VALUE) WriteFile(err, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+}
 
 bool game_stage() {
     wchar_t v[4];
@@ -143,12 +210,24 @@ HANDLE inheritable(DWORD which) {
 
 [[noreturn]] void run_launcher_stage(const std::wstring& exe) {
     SetEnvironmentVariableW(kGameStageVar, L"1");
-    // Only the standard handles go to the game: the launcher's log pipes, nothing else this process has.
+    // Only the standard handles go to the game: the launcher's log pipes, nothing else this process has —
+    // and the write end of the reason pipe. Its buffer holds a reason many times over: the game's write
+    // never waits for this process to read.
     const HANDLE std_in = inheritable(STD_INPUT_HANDLE), std_out = inheritable(STD_OUTPUT_HANDLE),
                  std_err = inheritable(STD_ERROR_HANDLE);
-    HANDLE list[3];
+    HANDLE reason_read = nullptr, reason_write = nullptr;
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    if (CreatePipe(&reason_read, &reason_write, &inherit, 64 * 1024)) {
+        SetHandleInformation(reason_read, HANDLE_FLAG_INHERIT, 0);
+        wchar_t v[32];
+        swprintf(v, 32, L"%llx", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(reason_write)));
+        SetEnvironmentVariableW(kReasonPipeVar, v);
+    } else {
+        reason_read = reason_write = nullptr;
+    }
+    HANDLE list[4];
     DWORD count = 0;
-    for (HANDLE h : {std_in, std_out, std_err})
+    for (HANDLE h : {std_in, std_out, std_err, reason_write})
         if (h) list[count++] = h;
     SIZE_T attr_size = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
@@ -189,8 +268,9 @@ HANDLE inheritable(DWORD which) {
                                         nullptr, nullptr, &si.StartupInfo, &pi);
     const DWORD error = GetLastError();
     if (have_list) DeleteProcThreadAttributeList(attrs);
-    for (HANDLE h : {std_in, std_out, std_err})
-        if (h) CloseHandle(h);
+    for (HANDLE h : {std_in, std_out, std_err, reason_write})
+        if (h) CloseHandle(h);  // the game has its own copy of the write end: the pipe ends with the game
+    SetEnvironmentVariableW(kReasonPipeVar, nullptr);
     if (!started) fail(Reason::internal_error, L"CreateProcess " + std::to_wstring(error));
 
     // The game ends with this process (the launcher's "stop" kills this one). Nested jobs need Windows 8;
@@ -217,6 +297,7 @@ HANDLE inheritable(DWORD which) {
     DWORD code = 0;
     if (!GetExitCodeProcess(game, &code))
         code = static_cast<DWORD>(mebet::config::reason(Reason::internal_error).exit_code);
+    if (code != 0) show_game_reason(reason_read);
     ExitProcess(code);
 }
 

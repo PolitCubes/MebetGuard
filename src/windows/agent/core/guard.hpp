@@ -4,8 +4,9 @@
 // routing of every signal by the level of its module.
 //
 // Detections never end the process themselves (ТЗ §5): a hook denies the operation and calls
-// request_close(); the worker hides the game, shows the reason window, sends the report and
-// terminates with the reason's exit code. The one exception is the watchdog (core/watchdog.hpp):
+// request_close(); the worker hides the game, hands the reason to the wrapper's first stage (which
+// shows the window once the game is gone), sends the report and terminates with the reason's exit
+// code — without the first stage (a hand start) it shows the window itself, for a limited time. The one exception is the watchdog (core/watchdog.hpp):
 // when the guard's own threads are stopped, or a close is not carried out in time, there is no
 // worker left to rely on, and the watchdog — from its thread or from any hook — ends the
 // process itself.

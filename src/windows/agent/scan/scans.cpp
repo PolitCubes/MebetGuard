@@ -509,7 +509,8 @@ void sweep_memory(SweepMode mode) {
                         if (serial && !still_judged_file()) modules::remove_if(alloc, serial);
                     }
                 } else if (!periodic || refusal_stands(alloc, d)) {
-                    gate::deny_module(d, d.verdict.reason, mode == SweepMode::startup ? "startup" : "sweep");
+                    gate::deny_module(d, d.verdict.reason, mode == SweepMode::startup ? "startup" : "sweep",
+                                      mode == SweepMode::startup ? 0 : alloc);
                 }
                 continue;
             }
