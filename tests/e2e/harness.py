@@ -560,6 +560,86 @@ def probe_hold_handle(pid, proc):
     return winpriv.as_other("admin", hold)
 
 
+# Run as a program of its own: opens one thread of the game with THREAD_SET_CONTEXT — what an APC or a
+# hijack needs — and keeps it open. The thread is found by the system's thread list, not by the game.
+_HOLD_THREAD_SCRIPT = r'''
+import ctypes, ctypes.wintypes as w, sys, time
+k = ctypes.WinDLL("kernel32", use_last_error=True)
+class TE(ctypes.Structure):
+    _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("th32ThreadID", w.DWORD),
+                ("th32OwnerProcessID", w.DWORD), ("tpBasePri", ctypes.c_long), ("tpDeltaPri", ctypes.c_long),
+                ("dwFlags", w.DWORD)]
+k.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+k.OpenThread.restype = ctypes.c_void_p
+k.OpenThread.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+pid = int(sys.argv[1])
+snap = k.CreateToolhelp32Snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
+te = TE(); te.dwSize = ctypes.sizeof(TE)
+tid = 0
+ok = k.Thread32First(ctypes.c_void_p(snap), ctypes.byref(te))
+while ok:
+    if te.th32OwnerProcessID == pid:
+        tid = te.th32ThreadID
+        break
+    ok = k.Thread32Next(ctypes.c_void_p(snap), ctypes.byref(te))
+h = k.OpenThread(0x0010, 0, tid) if tid else None  # THREAD_SET_CONTEXT
+print("opened" if h else "denied (error %d)" % ctypes.get_last_error(), flush=True)
+if h:
+    time.sleep(float(sys.argv[2]))
+'''
+
+
+def probe_hold_thread_handle(pid, proc):
+    """An administrator's program holds a thread of the game open with THREAD_SET_CONTEXT (APC, hijack)
+    and does nothing else: no handle on the process, no code in the game, only that thread handle."""
+    import sys
+    if not _wait_line(proc, r"TARGET action: ", 60):
+        return "PROBE thread handle: the game never got to its action"
+
+    def hold():
+        p = subprocess.Popen([sys.executable, "-I", "-c", _HOLD_THREAD_SCRIPT, str(pid), str(HOLD_SECONDS_HANDLE)],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            out, _ = p.communicate(timeout=HOLD_SECONDS_HANDLE + 30)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, _ = p.communicate()
+        line = (out.strip().splitlines() or ["(no output)"])[0]
+        return ("PROBE thread handle %s, held %d s" % (line, HOLD_SECONDS_HANDLE) if line == "opened"
+                else "PROBE thread handle " + line)
+    return winpriv.as_other("admin", hold)
+
+
+# The same hold as _HOLD_SCRIPT, by Windows PowerShell: a program signed by Microsoft that runs whatever
+# it is told — its signature says nothing of what holds the game open in it.
+_HOLD_PS = (
+    "$s = '[DllImport(\"kernel32.dll\", SetLastError=true)] public static extern System.IntPtr OpenProcess(uint a, bool i, uint p);';"
+    "$k = Add-Type -MemberDefinition $s -Name K -Namespace M -PassThru;"
+    "$h = $k::OpenProcess(0x1010, $false, %d);"
+    "if ($h -ne [System.IntPtr]::Zero) { Write-Output 'opened'; Start-Sleep -Seconds %d } else { Write-Output 'denied' }")
+
+
+def probe_hold_handle_ps(pid, proc):
+    """An administrator's PowerShell holds the game open for reading its memory (an external ESP as a
+    script): VM_READ | QUERY_LIMITED, nothing else."""
+    if not _wait_line(proc, r"TARGET action: ", 60):
+        return "PROBE handle: the game never got to its action"
+
+    def hold():
+        p = subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                              _HOLD_PS % (pid, HOLD_SECONDS_HANDLE)],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            out, _ = p.communicate(timeout=HOLD_SECONDS_HANDLE + 60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, _ = p.communicate()
+        line = (out.strip().splitlines() or ["(no output)"])[-1]
+        return ("PROBE powershell handle %s, held %d s" % (line, HOLD_SECONDS_HANDLE) if line == "opened"
+                else "PROBE powershell handle " + line)
+    return winpriv.as_other("admin", hold)
+
+
 def probe_image_patch(pid, proc):
     """An administrator's program writes 32 bytes into the code of jvm.dll in the running game — into the
     padding after the end of a code section, so the game itself runs on — past every hook: the image stays
@@ -637,6 +717,7 @@ def probe_image_patch(pid, proc):
 PROBES = {"open_process": probe_open_process, "hold_process": probe_hold_process, "remote_code": probe_remote_code,
           "hold_all_but_spinner": probe_hold_all_but_spinner, "remote_code_moving": probe_remote_code_moving,
           "hold_handle": probe_hold_handle, "image_patch": probe_image_patch, "parent_read": probe_parent_read,
+          "hold_thread_handle": probe_hold_thread_handle, "hold_handle_ps": probe_hold_handle_ps,
           "open_process_read": probe_open_process_read,
           "extension:appinit": probe_extension("appinit"), "extension:appcert": probe_extension("appcert")}
 
@@ -995,6 +1076,22 @@ def _handle_expect(game, other):
     return {}
 
 
+def _thread_handle_expect(game, other):
+    """A thread handle is told by its object's address only: hidden from a standard-user game on 24H2+,
+    the same documented limit as for process handles."""
+    import sys
+    if game == "user" and sys.getwindowsversion().build >= 26100:
+        return dict(guard="known_limit", proof=[r"PROBE thread handle opened"])
+    return {}
+
+
+def _ps_handle_expect(game, other):
+    import sys
+    if game == "user" and sys.getwindowsversion().build >= 26100:
+        return dict(guard="known_limit", proof=[r"PROBE powershell handle opened"])
+    return {}
+
+
 def _inject_expect(done, reason):
     """Injection from another program: the guard's DACL keeps out a program of the same user (or an
     elevated one without SeDebugPrivilege) — it cannot even open the game. An administrator with
@@ -1338,6 +1435,18 @@ SCENARIOS = [
         proof=[r"PROBE handle opened, held \d+ s"], expect=_handle_expect,
         title="Чужая программа администратора держит игру открытой на чтение памяти (внешний ESP)",
         build=lambda ctx, native, jar: dict(action="none", iters=40)),
+    # A thread of the game held open with THREAD_SET_CONTEXT (APC, hijack) — no process handle at all.
+    _sc(id="foreign_handles_thread", kind="attack", module="foreign_handles", os=WIN, ingame=True, needs_admin=True,
+        guard="close:foreign_handle", probe="hold_thread_handle", timeout=90, marker="TARGET exit",
+        proof=[r"PROBE thread handle opened, held \d+ s"], expect=_thread_handle_expect,
+        title="Чужая программа администратора держит поток игры с THREAD_SET_CONTEXT",
+        build=lambda ctx, native, jar: dict(action="none", iters=40)),
+    # The same read handle, held by a program signed by Microsoft that runs any script: not a holder.
+    _sc(id="foreign_handles_code_host", kind="attack", module="foreign_handles", os=WIN, ingame=True, needs_admin=True,
+        guard="close:foreign_handle", probe="hold_handle_ps", timeout=120, marker="TARGET exit",
+        proof=[r"PROBE powershell handle opened, held \d+ s"], expect=_ps_handle_expect,
+        title="PowerShell администратора (подпись Microsoft) держит игру открытой на чтение памяти",
+        build=lambda ctx, native, jar: dict(action="none", iters=60)),
     _sc(id="process_dacl_open", kind="attack", module="process_dacl", os=WIN, guard="neutralize",
         title="Чужая программа открывает процесс на запись памяти и потоки",
         marker="PROBE open-process granted", probe="open_process", proof=[r"PROBE open-process denied"],

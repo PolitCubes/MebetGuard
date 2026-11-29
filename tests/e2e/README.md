@@ -207,6 +207,8 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `process_dacl` | чужая программа: `OpenProcess` на запись памяти и создание потоков | DACL не пускает | — | ✅ (Windows) |
 | `foreign_handles` | родитель игры (лаунчер) читает её память хэндлом от `CreateProcess` | нейтрализовать: хэндл родителя — на первую стадию | — | ✅ (Windows) |
 | `foreign_handles` | своя программа запускает игру мимо первой стадии и держит хэндл от `CreateProcess` | закрыть до JVM | 227 | ✅ (Windows) |
+| `foreign_handles` | программа администратора держит поток игры с `THREAD_SET_CONTEXT` | закрыть | 227 | ⬜ (Windows, админ: только CI) |
+| `foreign_handles` | PowerShell администратора (подпись Microsoft) держит игру на чтение памяти | закрыть | 227 | ⬜ (Windows, админ: только CI) |
 | `foreign_threads` | APC: `QueueUserAPC(LoadLibraryExW)` в поток игры, один и во все | закрыть (слой, который увидит) | 213/215/227 | 🟡 (Windows, мягкая) |
 | `foreign_threads` | special user APC: `NtQueueApcThreadEx`, без экспортированной функции | закрыть (слой, который увидит) | 213/215/227 | ✅ (Windows x64/arm64) |
 | `foreign_threads` | перехват потока: контекст спящего потока уведён на `LoadLibraryExW` и возвращён | закрыть (слой, который увидит) | 213/215/227 | 🟡 (Windows, мягкая) |
