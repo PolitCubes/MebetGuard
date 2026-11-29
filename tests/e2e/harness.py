@@ -130,10 +130,21 @@ class Ctx:
 
 def run_cmd(cmd, env, timeout, cwd=None):
     """Run a build tool, merging stderr into stdout. Returns (exit_code, output, timed_out).
-    A string command is a shell line (the MSVC setup, see _with_msvc)."""
-    p = subprocess.Popen(cmd if isinstance(cmd, str) else [str(c) for c in cmd], env=env, cwd=cwd,
-                         shell=isinstance(cmd, str), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                         encoding="utf-8", errors="replace")
+    A string command is a shell line (the MSVC setup, see _with_msvc).
+
+    A just-built executable is caught by Defender's on-write scan on a developer's machine and the
+    start fails with WinError 225 before the process exists ("the file contains a virus"); the scan
+    is over a moment later, so the start is retried a few times."""
+    for attempt in range(6):
+        try:
+            p = subprocess.Popen(cmd if isinstance(cmd, str) else [str(c) for c in cmd], env=env, cwd=cwd,
+                                 shell=isinstance(cmd, str), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, encoding="utf-8", errors="replace")
+            break
+        except OSError as e:
+            if getattr(e, "winerror", None) != 225 or attempt == 5:
+                raise
+            time.sleep(1.5)
     try:
         out, _ = p.communicate(timeout=timeout)
         return p.returncode, out, False
