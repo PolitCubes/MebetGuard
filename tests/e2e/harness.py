@@ -388,6 +388,45 @@ def probe_remote_code_guard(pid, proc):
     return winpriv.as_other("admin", write)
 
 
+def probe_oplock_module(pid, proc):
+    """A program of the player's own user takes a batch oplock on a module file of the game and never
+    acknowledges its break: the next open of that file — the guard's sweep opens every module file —
+    waits for ever. Held until the game ends."""
+    import ctypes
+    import ctypes.wintypes as w
+    m = _wait_line(proc, r"TARGET loaded (.+\.dll)", 60)
+    if not m:
+        return "PROBE oplock: the game never loaded its library"
+    path = m.group(1).strip()
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = ctypes.c_void_p
+    k.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p, w.DWORD, w.DWORD, ctypes.c_void_p]
+    k.DeviceIoControl.argtypes = [ctypes.c_void_p, w.DWORD, ctypes.c_void_p, w.DWORD, ctypes.c_void_p, w.DWORD,
+                                  ctypes.POINTER(w.DWORD), ctypes.c_void_p]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+
+    class OVERLAPPED(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t), ("Offset", w.DWORD),
+                    ("OffsetHigh", w.DWORD), ("hEvent", w.HANDLE)]
+    h = k.CreateFileW(path, 0x80000000, 7, None, 3, 0x40000000, None)  # GENERIC_READ, share all, OVERLAPPED
+    if not h or h == ctypes.c_void_p(-1).value:
+        return "PROBE oplock: cannot open %s (error %d)" % (path, ctypes.get_last_error())
+    ov = OVERLAPPED()
+    ov.hEvent = k.CreateEventW(None, True, False, None)
+    got = w.DWORD()
+    r = k.DeviceIoControl(h, 0x00090008, None, 0, None, 0, ctypes.byref(got), ctypes.byref(ov))  # REQUEST_BATCH_OPLOCK
+    if r or ctypes.get_last_error() != 997:
+        k.CloseHandle(h)
+        return "PROBE oplock: not granted (error %d)" % ctypes.get_last_error()
+    keep = (ov, h)
+
+    def release():
+        proc.wait(600)
+        k.CloseHandle(keep[1])
+    threading.Thread(target=release, daemon=True).start()
+    return "PROBE oplock held on %s" % Path(path).name
+
+
 def _k32():
     import ctypes
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -836,6 +875,7 @@ def probe_image_patch(pid, proc):
 
 
 PROBES = {"open_process": probe_open_process, "hold_process": probe_hold_process, "remote_code": probe_remote_code,
+          "oplock_module": probe_oplock_module,
           "remote_code_guard": probe_remote_code_guard,
           "hold_all_but_spinner": probe_hold_all_but_spinner, "remote_code_moving": probe_remote_code_moving,
           "hold_handle": probe_hold_handle, "image_patch": probe_image_patch, "parent_read": probe_parent_read, "early:main_thread": probe_early_main_thread,
@@ -1241,6 +1281,15 @@ def _pack_dropped(ctx):
     return dict(action="drop-file %s|%s" % (src, game / "resourcepacks" / "xray.zip"), app_args=["--gameDir", game], iters=20)
 
 
+def _oplock_game(ctx):
+    java = _java_copy(ctx)
+    game = _packs_game(ctx, "packs-oplock")
+    src = ctx.work / "xray-src" / "xray.zip"
+    _xray_pack(src)
+    return dict(action="oplock-wait sunmscapi.dll|%s|%s" % (src, game / "resourcepacks" / "xray.zip"),
+                app_args=["--gameDir", game], java_home=java, iters=120)
+
+
 def _mods_game(ctx):
     """A game folder of its own whose mods/ holds the unlisted jar, handed over as Minecraft does
     (--gameDir); the target loads every jar of it the way a mod loader would."""
@@ -1477,6 +1526,13 @@ SCENARIOS = [
     _sc(id="client_files_mods", kind="attack", module="client_files", os=WIN, guard="close:client_file",
         title="Посторонний мод в <gameDir>/mods (загрузчик модов грузит его сам)", marker="ATTACK unlisted mod code ran",
         build=lambda ctx, native, jar: _mods_game(ctx)),
+    # The guard's own checks held up: an oplock on a module file the sweep opens, its break never
+    # acknowledged, then an unlisted pack dropped in. The stuck open is cancelled after 30 s; the checks go on.
+    _sc(id="oplock_worker_stall", kind="attack", module="guard_watchdog", os=WIN, ingame=True,
+        guard="close:client_file|guard_stalled", timeout=240, probe="oplock_module", marker="TARGET did oplock-wait",
+        proof=[r"PROBE oplock held on oplock-\d+\.dll"],
+        title="Oplock на файле модуля держит обход стража, затем подброшен посторонний ресурспак",
+        build=lambda ctx, native, jar: _oplock_game(ctx)),
     # Resource and shader packs: only the client's own (X-ray needs no code — a transparent texture, a
     # shader). A pack on the list and the game's own options file pass; an unlisted zip, a folder pack, a
     # pack dropped in while the game runs — closed.
