@@ -12,9 +12,11 @@
 #include <vector>
 
 #include "config.hpp"
+#include "core/guard.hpp"
 #include "core/watchdog.hpp"
 #include "core/win_util.hpp"
 #include "hooks/load_gate.hpp"
+#include "json_writer.hpp"
 #include "mebet_trust_data.hpp"
 #include "strings.hpp"
 
@@ -459,6 +461,33 @@ std::uint64_t content_edge(HANDLE file, std::uint64_t size) {
     return any ? h : 0;
 }
 
+// Test builds: MEBET_TEST_SLOW_VERIFY=<file name>:<ms> makes the check of that file take that much
+// longer, as a cold catalog cache or an antivirus reading the file first does (e2e slow_verify_*).
+void test_slow_check(const std::wstring& path) {
+    if (!config::kTestBuild) return;
+    static const std::wstring spec = win::env(L"MEBET_TEST_SLOW_VERIFY");
+    const auto colon = spec.rfind(L':');
+    if (colon == std::wstring::npos || !iequals_ascii(win::file_name_of(path), spec.substr(0, colon))) return;
+    Sleep(static_cast<DWORD>(wcstoul(spec.c_str() + colon + 1, nullptr, 10)));
+}
+
+// A check that took longer than verify_timeout_ms and still found the file allowed: said once per file.
+void report_slow_allowed(const Decision& d, double ms) {
+    report::Event ev;
+    ev.type = "report.slow_verification";
+    ev.level = report::Level::warning;
+    ev.title = "Report: a module check took longer than the limit and found it allowed";
+    JsonWriter w;
+    w.begin_object();
+    w.field("file", to_utf8(win::file_name_of(d.facts.path)));
+    w.field("rule", d.verdict.rule);
+    w.field("ms", static_cast<std::uint64_t>(ms));
+    w.end_object();
+    ev.extra_json = w.take();
+    ev.fingerprint = {ev.type, to_utf8(lower_ascii(win::file_name_of(d.facts.path)))};
+    guard::defer_event(std::move(ev));
+}
+
 Decision decide(HANDLE file, const std::wstring& path_hint) {
     watchdog::SlowWork slow;  // a signature or catalog check shows nothing while it runs
     State& st = state();
@@ -553,6 +582,7 @@ Decision decide(HANDLE file, const std::wstring& path_hint) {
         }
     }
 
+    test_slow_check(f.path);
     d.ms = ms_since(t0);
     // The limit is on the time the check took, not on the time the game was held meanwhile: a
     // game paused as a whole (Suspend in a task manager) in the middle of a library load came
@@ -564,10 +594,17 @@ Decision decide(HANDLE file, const std::wstring& path_hint) {
         const double seen_ms = static_cast<double>(watchdog::witnessed_100ns() - witnessed0) / 10000.0 + 1500.0;
         if (seen_ms < judged_ms) judged_ms = seen_ms;
     }
+    // A check that ran past the limit and came to a refusal may have been cut short somewhere inside
+    // (a catalog service that never answered: no signer, "not listed") — the refusal says so (220). One
+    // that came to "allowed" was not: a signature does not stop being valid with time, and refusing it
+    // closed the game for a cold catalog cache, an antivirus reading the file first, a slow disk.
     if (judged_ms > static_cast<double>(config::opt::verify_timeout_ms)) {
-        v.allowed = false;
-        v.reason = config::Reason::verify_timeout;
-        v.rule = "timeout";
+        if (v.allowed) {
+            report_slow_allowed(d, judged_ms);
+        } else {
+            v.reason = config::Reason::verify_timeout;
+            v.rule = "timeout";
+        }
     }
 
     if (f.identity_known && v.reason != config::Reason::verify_timeout) {
