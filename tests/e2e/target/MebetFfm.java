@@ -79,6 +79,7 @@ public final class MebetFfm {
             case "ffm-quick-limited-handle": return quickLimitedHandle();
             case "ffm-resource-read": return resourceRead(arg);
             case "ffm-jit-thread": return jitThread();
+            case "ffm-bridge-alloc": return bridgeAlloc();
             case "ffm-jit-native": return jitNative();
             default: return "TARGET did nothing (unknown ffm action " + p[0] + ")";
         }
@@ -136,6 +137,21 @@ public final class MebetFfm {
         if (code.address() == 0) throw new IllegalStateException("VirtualAlloc(RWX) was refused");
         runCode(code.reinterpret(4096));
         return "TARGET did ffm-exec-alloc (native code ran from Java)";
+    }
+
+    // The same VirtualAlloc(RWX), asked through user32: CallWindowProcW calls the "window procedure" it is
+    // handed with the four arguments it is handed. The first frame above kernelbase is then user32's, a
+    // module of the OS — the request looked like Windows' own.
+    private static String bridgeAlloc() throws Throwable {
+        SymbolLookup user32 = SymbolLookup.libraryLookup("user32.dll", ARENA);
+        MethodHandle callWindowProc = LINKER.downcallHandle(user32.find("CallWindowProcW").orElseThrow(),
+                FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, JAVA_INT, JAVA_LONG, JAVA_LONG));
+        MemorySegment virtualAlloc = Win.K32.find("VirtualAlloc").orElseThrow();
+        long p = (long) callWindowProc.invokeExact(virtualAlloc, MemorySegment.NULL, 4096,
+                (long) (MEM_COMMIT | MEM_RESERVE), (long) PAGE_EXECUTE_READWRITE);
+        if (p == 0) throw new IllegalStateException("VirtualAlloc(RWX) through CallWindowProcW was refused");
+        runCode(MemorySegment.ofAddress(p).reinterpret(4096));
+        return "TARGET did ffm-bridge-alloc (native code ran from Java, memory asked through user32)";
     }
 
     // VirtualAlloc(PAGE_READWRITE), write code, VirtualProtect(PAGE_EXECUTE_READ), call it.

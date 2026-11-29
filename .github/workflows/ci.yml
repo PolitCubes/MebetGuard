@@ -188,7 +188,7 @@ jobs:
       features: >-
         ["foreign_exec_alloc", "foreign_exec_protect", "ex_exec_alloc", "stale_unmap_exec", "limited_handle_exec",
          "image_page_protect", "foreign_exec_moving", "image_patch_outside", "jit_thread_start",
-         "jit_register_natives"]
+         "jit_register_natives", "bridge_exec_alloc"]
 
   e2e-win-outside:
     needs: build-windows-binaries
