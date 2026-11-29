@@ -38,4 +38,10 @@ unsigned hidden_image(std::uintptr_t allocation_base);
 // The address lies in memory this module has made non-executable.
 bool stopped(std::uintptr_t address);
 
+// The current thread, in its DLL_THREAD_ATTACH, never reaches its start routine: a user APC queued to
+// it now runs when the loader is done with the thread and before its start (the loader tests for APCs
+// on the way out), and never returns. For a start in memory that cannot be made non-executable — the
+// JVM's code cache, which the whole game runs in — the thread itself is what is stopped.
+void park_before_start();
+
 }  // namespace mebet::stop

@@ -124,6 +124,14 @@ unsigned hidden_image(std::uintptr_t allocation_base) {
     return changed;
 }
 
+namespace {
+void NTAPI park_apc(ULONG_PTR) {
+    for (;;) SleepEx(INFINITE, FALSE);  // the close is on its way; the watchdog ends a stalled one
+}
+}  // namespace
+
+void park_before_start() { QueueUserAPC(&park_apc, GetCurrentThread(), 0); }
+
 unsigned foreign_code(std::uintptr_t address) {
     unsigned changed = 0;
     MEMORY_BASIC_INFORMATION at{};
