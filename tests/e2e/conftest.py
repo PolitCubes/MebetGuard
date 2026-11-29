@@ -20,6 +20,8 @@ def pytest_addoption(parser):
                 help="fail instead of skipping a scenario that cannot run here (CI)")
     g.addoption("--expect-dev-mode", action="store_true",
                 help="the guard is a release build and this machine is in dev mode: run the dev_mode scenario")
+    g.addoption("--client-java", default=None,
+                help="the Java the launcher hands out (updates/java25-…): runs the java_files scenarios")
     g.addoption("--paths", default=None, choices=paths.VARIANTS,
                 help="run from awkward folders — copies of the guard and the JDK, the work dir (paths.py)")
 
@@ -33,7 +35,8 @@ def _not_here(item, config):
     params = getattr(item, "callspec", None)
     sc = params.params.get("sc") if params else None
     if sc is not None:
-        return host not in sc["os"] or (sc["needs_dev_mode"] and not config.getoption("--expect-dev-mode"))
+        return (host not in sc["os"] or (sc["needs_dev_mode"] and not config.getoption("--expect-dev-mode"))
+                or (sc["needs_client_java"] and not config.getoption("--client-java")))
     if item.path.name == "test_paths.py":
         variant = config.getoption("--paths")
         return host != "windows" or not variant or paths.beyond_name(variant) is None
@@ -72,6 +75,8 @@ def ctx(request):
         pytest.fail("нет java: %s" % c.java)
     c.no_skip = request.config.getoption("--no-skip")
     c.expect_dev_mode = request.config.getoption("--expect-dev-mode")
+    cj = request.config.getoption("--client-java")
+    c.client_java = Path(cj).resolve() if cj else None
     harness.build_fixtures(c)
     return c
 

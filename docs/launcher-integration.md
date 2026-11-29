@@ -90,6 +90,7 @@
 | 228 | `image_patched` | Код доверенной библиотеки изменён в памяти |
 | 229 | `wine` | Клиент для Windows запущен через Wine или Proton |
 | 230 | `client_file` | Jar в classpath или мод в `mods/` не из списка файлов клиента |
+| 231 | `java_file` | Файл Java клиента (не DLL/EXE) изменён, лишний или не на своём месте |
 
 ## Правки лаунчера и профилей (ТЗ §16)
 
@@ -107,6 +108,9 @@
   `tools/snap_client.py <LaunchServer>/updates/<профиль> <профиль> > config/client/<профиль>.txt`
   и пересборка стража. Снимок — с папки LaunchServer: в ней есть все необязательные моды, в
   копии клиента у игрока — только включённые. Jar не из снимка закроет клиент с кодом 230.
+- Обновление Java клиента (новая Liberica в `updates/java25-…`): новый снимок
+  `tools/snap_java.py <LaunchServer>/updates/<java> <ос>/<арх> > config/java/<ос>-<арх>.txt` и пересборка
+  стража — иначе клиент закроется с кодом 231. Для платформы без снимка проверка не работает.
 - Профили: `-XX:-EnableDynamicAgentLoading`; `-Dorg.lwjgl.opengl.libname` с полным путём к
   `opengl32.dll` из System32; `-Dsun.java2d.d3d=false`; токен ванильного главного класса
   в командной строке (`-DFabricMcEmu= net.minecraft.client.main.Main `) — для профиля

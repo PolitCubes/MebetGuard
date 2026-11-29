@@ -29,6 +29,10 @@
 pytest tests/e2e -v --guard <MebetGuard> --java <JAVA_HOME> [--untrusted-native <lib>]
 ```
 
+Сценариям `java_files_*` нужна Java, которую раздаёт лаунчер, — та, чей снимок вшит (`config/java/`): CI её не
+знает, а тестовая сборка Java не из снимков пропускает. Они идут только с `--client-java <папка>`
+(например, `%APPDATA%/PolitCubes/updates/java25-windows-amd64`), в остальных прогонах их нет.
+
 Сценарий `dev_mode` (prod-сборка на машине в dev-режиме закрывается с 203) в обычном прогоне
 пропускается: с любой другой сборкой или машиной он пройти не может. Его включает
 `--expect-dev-mode` — так его запускает CI на prod-сборке.
@@ -170,6 +174,8 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `client_files` | легит: jar из списка файлов клиента (`config/client/test.txt`) в classpath | не мешать | — | ✅ (Windows) |
 | `client_files` | посторонний jar в classpath | закрыть | 230 | ✅ (Windows) |
 | `client_files` | посторонний мод в `<gameDir>/mods` | закрыть | 230 | ✅ (Windows) |
+| `java_files` | легит: Java клиента без изменений | не мешать | — | ✅ (Windows, `--client-java`) |
+| `java_files` | изменённый файл Java клиента (`conf/net.properties`) | закрыть | 231 | ✅ (Windows, `--client-java`) |
 | `env_hardening` | чужой агент через `JDK_JAVA_OPTIONS` | нейтрализовать | — | ✅ |
 | `jvm_agents` | агент-модуль JDK в рантайме (`System.loadLibrary("instrument")`) | закрыть | 217 | ✅ (Windows) |
 | `jvm_agents` | внешний attach к JVM | закрыть | 216 | ⬜ |
