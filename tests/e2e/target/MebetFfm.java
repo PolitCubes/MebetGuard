@@ -80,6 +80,7 @@ public final class MebetFfm {
             case "ffm-quick-second-ntdll": return quickSecondNtdll();
             case "ffm-quick-writable-image": return quickWritableImage();
             case "ffm-jvmti": return jvmti(arg);
+            case "ffm-quick-hook-page": return quickHookPage();
             case "ffm-quick-stale-unmap": return quickStaleUnmap();
             case "ffm-quick-limited-handle": return quickLimitedHandle();
             case "ffm-resource-read": return resourceRead(arg);
@@ -383,6 +384,34 @@ public final class MebetFfm {
                 0, PAGE_READONLY, MemorySegment.NULL, 0);
         if (view.address() == 0) throw new IllegalStateException("MapViewOfFile3 was refused");
         return "TARGET did ffm-quick-map-image (an unsigned image mapped at 0x" + Long.toHexString(view.address()) + ")";
+    }
+
+    // A page of ntdll that holds one of the guard's hooks made writable (PAGE_READWRITE, not executable):
+    // where the original bytes go back in before it is made executable again. One of the section/view
+    // functions, on a page none of the memory functions the JVM calls all the time shares (made
+    // non-executable for a moment, without the guard nothing else happens), put back at once.
+    private static String quickHookPage() throws Throwable {
+        long page = 0;
+        java.util.Set<Long> busy = new java.util.HashSet<>();
+        for (String f : new String[] {"NtProtectVirtualMemory", "NtAllocateVirtualMemory", "NtFreeVirtualMemory",
+                "NtQueryVirtualMemory", "NtWaitForSingleObject", "NtDelayExecution", "NtYieldExecution"})
+            Win.NTDLL.find(f).ifPresent(s -> busy.add(s.address() & ~0xFFFL));
+        for (String f : new String[] {"NtUnmapViewOfSectionEx", "NtMapViewOfSectionEx", "NtCreateSectionEx",
+                "NtUnmapViewOfSection", "NtMapViewOfSection", "NtCreateSection"}) {
+            var s = Win.NTDLL.find(f);
+            if (s.isPresent() && !busy.contains(s.get().address() & ~0xFFFL)) {
+                page = s.get().address() & ~0xFFFL;
+                System.out.println("TARGET hook page of " + f + " at 0x" + Long.toHexString(page));
+                break;
+            }
+        }
+        if (page == 0) throw new IllegalStateException("no hooked function on a quiet page of ntdll");
+        MemorySegment seg = MemorySegment.ofAddress(page).reinterpret(4096);
+        MemorySegment old = ARENA.allocate(JAVA_INT), tmp = ARENA.allocate(JAVA_INT);
+        int ok = (int) Win.VirtualProtect.invokeExact(seg, 1L, PAGE_READWRITE, old);
+        if (ok == 0) throw new IllegalStateException("VirtualProtect(PAGE_READWRITE) on the hook page was refused");
+        int back = (int) Win.VirtualProtect.invokeExact(seg, 1L, old.get(JAVA_INT, 0), tmp);
+        return "TARGET did ffm-quick-hook-page (a page of the guard's hooks made writable)";
     }
 
     // ---- A JVMTI environment from Java: JNI_GetCreatedJavaVMs, GetEnv(JVMTI_VERSION_1_2), and with it ----

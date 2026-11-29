@@ -271,7 +271,8 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     guard::add_periodic("handles", sweep, &handles::sweep, config::Module::foreign_handles);
     guard::add_periodic("integrity", sweep, &integrity::sweep, config::Module::image_integrity);
     guard::add_periodic("debugger", sweep, &env::check_debugger, config::Module::debugger);
-    guard::add_periodic("hooks", sweep, &hooks::self_check, config::Module::hook_self_check);
+    // Every second, not every sweep: a hook removed is found while what removed it has hardly begun.
+    guard::add_periodic("hooks", 1000, &hooks::self_check, config::Module::hook_self_check);
     guard::add_periodic("jni-table", 1000, &jvm::check_integrity, config::Module::hook_self_check);
     guard::add_periodic("time", 30000, &env::check_time, config::Module::time_check);
     guard::add_periodic("input", config::kLimit_input_report_interval_s * 1000u,

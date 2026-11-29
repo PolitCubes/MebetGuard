@@ -190,6 +190,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `jvm_agents` | FFM: JVMTI-окружение из Java (`GetEnv` через `JavaVM` и по оригинальной таблице из памяти jvm.dll) | закрыть | 216 | ✅ (Windows x64/arm64) |
 | `jvm_agents` | FFM + JVMTI: `RedefineClasses` класса JDK (окружение в обход `GetEnv`, тестовая сборка) | закрыть | 216 | ✅ (Windows x64/arm64) |
 | `hook_self_check` | FFM + JVMTI: `SetJNIFunctionTable` убирает `DefineClass` стража | закрыть | 219 | ✅ (Windows x64/arm64) |
+| `hook_self_check` | FFM: страница ntdll с хуками стража сделана записываемой (`PAGE_READWRITE`) | закрыть | 219 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | FFM: `VirtualAlloc(RWX)` через user32 `CallWindowProcW` (первый кадр — модуль ОС) | закрыть | 215 | ✅ (Windows x64/arm64) |
 | `foreign_threads` | FFM: поток, стартующий в заглушке upcall (кэш кода JVM) | закрыть, поток не доходит до старта | 213 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | FFM + JNI: `RegisterNatives` перепривязывает `Runtime.gc` к коду в кэше кода JVM | отказ в привязке, закрыть | 215 | ✅ (Windows x64/arm64) |
