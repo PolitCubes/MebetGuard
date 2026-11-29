@@ -1104,6 +1104,17 @@ def _edit_net_properties(java):
         fh.write("\n# changed by the e2e java_files scenario\n")
 
 
+def _crafted_header(ctx):
+    """A "DLL" whose PE header offset (e_lfanew) points 4 GB away: refused, and its card must not read there."""
+    dst = ctx.work / "crafted" / "crafted-header.dll"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    b = bytearray(4096)
+    b[0:2] = b"MZ"
+    b[0x3C:0x40] = (0xFFFFFFF0).to_bytes(4, "little")
+    dst.write_bytes(bytes(b))
+    return dict(action="load-crafted " + str(dst))
+
+
 def _system32():
     return Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 
@@ -1318,6 +1329,12 @@ SCENARIOS = [
         title="Опция JVM не из списка: свой системный загрузчик классов (-Djava.system.class.loader)",
         marker="ATTACK system class loader ran",
         build=lambda ctx, native, jar: dict(jvm_args=["-Djava.system.class.loader=MebetMarkerLoader"])),
+    # A file made to break the guard's own parsing (its PE header offset 4 GB away): refused and closed,
+    # not a guard reading past its buffer inside the load hook — that hung the game.
+    _sc(id="module_trust_crafted_header", kind="attack", module="module_trust", os=WIN, ingame=True,
+        guard="close:untrusted_module", marker="TARGET did load-crafted", timeout=60,
+        title="DLL с заголовком, указывающим за 4 ГБ (e_lfanew = 0xFFFFFFF0): отказ и закрытие, не зависание",
+        build=lambda ctx, native, jar: _crafted_header(ctx)),
     # Microsoft's signature where Microsoft's files are not, and engines that run any code on a signed host.
     _sc(id="module_trust_ms_elsewhere", kind="attack", module="module_trust", os=WIN, ingame=True,
         guard="close:untrusted_module", title="Копия подписанной Microsoft библиотеки вне системных папок (рядом с игрой)",

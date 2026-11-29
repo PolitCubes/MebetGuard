@@ -427,6 +427,30 @@ bool sha256_of(HANDLE file, Sha256Digest& out, std::uint64_t max_bytes) {
 // confined to the middle (which a two-ends fingerprint missed). Not a security hash; it only keeps a
 // cached allow from outliving the content it was about, and a full signature check still runs on a miss.
 // 0 when nothing could be read, and 0 is never treated as a match (see the cache lookup).
+// The file is a PE image at all: "MZ", a header offset inside the file, "PE\0\0" there. Read through the
+// handle being judged, at explicit offsets, in 64 bits.
+bool looks_like_pe(HANDLE file, std::uint64_t size) {
+    auto read_at = [&](std::uint64_t off, void* out, DWORD n) {
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFu);
+        ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+        DWORD got = 0;
+        return ReadFile(file, out, n, &got, &ov) && got == n;
+    };
+    if (!size) {
+        LARGE_INTEGER li{};
+        if (!GetFileSizeEx(file, &li) || li.QuadPart <= 0) return false;
+        size = static_cast<std::uint64_t>(li.QuadPart);
+    }
+    unsigned char dos[0x40];
+    if (size < sizeof(dos) || !read_at(0, dos, sizeof(dos)) || dos[0] != 'M' || dos[1] != 'Z') return false;
+    std::uint32_t e = 0;
+    std::memcpy(&e, dos + 0x3C, 4);
+    if (static_cast<std::uint64_t>(e) + 24 > size) return false;
+    unsigned char sig[4];
+    return read_at(e, sig, 4) && std::memcmp(sig, "PE\0\0", 4) == 0;
+}
+
 std::uint64_t content_edge(HANDLE file, std::uint64_t size) {
     std::uint64_t h = 1469598103934665603ULL;  // FNV-1a
     auto fold = [&](const unsigned char* p, std::size_t n) {
@@ -530,10 +554,20 @@ Decision decide(HANDLE file, const std::wstring& path_hint) {
     Verdict& v = d.verdict;
     bool decided = false;
 
+    // 0. Not a PE image at all (a "DLL" of any other bytes): refused before any signature check. On such a
+    //    file WinVerifyTrust tries every other subject format (scripts, MSI, APPX, CAB…) and loads their
+    //    SIP libraries — inside the load hook, under the loader lock, where the COM catalog among them hung
+    //    the game for good. The system would not load it as an image anyway.
+    const std::uint64_t size = f.identity_known ? f.identity.size : 0;
+    if (!looks_like_pe(file, size)) {
+        v.allowed = false;
+        v.rule = "not_an_image";
+        decided = true;
+    }
+
     // 1. Hashes: only when a listed native or a denylisted file has this exact size, so a
     //    86 MB GPU driver is never hashed for nothing (ТЗ §5).
-    const std::uint64_t size = f.identity_known ? f.identity.size : 0;
-    if ((f.identity_known && hash_size_listed(size)) || denylist_has_file_hashes()) {
+    if (!decided && ((f.identity_known && hash_size_listed(size)) || denylist_has_file_hashes())) {
         f.hashed = sha256_of(file, f.sha256, 512ull << 20);
         if (f.hashed) {
             if (const char* id = denied_file_hash(f.sha256)) {

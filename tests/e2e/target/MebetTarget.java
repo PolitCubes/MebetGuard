@@ -115,6 +115,19 @@ public class MebetTarget {
             } else if (action.startsWith("jit-hot ")) {
                 long ms = Long.parseLong(action.substring("jit-hot ".length()).trim());
                 System.out.println("TARGET did jit-hot " + jitHot(ms));
+            } else if (action.startsWith("load-crafted ")) {
+                // A broken image: the system refuses it whatever happens — what matters is that the game
+                // gets that far, and on past it (the guard must close cleanly, not hang in its hook).
+                String path = action.substring("load-crafted ".length()).trim();
+                try {
+                    System.load(path);
+                } catch (Throwable t) {
+                    System.out.println("TARGET load refused: " + t.getClass().getSimpleName());
+                }
+                System.out.flush();
+                // The guard's close is asynchronous: give it time — the game must not outlive it.
+                Thread.sleep(5000);
+                System.out.println("TARGET did load-crafted");
             } else if (action.equals("attach-flags")) {
                 // Can anything attach to this JVM from outside (jcmd, an agent loaded into it later)?
                 String attach = vmOption("DisableAttachMechanism"), dynamic = vmOption("EnableDynamicAgentLoading");

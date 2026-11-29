@@ -162,8 +162,11 @@ bool in_bridge_export(std::uintptr_t base, std::uintptr_t pc) {
     for (DWORD k = 0; k < ex->NumberOfNames; ++k) {
         if (ords[k] >= ex->NumberOfFunctions || funcs[ords[k]] != start || names[k] >= image_size) continue;
         const char* name = reinterpret_cast<const char*>(base + names[k]);
-        for (const char* prefix : kBridgeExports)
-            if (std::strncmp(name, prefix, std::strlen(prefix)) == 0) return true;
+        const std::size_t room = image_size - names[k];  // a name never read past the image's end
+        for (const char* prefix : kBridgeExports) {
+            const std::size_t len = std::strlen(prefix);
+            if (len <= room && std::strncmp(name, prefix, len) == 0) return true;
+        }
     }
     return false;
 }
