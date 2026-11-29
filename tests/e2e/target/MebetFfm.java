@@ -542,17 +542,18 @@ public final class MebetFfm {
         return "TARGET did ffm-jit-native (a native method bound to code the JVM generated)";
     }
 
-    // A signed library copied next to the game, loaded (allowed) and unloaded, then its file replaced
+    // A signed library copied into the game's Java, loaded (allowed) and unloaded, then its file replaced
     // in place by an unsigned one of the same size and loaded again: a verdict kept by the file's id and
     // size — both unchanged by a write in place — let it in with no new check. The copy is one of the
-    // Java's own (its publisher's signature holds anywhere); a Microsoft one is no longer let in at all
-    // outside the system's folders.
+    // Java's own: neither a Microsoft nor a BellSoft signature lets a file in outside its own folders.
     private static String quickOverwrite(String nativePath) throws Throwable {
         Path sys = Path.of(System.getProperty("java.home"), "bin", "freetype.dll");
         byte[] cheat = Files.readAllBytes(Path.of(nativePath));
         long size = Files.size(sys);
         if (cheat.length > size) throw new IllegalStateException(nativePath + " is bigger than " + sys);
-        Path p = Path.of("overwrite-" + ProcessHandle.current().pid() + ".dll").toAbsolutePath();
+        // Inside the game's Java (a copy in a folder its user writes into, as the client's is): the only
+        // place a JDK library's signature lets a file in.
+        Path p = Path.of(System.getProperty("java.home"), "bin", "overwrite-" + ProcessHandle.current().pid() + ".dll");
         Files.copy(sys, p, StandardCopyOption.REPLACE_EXISTING);
         try (Arena a = Arena.ofConfined()) {
             SymbolLookup.libraryLookup(p, a);

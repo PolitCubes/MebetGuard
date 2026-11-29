@@ -212,6 +212,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `process_dacl` | чужая программа: `OpenProcess` на запись памяти и создание потоков | DACL не пускает | — | ✅ (Windows) |
 | `process_dacl` | программа пользователя открывает главный поток игры в первые мгновения (`THREAD_SET_CONTEXT`) | DACL не пускает | — | ✅ (Windows) |
 | `module_trust` | копия подписанной Microsoft библиотеки вне системных папок | закрыть | 210 | ✅ (Windows) |
+| `module_trust` | DLL с подписью BellSoft вне папки Java игры | закрыть | 210 | ✅ (Windows) |
 | `module_trust` | проверка подписанной DLL дольше лимита (11 с из 10) | пропустить + отчёт | — | ✅ (Windows) |
 | `module_trust` | проверка неподписанной DLL дольше лимита | закрыть | 220 | ✅ (Windows) |
 | `module_trust` | «DLL» с заголовком за 4 ГБ (`e_lfanew = 0xFFFFFFF0`, не PE) — сломать разбор стража | закрыть, не зависнуть | 210 | ✅ (Windows) |

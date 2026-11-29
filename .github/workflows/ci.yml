@@ -178,7 +178,8 @@ jobs:
     with:
       features: >-
         ["module_trust_load", "jvm_agent_module", "ex_image_map", "overwrite_cached_dll",
-         "module_trust_ms_elsewhere", "module_trust_code_host", "slow_verify_refused", "module_trust_crafted_header"]
+         "module_trust_ms_elsewhere", "module_trust_code_host", "slow_verify_refused", "module_trust_crafted_header",
+         "module_trust_java_elsewhere"]
 
   e2e-win-code:
     needs: build-windows-binaries

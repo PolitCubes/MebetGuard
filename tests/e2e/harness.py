@@ -1089,6 +1089,31 @@ def _agent(jar):
     return "-javaagent:" + str(jar)
 
 
+def _java_copy(ctx):
+    """The test JDK in the work folder, as the client's Java sits in the player's profile: a folder its
+    user can write into. Hard links where the volume allows (instant), copies otherwise; without what no
+    JVM reads (jmods, headers, sources, legal)."""
+    dst = ctx.work / "java-copy"
+    if (dst / "release").exists():
+        return dst
+    skip_dirs = {"jmods", "include", "legal", "demo", "man"}
+    src = Path(ctx.java_home)
+    for root, dirs, files in os.walk(src):
+        rel = Path(root).relative_to(src)
+        if rel == Path("."):
+            dirs[:] = [d for d in dirs if d not in skip_dirs]
+        (dst / rel).mkdir(parents=True, exist_ok=True)
+        for f in files:
+            if rel == Path("lib") and f == "src.zip":
+                continue
+            s, d = Path(root) / f, dst / rel / f
+            try:
+                os.link(s, d)
+            except OSError:
+                shutil.copy2(s, d)
+    return dst
+
+
 def _client_java_copy(ctx, name, edit=None):
     """A copy of the client's Java in the work folder, made once; `edit(copy)` changes it."""
     dst = ctx.work / name
@@ -1113,6 +1138,14 @@ def _crafted_header(ctx):
     b[0x3C:0x40] = (0xFFFFFFF0).to_bytes(4, "little")
     dst.write_bytes(bytes(b))
     return dict(action="load-crafted " + str(dst))
+
+
+def _java_dll_elsewhere(ctx):
+    dst = ctx.work / "java-elsewhere" / "sunmscapi.dll"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not dst.exists():
+        shutil.copyfile(Path(ctx.java_home) / "bin" / "sunmscapi.dll", dst)
+    return dict(action="load-native " + str(dst))
 
 
 def _system32():
@@ -1297,7 +1330,7 @@ SCENARIOS = [
     # it was judged when it loaded.
     _sc(id="module_file_unreadable", kind="legit", module="module_trust", os=WIN, guard="allow", timeout=60,
         title="Файл загруженной библиотеки стал нечитаемым (права сменились)", marker="TARGET did unreadable-module",
-        build=lambda ctx, native, jar: dict(action="unreadable-module " + str(ctx.java_home / "bin" / "sunmscapi.dll"))),
+        build=lambda ctx, native, jar: dict(action="unreadable-module sunmscapi.dll", java_home=_java_copy(ctx))),
     # The icon or the version of an unsigned file, read as a file dialog does: the file is mapped as an
     # image that can run no code (LoadLibraryEx AS_IMAGE_RESOURCE) — no module to judge.
     _sc(id="resource_read_unsigned", kind="legit", module="module_trust", os=WIN, needs_ffm=True, needs_native=True,
@@ -1335,6 +1368,11 @@ SCENARIOS = [
         guard="close:untrusted_module", marker="TARGET did load-crafted", timeout=60,
         title="DLL с заголовком, указывающим за 4 ГБ (e_lfanew = 0xFFFFFFF0): отказ и закрытие, не зависание",
         build=lambda ctx, native, jar: _crafted_header(ctx)),
+    # Our Java's publisher outside our Java: a BellSoft DLL copied next to the game is no part of the runtime.
+    _sc(id="module_trust_java_elsewhere", kind="attack", module="module_trust", os=WIN, ingame=True,
+        guard="close:untrusted_module", marker="TARGET did load-native",
+        title="DLL с подписью BellSoft вне папки Java игры (скопирована рядом с игрой)",
+        build=lambda ctx, native, jar: _java_dll_elsewhere(ctx)),
     # Microsoft's signature where Microsoft's files are not, and engines that run any code on a signed host.
     _sc(id="module_trust_ms_elsewhere", kind="attack", module="module_trust", os=WIN, ingame=True,
         guard="close:untrusted_module", title="Копия подписанной Microsoft библиотеки вне системных папок (рядом с игрой)",
@@ -1473,7 +1511,7 @@ SCENARIOS = [
         ingame=True, guard="close:untrusted_module", marker="TARGET did ffm-quick-overwrite",
         proof=[r"TARGET first load allowed"],
         title="FFM: подписанная DLL выгружена и перезаписана на месте неподписанной того же размера",
-        build=lambda ctx, native, jar: dict(action="ffm-quick-overwrite " + str(native))),
+        build=lambda ctx, native, jar: dict(action="ffm-quick-overwrite " + str(native), java_home=_java_copy(ctx))),
     # Code written from outside and kept moving (probe remote_code_moving): found once, closed.
     _sc(id="foreign_exec_moving", kind="attack", module="foreign_exec_memory", os=WIN, ingame=True, needs_admin=True,
         guard="close:foreign_code", timeout=60, probe="remote_code_moving", marker="TARGET exit",

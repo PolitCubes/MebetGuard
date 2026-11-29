@@ -28,6 +28,7 @@ struct State {
     SRWLOCK lock = SRWLOCK_INIT;
     std::map<FileIdentity, Decision> cache;
     std::wstring java_home;
+    std::wstring java_home_final;  // the same folder as the file system names it (junctions resolved)
     std::vector<std::wstring> display_dirs;  // WHQL rule (ТЗ §6 «Правила сверки подписей»)
     FileIdentity self_id{}, exe_id{};
     bool self_known = false, exe_known = false;
@@ -163,6 +164,21 @@ int publisher_of(const Signer& s, const std::wstring& path, bool* new_cert) {
     return -1;
 }
 
+// Inside the game's Java folder: as configured, or as the file system names it — a file's path comes from
+// its handle (GetFinalPathNameByHandle), and a client folder moved behind a junction names another way.
+bool in_java_home(const std::wstring& path) {
+    const State& s = state();
+    return (!s.java_home.empty() && win::path_under(path, s.java_home)) ||
+           (!s.java_home_final.empty() && win::path_under(path, s.java_home_final));
+}
+
+bool in_java_bin(const std::wstring& path) {
+    const State& s = state();
+    const std::wstring dir = win::dir_of(path);
+    return (!s.java_home.empty() && iequals_ascii(dir, s.java_home + L"\\bin")) ||
+           (!s.java_home_final.empty() && iequals_ascii(dir, s.java_home_final + L"\\bin"));
+}
+
 // The current user's profile folder from the machine's own list (ProfileList, by the user's SID): the
 // environment says what the launcher put in it, the registry here only an administrator changes.
 std::wstring user_profile_dir() {
@@ -213,8 +229,7 @@ bool microsoft_place(const std::wstring& path) {
     // The C runtime the Java runtime brings in its bin folder (the VC++ redistributable: vcruntime,
     // msvcp, ucrtbase, the api-ms-win forwarders): the client's Java lives in the user's profile, its
     // jvm.dll loads these from next to java.exe. Only these names, only there — not any Microsoft file.
-    const std::wstring& home = state().java_home;
-    if (home.empty() || !iequals_ascii(win::dir_of(path), home + L"\\bin")) return false;
+    if (!in_java_bin(path)) return false;
     const std::wstring name = lower_ascii(win::file_name_of(path));
     const auto starts = [&](const wchar_t* p) { return name.compare(0, wcslen(p), p) == 0; };
     const bool dll = name.size() > 4 && name.compare(name.size() - 4, 4, L".dll") == 0;
@@ -247,6 +262,12 @@ bool apply_signers(const Signatures& sigs, const std::wstring& path, Verdict& v)
         }
         bool fresh = false;
         const int p = publisher_of(s, path, &fresh);
+        // Our Java's publisher is trusted for our Java: its files in the game's Java folder. A BellSoft
+        // DLL anywhere else — copied next to the game, an old JDK's — is not the runtime the game runs.
+        if (p >= 0 && std::strcmp(config::kPublishers[p].group, "java") == 0 && !in_java_home(path)) {
+            v.rule = "java_elsewhere";
+            continue;
+        }
         if (p >= 0) {
             v.allowed = true;
             v.publisher = p;
@@ -342,6 +363,15 @@ const char* trust_name(Trust t) {
 void init_engine(const std::wstring& java_home) {
     State& s = state();
     s.java_home = win::full_path(java_home);
+    {
+        const HANDLE dir = CreateFileW(s.java_home.c_str(), FILE_READ_ATTRIBUTES,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                       FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (dir != INVALID_HANDLE_VALUE) {
+            s.java_home_final = final_path(dir);
+            CloseHandle(dir);
+        }
+    }
     collect_display_dirs(s.display_dirs);
     // Microsoft's places, read now (registry, token): not first inside the load gate, where a module
     // the registry itself loaded would come back into the half-built list.
@@ -375,7 +405,7 @@ void init_engine(const std::wstring& java_home) {
 
 const std::wstring& java_home() { return state().java_home; }
 
-bool is_java_dir_file(const std::wstring& path) { return win::path_under(path, state().java_home); }
+bool is_java_dir_file(const std::wstring& path) { return in_java_home(path); }
 
 namespace {
 
