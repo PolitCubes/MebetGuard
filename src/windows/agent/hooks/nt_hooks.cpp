@@ -284,42 +284,48 @@ NTSTATUS NTAPI hook_NtUnmapViewOfSectionEx(HANDLE process, PVOID base, ULONG fla
 // ---------------------------------------------------------------------------------------
 // 4. NtAllocateVirtualMemory / 10. NtAllocateVirtualMemoryEx — fast path: executable protection
 //    not requested.
+// Judged, called and recorded on the hook's own copies of the caller's base and size (as map_view): read
+// twice from the caller's memory, another thread could change them in between — what was judged would
+// not be what the system did, and what was recorded not what it allocated.
 template <typename Real>
 NTSTATUS allocate(const char* operation, HANDLE process, PVOID* base, PSIZE_T size, ULONG protect, Real real) {
     if (!tls_ready()) {
         if (execguard::executable(protect) && execguard::is_current_process(process)) return kAccessDenied;
-        return real();
+        return real(base, size);
     }
     watchdog::check_from_hook();
-    if (!execguard::executable(protect) || guard::shutting_down() || !execguard::is_current_process(process)) {
-        return real();
+    if (!execguard::executable(protect) || guard::shutting_down() || !execguard::is_current_process(process) ||
+        !base || !size) {
+        return real(base, size);
     }
+    PVOID lbase = *base;
+    SIZE_T lsize = *size;
     const execguard::Requester req = execguard::find_requester();
-    if (!execguard::may_create_exec(req, operation, base && *base ? reinterpret_cast<std::uintptr_t>(*base) : 0,
-                                    size ? *size : 0))
-        return kAccessDenied;
+    if (!execguard::may_create_exec(req, operation, reinterpret_cast<std::uintptr_t>(lbase), lsize)) return kAccessDenied;
     const int op = exec::op_begin();
-    const NTSTATUS s = real();
-    if (nt::ok(s) && base && *base && size) {
-        execguard::record(reinterpret_cast<std::uintptr_t>(*base), *size, req, exec::Source::allocate);
-    }
+    const NTSTATUS s = real(&lbase, &lsize);
+    if (nt::ok(s) && lbase) execguard::record(reinterpret_cast<std::uintptr_t>(lbase), lsize, req, exec::Source::allocate);
     exec::op_end(op);
+    if (nt::ok(s)) {
+        *base = lbase;
+        *size = lsize;
+    }
     return s;
 }
 
 NTSTATUS NTAPI hook_NtAllocateVirtualMemory(HANDLE process, PVOID* base, ULONG_PTR zero_bits, PSIZE_T size,
                                             ULONG type, ULONG protect) {
     if (is_token(base, 3)) return canary(3);
-    return allocate("NtAllocateVirtualMemory", process, base, size, protect, [&] {
-        return real_NtAllocateVirtualMemory(process, base, zero_bits, size, type, protect);
+    return allocate("NtAllocateVirtualMemory", process, base, size, protect, [&](PVOID* b, PSIZE_T s) {
+        return real_NtAllocateVirtualMemory(process, b, zero_bits, s, type, protect);
     });
 }
 
 NTSTATUS NTAPI hook_NtAllocateVirtualMemoryEx(HANDLE process, PVOID* base, PSIZE_T size, ULONG type, ULONG protect,
                                               PVOID extended, ULONG extended_count) {
     if (is_token(base, 9)) return canary(9);
-    return allocate("NtAllocateVirtualMemoryEx", process, base, size, protect, [&] {
-        return real_NtAllocateVirtualMemoryEx(process, base, size, type, protect, extended, extended_count);
+    return allocate("NtAllocateVirtualMemoryEx", process, base, size, protect, [&](PVOID* b, PSIZE_T s) {
+        return real_NtAllocateVirtualMemoryEx(process, b, s, type, protect, extended, extended_count);
     });
 }
 
@@ -366,19 +372,27 @@ NTSTATUS NTAPI hook_NtProtectVirtualMemory(HANDLE process, PVOID* base, PSIZE_T 
         return real_NtProtectVirtualMemory(process, base, size, protect, old);
     }
     watchdog::check_from_hook();
-    if (base && *base && size && !guard::shutting_down() && config::enabled(config::Module::hook_self_check) &&
-        on_hook_page(reinterpret_cast<std::uintptr_t>(*base), *size) && execguard::is_current_process(process) &&
-        refuse_hook_page_protect(reinterpret_cast<std::uintptr_t>(*base), *size, protect)) {
+    if (!base || !size || guard::shutting_down()) return real_NtProtectVirtualMemory(process, base, size, protect, old);
+    // One read of the caller's base and size: judged and changed is the same range (see allocate).
+    PVOID lbase = *base;
+    SIZE_T lsize = *size;
+    const auto addr = reinterpret_cast<std::uintptr_t>(lbase);
+    auto call = [&]() {
+        const NTSTATUS st = real_NtProtectVirtualMemory(process, &lbase, &lsize, protect, old);
+        if (nt::ok(st)) {
+            *base = lbase;
+            *size = lsize;
+        }
+        return st;
+    };
+    if (lbase && config::enabled(config::Module::hook_self_check) && on_hook_page(addr, lsize) &&
+        execguard::is_current_process(process) && refuse_hook_page_protect(addr, lsize, protect)) {
         return kAccessDenied;
     }
-    if (!execguard::executable(protect) || guard::shutting_down() || !base || !size ||
-        !execguard::is_current_process(process)) {
-        return real_NtProtectVirtualMemory(process, base, size, protect, old);
-    }
-    const auto addr = reinterpret_cast<std::uintptr_t>(*base);
+    if (!execguard::executable(protect) || !lbase || !execguard::is_current_process(process)) return call();
     MEMORY_BASIC_INFORMATION mbi{};
     const bool on_image = modules::find(addr) ||
-                          (VirtualQuery(*base, &mbi, sizeof(mbi)) && mbi.Type == MEM_IMAGE);
+                          (VirtualQuery(lbase, &mbi, sizeof(mbi)) && mbi.Type == MEM_IMAGE);
     if (on_image) {
         // An image page made executable (relocations, import tables, a module's own self-modification,
         // a trusted overlay's hooks) belongs to the load gate. Only code the JVM itself never emits such
@@ -387,18 +401,16 @@ NTSTATUS NTAPI hook_NtProtectVirtualMemory(HANDLE process, PVOID* base, PSIZE_T 
         // hooked bytes — is judged here. The loader and every module (trusted or merely unrecognized)
         // pass, so no honest self-decrypting or relocating image is denied.
         const execguard::Requester req = execguard::find_requester();
-        if (req.from_jvm_code && !execguard::may_create_exec(req, "NtProtectVirtualMemory", addr, *size))
+        if (req.from_jvm_code && !execguard::may_create_exec(req, "NtProtectVirtualMemory", addr, lsize))
             return kAccessDenied;
-        return real_NtProtectVirtualMemory(process, base, size, protect, old);
+        return call();
     }
-    if (exec::covers(addr, addr + (*size ? *size : 1))) {
-        return real_NtProtectVirtualMemory(process, base, size, protect, old);
-    }
+    if (exec::covers(addr, addr + (lsize ? lsize : 1))) return call();
     const execguard::Requester req = execguard::find_requester();
-    if (!execguard::may_create_exec(req, "NtProtectVirtualMemory", addr, *size)) return kAccessDenied;
+    if (!execguard::may_create_exec(req, "NtProtectVirtualMemory", addr, lsize)) return kAccessDenied;
     const int op = exec::op_begin();
-    const NTSTATUS s = real_NtProtectVirtualMemory(process, base, size, protect, old);
-    if (nt::ok(s)) execguard::record(reinterpret_cast<std::uintptr_t>(*base), *size, req, exec::Source::protect);
+    const NTSTATUS s = call();
+    if (nt::ok(s)) execguard::record(reinterpret_cast<std::uintptr_t>(lbase), lsize, req, exec::Source::protect);
     exec::op_end(op);
     return s;
 }
@@ -408,20 +420,32 @@ NTSTATUS NTAPI hook_NtProtectVirtualMemory(HANDLE process, PVOID* base, PSIZE_T 
 NTSTATUS NTAPI hook_NtFreeVirtualMemory(HANDLE process, PVOID* base, PSIZE_T size, ULONG type) {
     if (is_token(base, 5)) return canary(5);
     if (tls_ready()) watchdog::check_from_hook();
-    if (guard::shutting_down() || !base || !*base || !exec::find(reinterpret_cast<std::uintptr_t>(*base))) {
-        return real_NtFreeVirtualMemory(process, base, size, type);
-    }
-    if (!execguard::is_current_process(process)) return real_NtFreeVirtualMemory(process, base, size, type);
+    if (guard::shutting_down() || !base || !size) return real_NtFreeVirtualMemory(process, base, size, type);
+    // One read of the caller's base and size, for the look-up and for the call alike. Read twice, an
+    // unrecorded address could be looked up while another thread put a recorded one in its place: that
+    // region freed, its record left behind — and memory allocated there later would pass as allowed.
+    PVOID lbase = *base;
+    SIZE_T lsize = *size;
+    auto call = [&]() {
+        const NTSTATUS st = real_NtFreeVirtualMemory(process, &lbase, &lsize, type);
+        if (nt::ok(st)) {
+            *base = lbase;
+            *size = lsize;
+        }
+        return st;
+    };
+    if (!lbase || !exec::find(reinterpret_cast<std::uintptr_t>(lbase))) return call();
+    if (!execguard::is_current_process(process)) return call();
     std::uintptr_t begin = 0, end = 0;
     const bool release = (type & MEM_RELEASE) != 0;
-    const bool range = release && execguard::allocation_range(reinterpret_cast<std::uintptr_t>(*base), &begin, &end);
-    const NTSTATUS s = real_NtFreeVirtualMemory(process, base, size, type);
+    const bool range = release && execguard::allocation_range(reinterpret_cast<std::uintptr_t>(lbase), &begin, &end);
+    const NTSTATUS s = call();
     if (nt::ok(s)) {
         if (range) {
             exec::forget(begin, end);
-        } else if (size) {
-            const auto b = reinterpret_cast<std::uintptr_t>(*base);
-            exec::forget(b, b + *size);
+        } else {
+            const auto b = reinterpret_cast<std::uintptr_t>(lbase);
+            exec::forget(b, b + lsize);
         }
     }
     return s;

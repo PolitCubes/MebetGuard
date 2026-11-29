@@ -33,7 +33,7 @@ void remember(std::uintptr_t begin, std::uintptr_t end) {
 }
 
 bool executable(const MEMORY_BASIC_INFORMATION& m) {
-    return m.State == MEM_COMMIT && (m.Protect & 0xF0) && !(m.Protect & PAGE_GUARD);
+    return m.State == MEM_COMMIT && (m.Protect & 0xF0);  // PAGE_GUARD on it stops nothing: the first touch clears it
 }
 
 // Executable memory the table vouches for: recorded with a trust (the JIT, an overlay's thunks,

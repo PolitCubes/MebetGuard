@@ -188,6 +188,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `foreign_threads` | `CreateRemoteThread` в чужой код | закрыть | 213 | ⬜ (Windows, натив) |
 | `hidden_images` | ручной маппинг образа | закрыть | 214 | ⬜ (Windows, натив) |
 | `foreign_exec_memory` | FFM из Java: `VirtualAlloc(RWX)` + шелл-код | закрыть | 215 | ✅ (Windows x64/arm64) |
+| `foreign_exec_memory` | чужая программа (админ) пишет исполняемый код и помечает его `PAGE_GUARD` | обход → закрыть | 215 | ✅ (Windows) |
 | `hook_self_check` | FFM: вторая копия ntdll из System32, `NtAllocateVirtualMemory(RWX)` через неё мимо хуков | закрыть | 219 | ✅ (Windows x64/arm64) |
 | `jvm_agents` | FFM: JVMTI-окружение из Java (`GetEnv` через `JavaVM` и по оригинальной таблице из памяти jvm.dll) | закрыть | 216 | ✅ (Windows x64/arm64) |
 | `jvm_agents` | FFM + JVMTI: `RedefineClasses` класса JDK (окружение в обход `GetEnv`, тестовая сборка) | закрыть | 216 | ✅ (Windows x64/arm64) |
