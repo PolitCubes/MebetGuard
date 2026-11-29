@@ -1462,6 +1462,11 @@ SCENARIOS = [
         guard="close:foreign_code", marker="TARGET did ffm-quick-alloc2",
         title="FFM: VirtualAlloc2(RWX) (NtAllocateVirtualMemoryEx) + шелл-код, выход до обхода",
         build=lambda ctx, native, jar: dict(action="ffm-quick-alloc2")),
+    # A second ntdll mapped from System32: its system-call stubs are not the hooked ones.
+    _sc(id="second_ntdll", kind="attack", module="hook_self_check", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:hook_tampered", marker="TARGET did ffm-quick-second-ntdll",
+        title="FFM: вторая копия ntdll из System32 и NtAllocateVirtualMemory(RWX) через неё мимо хуков",
+        build=lambda ctx, native, jar: dict(action="ffm-quick-second-ntdll")),
     _sc(id="ex_image_map", kind="attack", module="module_trust", os=WIN, needs_ffm=True, needs_native=True,
         ingame=True, guard="close:untrusted_module", marker="TARGET did ffm-quick-map-image",
         title="FFM: образ неподписанной DLL через CreateFileMapping2 + MapViewOfFile3 (Ex), выход до обхода",
