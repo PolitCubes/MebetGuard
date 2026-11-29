@@ -398,18 +398,41 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
      * leave ssp / TargetFramePointer / P1Home…P4Home of the context in use, and the thread sits in
      * them once it is put back. The stack pointer is the found one too, not the entry stack in our
      * section — with its own stack the thread no longer depends on a view that is unmapped at the
-     * teardown. A thread may carry extra suspensions of its own (the JVM parks threads that way). */
+     * teardown. A thread may carry extra suspensions of its own (the JVM parks threads that way).
+     *
+     * A thread that never reached the stub (still in its syscall: the written context went with the
+     * return) has run on past the found instruction pointer, and writing the found file back would
+     * rewind it over work in progress — the game died with 0xC0000005 on that. Its own state is
+     * what to keep then, so it is read now and only the stack pointer is put back. */
     const DWORD end = GetTickCount() + (moved ? 2000 : 4000);
     while (*flag && GetTickCount() < end) Sleep(5);
+    const int reached = *flag == 0;
     SuspendThread(t);
-    const BOOL restored = SetThreadContext(t, &after) != 0;
+    BOOL restored = 0;
+    if (reached) {
+        restored = SetThreadContext(t, &after) != 0;
+    } else {
+        CONTEXT live;
+        memset(&live, 0, sizeof(live));
+        live.ContextFlags = CTX_FLAGS;
+        if (GetThreadContext(t, &live)) {
+#if defined(_M_X64) || defined(__x86_64__)
+            live.Rsp = (DWORD64)start.Rsp;
+#elif defined(_M_IX86) || defined(__i386__)
+            live.Esp = (DWORD)start.Esp;
+#else
+            live.Sp = (DWORD64)start.Sp;
+#endif
+            restored = SetThreadContext(t, &live) != 0;
+        }
+    }
     ResumeThread(t);
     CloseHandle(t);
     if (getenv("MEBET_TRACE")) {
-        printf("INJECTOR try tid %lu flag %ld restored %d\n", (unsigned long)tid, (long)*flag, (int)restored);
+        printf("INJECTOR try tid %lu reached %d restored %d\n", (unsigned long)tid, reached, (int)restored);
         fflush(stdout);
     }
-    return *flag == 0 && restored;
+    return reached && restored;
 }
 
 /* The same, on one named thread: the game prints its own sleeping main thread, so the caller can
