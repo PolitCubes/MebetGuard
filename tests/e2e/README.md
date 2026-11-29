@@ -186,6 +186,8 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `foreign_threads` | `CreateRemoteThread` в чужой код | закрыть | 213 | ⬜ (Windows, натив) |
 | `hidden_images` | ручной маппинг образа | закрыть | 214 | ⬜ (Windows, натив) |
 | `foreign_exec_memory` | FFM из Java: `VirtualAlloc(RWX)` + шелл-код | закрыть | 215 | ✅ (Windows x64/arm64) |
+| `foreign_threads` | FFM: поток, стартующий в заглушке upcall (кэш кода JVM) | закрыть, поток не доходит до старта | 213 | ✅ (Windows x64/arm64) |
+| `foreign_exec_memory` | FFM + JNI: `RegisterNatives` перепривязывает `Runtime.gc` к коду в кэше кода JVM | отказ в привязке, закрыть | 215 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | FFM из Java: `VirtualAlloc(RW)` → `VirtualProtect(RX)` + шелл-код | закрыть | 215 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | убить потоки посреди хука (M-07), затем чужая программа (админ с SeDebugPrivilege) пишет исполняемый код в игру мимо всех хуков | обход памяти → закрыть | 215 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | FFM: `VirtualAlloc2(RWX)` (`NtAllocateVirtualMemoryEx`) + шелл-код, игра выходит до обхода памяти | хук → закрыть | 215 | ✅ (Windows x64/arm64) |

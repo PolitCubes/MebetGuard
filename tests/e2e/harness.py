@@ -1385,6 +1385,16 @@ SCENARIOS = [
         guard="close:foreign_code", marker="TARGET did ffm-quick-limited-handle",
         title="FFM: VirtualAllocEx(RWX) через хэндл своего процесса без права запроса, выход до обхода",
         build=lambda ctx, native, jar: dict(action="ffm-quick-limited-handle")),
+    # The JVM's code cache is no origin (it is RWX, Java writes into it): a thread started at an FFM upcall
+    # stub, a native method bound to one — the stub stands for any code a mod wrote there.
+    _sc(id="jit_thread_start", kind="attack", module="foreign_threads", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:foreign_thread", marker="TARGET did ffm-jit-thread",
+        title="FFM: поток, стартующий в коде, сгенерированном JVM (заглушка upcall в кэше кода)",
+        build=lambda ctx, native, jar: dict(action="ffm-jit-thread")),
+    _sc(id="jit_register_natives", kind="attack", module="foreign_exec_memory", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:foreign_code", marker="TARGET did ffm-jit-native",
+        title="FFM + JNI: RegisterNatives перепривязывает Runtime.gc к коду в кэше кода JVM",
+        build=lambda ctx, native, jar: dict(action="ffm-jit-native")),
     _sc(id="image_page_protect", kind="attack", module="foreign_exec_memory", os=WIN, needs_ffm=True, ingame=True,
         guard="close:foreign_code", marker="TARGET did ffm-quick-image-cave",
         title="FFM: страница кода jvm.dll сделана RWX, свой код в её хвосте, выход до обхода",

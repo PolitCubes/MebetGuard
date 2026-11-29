@@ -87,11 +87,7 @@ jclass JNICALL hook_define_class(JNIEnv* env, const char* name, jobject loader, 
 
 jint JNICALL hook_register_natives(JNIEnv* env, jclass clazz, const JNINativeMethod* methods, jint n) {
     const void* ret = MEBET_RETURN_ADDRESS();
-    if (g_platform.code_allowed && !g_platform.code_allowed(ret)) {
-        std::string first = n > 0 && methods && methods[0].name ? methods[0].name : "";
-        report_native_caller("RegisterNatives", first.c_str(), ret);
-    }
-    // A native method pointing outside allowed code would run foreign code from Java.
+    // First what is bound: a native method pointing outside allowed code would run foreign code from Java.
     if (g_platform.code_allowed && methods) {
         for (jint i = 0; i < n; ++i) {
             if (methods[i].fnPtr && !g_platform.code_allowed(methods[i].fnPtr)) {
@@ -109,9 +105,15 @@ jint JNICALL hook_register_natives(JNIEnv* env, jclass clazz, const JNINativeMet
                 ev.extra_json = w.take();
                 ev.fingerprint = {"close.foreign_code", "register_natives"};
                 signal(config::Module::foreign_exec_memory, config::Reason::foreign_code, "", std::move(ev));
-                break;
+                // Not bound: the method would run that code from its first call on, before the close.
+                return JNI_ERR;
             }
         }
+    }
+    // Then who asks: bound to allowed code, but from code outside it (a mapped cheat, a Java downcall).
+    if (g_platform.code_allowed && !g_platform.code_allowed(ret)) {
+        std::string first = n > 0 && methods && methods[0].name ? methods[0].name : "";
+        report_native_caller("RegisterNatives", first.c_str(), ret);
     }
     return g_orig_register_natives(env, clazz, methods, n);
 }

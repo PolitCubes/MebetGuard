@@ -605,7 +605,10 @@ bool allowed_code(std::uintptr_t address) {
     trust::Trust t;
     if (modules::find(address, &t)) return t != trust::Trust::unknown;
     exec::Owner o{};
-    if (exec::find(address, &o)) return o.trust != trust::Trust::unknown;
+    // Memory the JVM asked for (the code cache: JIT, interpreter, FFM stubs) runs as the JVM's, but is
+    // no origin: it is RWX on Windows, and a mod writes into it from Java with FFM or Unsafe. The JVM
+    // never starts a thread there, never binds a native method there, and no overlay jumps there.
+    if (exec::find(address, &o)) return o.trust != trust::Trust::unknown && o.trust != trust::Trust::java;
     return false;
 }
 
@@ -733,6 +736,9 @@ void on_thread_attach() {
         // returns: the thread faults on its first instruction and is parked there
         // (core/foreign_stop.hpp). Only when the close is real — in report mode the game runs on.
         const unsigned stopped = config::closes(config::Module::foreign_threads) ? stop::foreign_code(start) : 0u;
+        // And the thread itself: its start may be in memory nothing can take execution from (the JVM's
+        // code cache), and even when it is not, it is better parked before its first instruction.
+        if (config::closes(config::Module::foreign_threads)) stop::park_before_start();
         // Inside DllMain: keep it light, the worker builds the full report.
         report::Event ev;
         ev.type = "close.foreign_thread";

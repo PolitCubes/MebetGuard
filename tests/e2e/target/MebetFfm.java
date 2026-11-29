@@ -78,6 +78,8 @@ public final class MebetFfm {
             case "ffm-quick-stale-unmap": return quickStaleUnmap();
             case "ffm-quick-limited-handle": return quickLimitedHandle();
             case "ffm-resource-read": return resourceRead(arg);
+            case "ffm-jit-thread": return jitThread();
+            case "ffm-jit-native": return jitNative();
             default: return "TARGET did nothing (unknown ffm action " + p[0] + ")";
         }
     }
@@ -387,6 +389,81 @@ public final class MebetFfm {
         throw new IllegalStateException("no code cave in the JVM's images");
     }
 
+    // ---- The JVM's own code as an origin: an upcall stub sits in the code cache, which is RWX ----------
+    // and as writable from Java as any memory. A thread started there, or a native method bound there,
+    // runs whatever a mod wrote into the cache. Here the stub only calls back into Java.
+
+    private static volatile boolean jitRan;
+
+    static int jitThreadBody(MemorySegment param) {
+        jitRan = true;
+        return 0;
+    }
+
+    static void jitNativeBody(MemorySegment env, MemorySegment self) {
+        jitRan = true;
+    }
+
+    private static String jitThread() throws Throwable {
+        MethodHandle body = java.lang.invoke.MethodHandles.lookup().findStatic(MebetFfm.class, "jitThreadBody",
+                java.lang.invoke.MethodType.methodType(int.class, MemorySegment.class));
+        MemorySegment stub = LINKER.upcallStub(body, FunctionDescriptor.of(JAVA_INT, ADDRESS), ARENA);
+        System.out.println("TARGET upcall stub at 0x" + Long.toHexString(stub.address()));
+        System.out.flush();
+        MemorySegment h = (MemorySegment) Win.CreateThread.invokeExact(MemorySegment.NULL, 0L, stub,
+                MemorySegment.NULL, 0, MemorySegment.NULL);
+        if (h.address() == 0) throw new IllegalStateException("CreateThread was refused");
+        int w = (int) Win.WaitForSingleObject.invokeExact(h, 5000);
+        int c = (int) Win.CloseHandle.invokeExact(h);
+        if (!jitRan) throw new IllegalStateException("the thread never ran its start (wait " + w + ")");
+        return "TARGET did ffm-jit-thread (a thread started in code the JVM generated)";
+    }
+
+    // JNI from FFM: the JavaVM of jvm.dll, this thread's JNIEnv, RegisterNatives through its table.
+    // The method rebound is the JDK's own Runtime.gc (FindClass called from FFM looks in the boot
+    // loader, and a JDK native is as good a target as any: nothing else in the target calls it).
+    private static String jitNative() throws Throwable {
+        MemorySegment jvm = (MemorySegment) Win.GetModuleHandleW.invokeExact(wstr("jvm.dll"));
+        if (jvm.address() == 0) throw new IllegalStateException("no jvm.dll");
+        MemorySegment created = (MemorySegment) Win.GetProcAddress.invokeExact(jvm,
+                ARENA.allocateFrom("JNI_GetCreatedJavaVMs"));
+        MethodHandle getVms = LINKER.downcallHandle(created, FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
+        MemorySegment vmBuf = ARENA.allocate(ADDRESS), count = ARENA.allocate(JAVA_INT);
+        if ((int) getVms.invokeExact(vmBuf, 1, count) != 0 || count.get(JAVA_INT, 0) < 1)
+            throw new IllegalStateException("JNI_GetCreatedJavaVMs failed");
+        MemorySegment vm = vmBuf.get(ADDRESS, 0).reinterpret(ADDRESS.byteSize());
+        MemorySegment invoke = vm.get(ADDRESS, 0).reinterpret(16 * ADDRESS.byteSize());
+        MethodHandle getEnv = LINKER.downcallHandle(invoke.getAtIndex(ADDRESS, 6),
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
+        MemorySegment envBuf = ARENA.allocate(ADDRESS);
+        if ((int) getEnv.invokeExact(vmBuf.get(ADDRESS, 0), envBuf, 0x00010008) != 0)
+            throw new IllegalStateException("GetEnv failed");
+        MemorySegment env = envBuf.get(ADDRESS, 0);
+        MemorySegment table = env.reinterpret(ADDRESS.byteSize()).get(ADDRESS, 0).reinterpret(240 * ADDRESS.byteSize());
+        MethodHandle findClass = LINKER.downcallHandle(table.getAtIndex(ADDRESS, 6),
+                FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS));
+        MethodHandle registerNatives = LINKER.downcallHandle(table.getAtIndex(ADDRESS, 215),
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_INT));
+        MethodHandle body = java.lang.invoke.MethodHandles.lookup().findStatic(MebetFfm.class, "jitNativeBody",
+                java.lang.invoke.MethodType.methodType(void.class, MemorySegment.class, MemorySegment.class));
+        MemorySegment stub = LINKER.upcallStub(body, FunctionDescriptor.ofVoid(ADDRESS, ADDRESS), ARENA);
+        MemorySegment method = ARENA.allocate(3 * ADDRESS.byteSize());
+        method.setAtIndex(ADDRESS, 0, ARENA.allocateFrom("gc"));
+        method.setAtIndex(ADDRESS, 1, ARENA.allocateFrom("()V"));
+        method.setAtIndex(ADDRESS, 2, stub);
+        // FindClass right before its use: its local reference lives in no JNI frame of its own, and the
+        // next Java code that runs may take its slot.
+        MemorySegment name = ARENA.allocateFrom("java/lang/Runtime");
+        MemorySegment cls = (MemorySegment) findClass.invokeExact(env, name);
+        int rc = cls.address() == 0 ? -100 : (int) registerNatives.invokeExact(env, cls, method, 1);
+        if (rc != 0) throw new IllegalStateException("RegisterNatives was refused (" + rc + ")");
+        System.out.println("TARGET native bound to the upcall stub at 0x" + Long.toHexString(stub.address()));
+        System.out.flush();
+        Runtime.getRuntime().gc();
+        if (!jitRan) throw new IllegalStateException("the bound native never ran");
+        return "TARGET did ffm-jit-native (a native method bound to code the JVM generated)";
+    }
+
     // A signed library copied next to the game, loaded (allowed) and unloaded, then its file replaced
     // in place by an unsigned one of the same size and loaded again: a verdict kept by the file's id and
     // size — both unchanged by a write in place — let it in with no new check. The copy is one of the
@@ -584,6 +661,9 @@ public final class MebetFfm {
         static final MethodHandle TerminateThread = fn(K32, "TerminateThread",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
         static final MethodHandle CloseHandle = fn(K32, "CloseHandle", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+        static final MethodHandle WaitForSingleObject = fn(K32, "WaitForSingleObject",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
+        static final MethodHandle GetProcAddress = fn(K32, "GetProcAddress", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS));
         static final MethodHandle DuplicateHandle = fn(K32, "DuplicateHandle",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT));
         static final MethodHandle GetModuleHandleW = fn(K32, "GetModuleHandleW", FunctionDescriptor.of(ADDRESS, ADDRESS));

@@ -24,7 +24,8 @@ void quick_memory_look();
 // restrict its access rights (ТЗ §7 «Права в DACL»).
 void on_thread_attach();
 
-// Is this address inside allowed code (a module or an allowed executable region)?
+// Is this address inside allowed code (a module or an allowed executable region)? Not the JVM's own
+// generated code: as an origin (a thread start, a native method, a hook target) it is writable from Java.
 bool allowed_code(std::uintptr_t address);
 
 }  // namespace mebet::scan
