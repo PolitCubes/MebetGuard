@@ -2,6 +2,7 @@
 // Copyright (c) 2026 PolitCubes
 #include "trust/engine.hpp"
 
+#include <sddl.h>
 #include <winver.h>
 
 #include <algorithm>
@@ -160,6 +161,65 @@ int publisher_of(const Signer& s, const std::wstring& path, bool* new_cert) {
     return -1;
 }
 
+// The current user's profile folder from the machine's own list (ProfileList, by the user's SID): the
+// environment says what the launcher put in it, the registry here only an administrator changes.
+std::wstring user_profile_dir() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return std::wstring();
+    alignas(8) unsigned char buf[256];
+    DWORD got = 0;
+    std::wstring out;
+    if (GetTokenInformation(token, TokenUser, buf, sizeof(buf), &got)) {
+        wchar_t* sid = nullptr;
+        if (ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf)->User.Sid, &sid)) {
+            out = win::reg_string(HKEY_LOCAL_MACHINE,
+                                  (std::wstring(L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\") + sid).c_str(),
+                                  L"ProfileImagePath", KEY_WOW64_64KEY);
+            LocalFree(sid);
+        }
+    }
+    CloseHandle(token);
+    // REG_EXPAND_SZ "%SystemDrive%\Users\…": the drive Windows is on, not the environment's.
+    const std::wstring drive = win::windows_dir().substr(0, 2);
+    const std::wstring var = L"%SystemDrive%";
+    if (out.size() >= var.size() && iequals_ascii(std::wstring_view(out).substr(0, var.size()), var))
+        out = drive + out.substr(var.size());
+    return out;
+}
+
+// Where a file signed by Microsoft is Microsoft's: Windows, Program Files, ProgramData\Microsoft
+// (Defender), OneDrive in the user's profile (its shell extension comes into every file dialog).
+// Anywhere else — the game's folder, natives, Downloads, Temp — a copy of a Microsoft library is not the
+// system's own: an old version kept for its bug, a library brought next to the game to be loaded.
+bool microsoft_place(const std::wstring& path) {
+    static const std::vector<std::wstring> dirs = [] {
+        std::vector<std::wstring> v;
+        const std::wstring windows = win::windows_dir();
+        v.push_back(windows);
+        const wchar_t* key = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
+        for (const wchar_t* name : {L"ProgramFilesDir", L"ProgramFilesDir (x86)", L"ProgramW6432Dir"}) {
+            const std::wstring d = win::reg_string(HKEY_LOCAL_MACHINE, key, name, KEY_WOW64_64KEY);
+            if (!d.empty()) v.push_back(d);
+        }
+        if (windows.size() >= 2) v.push_back(windows.substr(0, 2) + L"\\ProgramData\\Microsoft");
+        const std::wstring profile = user_profile_dir();
+        if (!profile.empty()) v.push_back(profile + L"\\AppData\\Local\\Microsoft\\OneDrive");
+        return v;
+    }();
+    for (const auto& d : dirs)
+        if (!d.empty() && win::path_under(path, d)) return true;
+    // The C runtime the Java runtime brings in its bin folder (the VC++ redistributable: vcruntime,
+    // msvcp, ucrtbase, the api-ms-win forwarders): the client's Java lives in the user's profile, its
+    // jvm.dll loads these from next to java.exe. Only these names, only there — not any Microsoft file.
+    const std::wstring& home = state().java_home;
+    if (home.empty() || !iequals_ascii(win::dir_of(path), home + L"\\bin")) return false;
+    const std::wstring name = lower_ascii(win::file_name_of(path));
+    const auto starts = [&](const wchar_t* p) { return name.compare(0, wcslen(p), p) == 0; };
+    const bool dll = name.size() > 4 && name.compare(name.size() - 4, 4, L".dll") == 0;
+    return dll && (starts(L"vcruntime140") || starts(L"msvcp140") || starts(L"concrt140") ||
+                   name == L"ucrtbase.dll" || starts(L"api-ms-win-"));
+}
+
 bool apply_signers(const Signatures& sigs, const std::wstring& path, Verdict& v) {
     const std::wstring file = win::file_name_of(path);
     for (const Signer& s : sigs.signers) {
@@ -172,6 +232,10 @@ bool apply_signers(const Signatures& sigs, const std::wstring& path, Verdict& v)
         }
     }
     for (const Signer& s : sigs.signers) {
+        if (microsoft_signer(s) && !microsoft_place(path)) {
+            v.rule = "microsoft_elsewhere";  // the signature is Microsoft's, the place is not
+            continue;
+        }
         if (microsoft_signer(s)) {
             v.allowed = true;
             v.trust = Trust::os;
@@ -277,6 +341,9 @@ void init_engine(const std::wstring& java_home) {
     State& s = state();
     s.java_home = win::full_path(java_home);
     collect_display_dirs(s.display_dirs);
+    // Microsoft's places, read now (registry, token): not first inside the load gate, where a module
+    // the registry itself loaded would come back into the half-built list.
+    (void)microsoft_place(std::wstring());
 
     HMODULE self = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,

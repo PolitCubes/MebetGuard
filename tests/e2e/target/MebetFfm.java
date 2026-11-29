@@ -387,11 +387,13 @@ public final class MebetFfm {
         throw new IllegalStateException("no code cave in the JVM's images");
     }
 
-    // A Microsoft library copied next to the game, loaded (allowed) and unloaded, then its file
-    // replaced in place by an unsigned one of the same size and loaded again: a verdict kept by the
-    // file's id and size — both unchanged by a write in place — let it in with no new check.
+    // A signed library copied next to the game, loaded (allowed) and unloaded, then its file replaced
+    // in place by an unsigned one of the same size and loaded again: a verdict kept by the file's id and
+    // size — both unchanged by a write in place — let it in with no new check. The copy is one of the
+    // Java's own (its publisher's signature holds anywhere); a Microsoft one is no longer let in at all
+    // outside the system's folders.
     private static String quickOverwrite(String nativePath) throws Throwable {
-        Path sys = Path.of(System.getenv("SystemRoot"), "System32", "dbghelp.dll");
+        Path sys = Path.of(System.getProperty("java.home"), "bin", "freetype.dll");
         byte[] cheat = Files.readAllBytes(Path.of(nativePath));
         long size = Files.size(sys);
         if (cheat.length > size) throw new IllegalStateException(nativePath + " is bigger than " + sys);
@@ -406,7 +408,7 @@ public final class MebetFfm {
         try (Arena a = Arena.ofConfined()) {
             SymbolLookup.libraryLookup(p, a);
         }
-        return "TARGET did ffm-quick-overwrite (an unsigned library loaded in place of a Microsoft one)";
+        return "TARGET did ffm-quick-overwrite (an unsigned library loaded in place of a signed one)";
     }
 
     // Legit: one thread keeps calling hooked functions (VirtualAlloc / VirtualFree) while every other

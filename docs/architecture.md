@@ -78,3 +78,13 @@
 `publishers.json` (CN + O + класс корня), `roots.json` + `roots/*.pem`, `denylist.json`,
 `hashes/*.txt` (нативы по SHA-256, `tools/snap_hashes.py`). Правило Microsoft и правило
 WHQL-драйвера видеокарты — в коде (`trust/engine.cpp`).
+
+Правило Microsoft привязано к месту (`microsoft_place`):
+
+- Windows, Program Files (из HKLM), `ProgramData\Microsoft`, `%LOCALAPPDATA%\Microsoft\OneDrive`
+  профиля (путь профиля — из `ProfileList` HKLM по SID);
+- C-рантайм VC++ в `JAVA_HOME\bin`.
+
+В другом месте подпись Microsoft ничего не даёт (`microsoft_elsewhere`), файл судится остальными
+правилами. Движки, исполняющие переданный им код (скрипты, .NET), отклоняются по имени в load gate
+(`code_host_module`, правило `code_host`) поверх любого вердикта.
