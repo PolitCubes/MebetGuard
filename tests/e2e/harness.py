@@ -1161,6 +1161,42 @@ def _ms_copy(ctx):
     return dict(action="load-native " + str(dst))
 
 
+def _xray_pack(path):
+    """A resource pack no list knows: what an X-ray pack is to the guard (its textures do not matter)."""
+    import zipfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("pack.mcmeta", '{"pack":{"pack_format":1,"description":"xray"}}')
+        z.writestr("assets/minecraft/textures/blocks/stone.png", b"\x89PNG transparent stone")
+
+
+def _packs_game(ctx, name, listed=False, xray_zip=False, xray_folder=False):
+    """A game folder of its own (--gameDir) with resource and shader packs. Always a shader pack's options
+    file, as the game writes it there (not a pack, never judged)."""
+    game = ctx.work / ("game-" + name)
+    if game.exists():
+        shutil.rmtree(game)
+    (game / "resourcepacks").mkdir(parents=True)
+    (game / "shaderpacks").mkdir(parents=True)
+    (game / "shaderpacks" / "SomePack.zip.txt").write_text("shadowDistance=64\n", encoding="utf-8")
+    if listed:
+        shutil.copyfile(Path(__file__).parent / "fixtures" / "mebet-listed-pack.zip", game / "resourcepacks" / "mebet-listed-pack.zip")
+    if xray_zip:
+        _xray_pack(game / "resourcepacks" / "xray.zip")
+    if xray_folder:
+        d = game / "shaderpacks" / "xray" / "shaders"
+        d.mkdir(parents=True)
+        (d / "gbuffers_terrain.fsh").write_text("void main() { gl_FragColor = vec4(0.0); }\n", encoding="utf-8")
+    return game
+
+
+def _pack_dropped(ctx):
+    game = _packs_game(ctx, "packs-drop")
+    src = ctx.work / "xray-src" / "xray.zip"
+    _xray_pack(src)
+    return dict(action="drop-file %s|%s" % (src, game / "resourcepacks" / "xray.zip"), app_args=["--gameDir", game], iters=20)
+
+
 def _mods_game(ctx):
     """A game folder of its own whose mods/ holds the unlisted jar, handed over as Minecraft does
     (--gameDir); the target loads every jar of it the way a mod loader would."""
@@ -1392,6 +1428,21 @@ SCENARIOS = [
     _sc(id="client_files_mods", kind="attack", module="client_files", os=WIN, guard="close:client_file",
         title="Посторонний мод в <gameDir>/mods (загрузчик модов грузит его сам)", marker="ATTACK unlisted mod code ran",
         build=lambda ctx, native, jar: _mods_game(ctx)),
+    # Resource and shader packs: only the client's own (X-ray needs no code — a transparent texture, a
+    # shader). A pack on the list and the game's own options file pass; an unlisted zip, a folder pack, a
+    # pack dropped in while the game runs — closed.
+    _sc(id="client_packs_listed", kind="legit", module="client_files", os=WIN, guard="allow",
+        title="Ресурспак из списка файлов клиента (и файл настроек шейдеров, который пишет игра)", marker="TARGET did none",
+        build=lambda ctx, native, jar: dict(action="none", app_args=["--gameDir", _packs_game(ctx, "packs-listed", listed=True)])),
+    _sc(id="client_packs_unlisted", kind="attack", module="client_files", os=WIN, guard="close:client_file",
+        title="Посторонний ресурспак (X-ray-текстуры) в <gameDir>/resourcepacks", marker="TARGET did none",
+        build=lambda ctx, native, jar: dict(action="none", app_args=["--gameDir", _packs_game(ctx, "packs-xray", xray_zip=True)])),
+    _sc(id="client_packs_folder", kind="attack", module="client_files", os=WIN, guard="close:client_file",
+        title="Шейдерпак-папка (X-ray-шейдер) в <gameDir>/shaderpacks", marker="TARGET did none",
+        build=lambda ctx, native, jar: dict(action="none", app_args=["--gameDir", _packs_game(ctx, "packs-folder", xray_folder=True)])),
+    _sc(id="client_packs_dropped", kind="attack", module="client_files", os=WIN, ingame=True, guard="close:client_file",
+        title="Посторонний ресурспак, подброшенный во время игры", marker="TARGET did drop-file",
+        build=lambda ctx, native, jar: _pack_dropped(ctx)),
     # The files of the client's Java (java_files): its own runtime runs; one changed file closes the game.
     # Only with --client-java: the CI runner's JDK is on no list, and the test build lets such a Java be.
     _sc(id="java_files_clean", kind="legit", module="java_files", os=WIN, needs_client_java=True, guard="allow",

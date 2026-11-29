@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.18)
 
 # Mebet Anticheat — native client guard of PolitCubes.
 # Output per platform: the wrapper executable and the agent library (ТЗ §1: 1 exe + 1 dll).
-project(MebetGuard VERSION 0.21.0 LANGUAGES C CXX)
+project(MebetGuard VERSION 0.22.0 LANGUAGES C CXX)
 
 set(MEBET_BUILD_KIND "release" CACHE STRING
     "release: every module on, the build players get; test: VM/WSL off (stand); devtest: also dev_mode off (dev-mode CI). test and devtest are never signed")

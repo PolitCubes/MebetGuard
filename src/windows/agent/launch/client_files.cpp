@@ -30,6 +30,7 @@ const listed::Table kTable{config::kClientFiles, config::kClientFileCount};
 // Mods seen so far (by the start check and the rescans), and where they are.
 SRWLOCK g_mods_lock = SRWLOCK_INIT;
 std::wstring g_mods_dir;
+std::vector<std::wstring> g_pack_dirs;  // <gameDir>/resourcepacks and shaderpacks, when packs are checked
 std::set<std::wstring>& seen_mods() {
     static auto* s = new std::set<std::wstring>();
     return *s;
@@ -91,6 +92,33 @@ void add_mods(const std::wstring& dir, std::vector<std::wstring>& out, int depth
     }
 }
 
+// Resource packs and shader packs: a texture made transparent (X-ray) or a shader that draws ores through
+// stone is a cheat with no code in it. Each entry of the two folders is a pack: a file (zip) must be on
+// the client's list by its content, a folder (an unpacked pack: nothing to hash as one) is not — as a
+// classes folder in the classpath. Left out: the text files the game writes there itself (a shader
+// pack's options, <pack>.txt) and Explorer's own. server-resource-packs/ is the server's: not read.
+bool pack_skipped(const std::wstring& name) {
+    return iends_with(name, L".txt") || iequals_ascii(name, L"desktop.ini") || iequals_ascii(name, L"Thumbs.db");
+}
+
+void add_packs(const std::wstring& dir, std::vector<File>& out) {
+    for (const auto& name : win::list_dir(dir)) {
+        File f;
+        f.where = "packs";
+        if (!name.empty() && name.back() == L'\\') {
+            f.path = dir + L"\\" + name.substr(0, name.size() - 1);
+            f.verdict = Verdict::folder;
+            f.judged = true;
+        } else if (!pack_skipped(name)) {
+            f.path = dir + L"\\" + name;
+            pre_judge(f);
+        } else {
+            continue;
+        }
+        out.push_back(std::move(f));
+    }
+}
+
 File mod(const std::wstring& path) {
     File f;
     f.path = path;
@@ -121,14 +149,19 @@ void close_unlisted(const std::vector<const File*>& bad, const char* when) {
 void rescan_mods() {
     AcquireSRWLockShared(&g_mods_lock);
     const std::wstring dir = g_mods_dir;
+    const std::vector<std::wstring> pack_dirs = g_pack_dirs;
     ReleaseSRWLockShared(&g_mods_lock);
     if (dir.empty() || guard::closing()) return;
     std::vector<std::wstring> now;
     add_mods(dir, now);
+    std::vector<File> packs;
+    for (const auto& d : pack_dirs) add_packs(d, packs);
     std::vector<File> fresh;
     AcquireSRWLockShared(&g_mods_lock);
     for (const auto& p : now)
         if (!seen_mods().count(p)) fresh.push_back(mod(p));
+    for (auto& p : packs)
+        if (!seen_mods().count(p.path)) fresh.push_back(std::move(p));
     ReleaseSRWLockShared(&g_mods_lock);
     if (fresh.empty()) return;
     timing::Scope scope(config::Module::client_files);
@@ -160,6 +193,11 @@ void check(const launch::Context& ctx) {
     std::vector<std::wstring> mods;
     add_mods(mods_dir, mods);
     for (const auto& m : mods) files.push_back(mod(m));
+    std::vector<std::wstring> pack_dirs;
+    if (config::opt::client_packs_check) {
+        pack_dirs = {game + L"\\resourcepacks", game + L"\\shaderpacks"};
+        for (const auto& d : pack_dirs) add_packs(d, files);
+    }
 
     // Test builds let classpath folders through: the e2e target is a folder of classes.
     listed::judge_all(files, kTable, config::kTestBuild);
@@ -169,7 +207,9 @@ void check(const launch::Context& ctx) {
 
     AcquireSRWLockExclusive(&g_mods_lock);
     g_mods_dir = mods_dir;
-    for (const auto& m : mods) seen_mods().insert(m);
+    g_pack_dirs = pack_dirs;
+    for (const auto& f : files)
+        if (f.where == std::string("mods") || f.where == std::string("packs")) seen_mods().insert(f.path);
     ReleaseSRWLockExclusive(&g_mods_lock);
 
     if (!bad.empty()) {

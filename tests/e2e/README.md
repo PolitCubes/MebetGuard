@@ -174,6 +174,8 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `client_files` | легит: jar из списка файлов клиента (`config/client/test.txt`) в classpath | не мешать | — | ✅ (Windows) |
 | `client_files` | посторонний jar в classpath | закрыть | 230 | ✅ (Windows) |
 | `client_files` | посторонний мод в `<gameDir>/mods` | закрыть | 230 | ✅ (Windows) |
+| `client_files` | посторонний ресурспак / шейдерпак-папка / пак, подброшенный во время игры | закрыть | 230 | ✅ (Windows) |
+| `client_files` | ресурспак из списка и файл настроек шейдеров, который пишет игра | пропустить | — | ✅ (Windows) |
 | `java_files` | легит: Java клиента без изменений | не мешать | — | ✅ (Windows, `--client-java`) |
 | `java_files` | изменённый файл Java клиента (`conf/net.properties`) | закрыть | 231 | ✅ (Windows, `--client-java`) |
 | `env_hardening` | чужой агент через `JDK_JAVA_OPTIONS` | нейтрализовать | — | ✅ |

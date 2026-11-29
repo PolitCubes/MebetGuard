@@ -2,3 +2,5 @@
 # The e2e fixture tests/e2e/fixtures/mebet-listed.jar: a jar on the list must pass.
 # columns: sha256  size  path
 2478f09690c2e599a97cf9ea1c20db43aa74cb135553b6538f5c2b5e00fda0ce  347  tests/e2e/fixtures/mebet-listed.jar
+# The e2e fixture tests/e2e/fixtures/mebet-listed-pack.zip: a resource pack on the list must pass.
+9fb337a5438ed84d2ca954fab73daa98a9bf2a1a1d93d32c3f821d64852f58b5  198  tests/e2e/fixtures/mebet-listed-pack.zip
