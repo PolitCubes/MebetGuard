@@ -32,6 +32,12 @@ jvmtiEnv* g_jvmti = nullptr;
 
 decltype(JNINativeInterface_::DefineClass) g_orig_define_class = nullptr;
 decltype(JNINativeInterface_::RegisterNatives) g_orig_register_natives = nullptr;
+decltype(JNIInvokeInterface_::GetEnv) g_orig_get_env = nullptr;
+std::atomic<bool> g_jni_table_reported{false};
+// The main thread's JNIEnv, from VMInit: that thread lives as long as the JVM (JLI waits in
+// DestroyJavaVM on it), and every thread's env reads the one JNI table.
+std::atomic<JNIEnv*> g_main_env{nullptr};
+std::atomic<bool> g_vm_dead{false};
 
 // Runtime-defined classes (no protection domain, user loader): first 50 origins.
 struct ClassLog {
@@ -118,6 +124,50 @@ jint JNICALL hook_register_natives(JNIEnv* env, jclass clazz, const JNINativeMet
     return g_orig_register_natives(env, clazz, methods, n);
 }
 
+// A JVMTI environment is the JVM's whole debugging and instrumentation interface: with
+// can_redefine_classes it rewrites the bytecode of any loaded class in memory — past the check of every
+// jar (client_files) — and it needs no agent: native code, or Java through FFM, asks the JavaVM for one
+// (JNI_GetCreatedJavaVMs, GetEnv(JVMTI_VERSION)). -XX:-EnableDynamicAgentLoading stops agents, not this.
+// The guard's own environment is taken in Agent_OnLoad; nobody gets another. A JNI version passes.
+// Test builds: MEBET_TEST_ALLOW_JVMTI=1 lets GetEnv give out an environment, as one who got past it
+// would — the e2e scenarios of the layers behind it (a class redefined, the JNI table changed).
+bool test_allows_jvmti() {
+    if (!config::kTestBuild) return false;
+    static const bool allow = [] {
+        const char* v = std::getenv("MEBET_TEST_ALLOW_JVMTI");
+        return v && *v == '1';
+    }();
+    return allow;
+}
+
+jint JNICALL hook_get_env(JavaVM* vm, void** penv, jint version) {
+    if ((version & JVMTI_VERSION_MASK_INTERFACE_TYPE) == JVMTI_VERSION_INTERFACE_JVMTI &&
+        config::enabled(config::Module::jvm_agents) && !test_allows_jvmti()) {
+        const void* ret = MEBET_RETURN_ADDRESS();
+        report::Event ev;
+        ev.type = "close.jvmti_env";
+        ev.level = report::Level::error;
+        ev.title = "Closed: a JVMTI environment asked for at run time";
+        char addr[32];
+        std::snprintf(addr, sizeof(addr), "%p", ret);
+        char ver[16];
+        std::snprintf(ver, sizeof(ver), "0x%08x", static_cast<unsigned>(version));
+        JsonWriter w;
+        w.begin_object();
+        w.field("version", ver);
+        w.field("return_address", addr);
+        w.end_object();
+        ev.extra_json = w.take();
+        ev.fingerprint = {ev.type};
+        signal(config::Module::jvm_agents, config::Reason::jvm_attach, "GetEnv(JVMTI)", std::move(ev));
+        if (config::closes(config::Module::jvm_agents)) {
+            if (penv) *penv = nullptr;
+            return JNI_EVERSION;
+        }
+    }
+    return g_orig_get_env(vm, penv, version);
+}
+
 void install_jni_hooks(jvmtiEnv* jvmti) {
     jniNativeInterface* table = nullptr;
     if (jvmti->GetJNIFunctionTable(&table) != JVMTI_ERROR_NONE || !table) return;
@@ -130,8 +180,9 @@ void install_jni_hooks(jvmtiEnv* jvmti) {
     jvmti->Deallocate(reinterpret_cast<unsigned char*>(table));
 }
 
-void JNICALL on_vm_init(jvmtiEnv* jvmti, JNIEnv*, jthread) {
+void JNICALL on_vm_init(jvmtiEnv* jvmti, JNIEnv* jni, jthread) {
     install_jni_hooks(jvmti);
+    g_main_env.store(jni);
     char* version = nullptr;
     if (jvmti->GetSystemProperty("java.vm.version", &version) == JVMTI_ERROR_NONE && version) {
         report::Reporter::instance().set_tag("jvm", version);
@@ -163,6 +214,7 @@ void flush_class_report() {
 }
 
 void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
+    g_vm_dead.store(true);
     flush_class_report();
     if (g_platform.on_vm_death) g_platform.on_vm_death();
 }
@@ -182,7 +234,25 @@ void JNICALL on_thread_start(jvmtiEnv*, JNIEnv*, jthread) {
 
 void JNICALL on_class_file_load(jvmtiEnv* jvmti, JNIEnv* jni, jclass redefined, jobject loader, const char* name,
                                 jobject protection_domain, jint, const unsigned char*, jint*, unsigned char**) {
-    if (redefined || !loader || protection_domain || t_in_hook) return;
+    // A class being redefined (RedefineClasses of any JVMTI environment comes through here): the game
+    // redefines nothing — no agents, no hot swap. Someone has an environment of their own.
+    if (redefined) {
+        if (!config::enabled(config::Module::jvm_agents)) return;
+        report::Event ev;
+        ev.type = "close.class_redefined";
+        ev.level = report::Level::error;
+        ev.title = "Closed: a loaded class redefined at run time";
+        JsonWriter w;
+        w.begin_object();
+        w.field("class", truncate_utf8(name ? name : "", 256));
+        w.end_object();
+        ev.extra_json = w.take();
+        ev.fingerprint = {ev.type, name ? name : ""};
+        signal(config::Module::jvm_agents, config::Reason::jvm_attach, name ? name : "", std::move(ev));
+        return;
+    }
+    if (!config::enabled(config::Module::jvm_classes)) return;
+    if (!loader || protection_domain || t_in_hook) return;
     t_in_hook = true;
     ClassLog& log = class_log();
     {
@@ -200,6 +270,31 @@ void JNICALL on_class_file_load(jvmtiEnv* jvmti, JNIEnv* jni, jclass redefined, 
 }  // namespace
 
 void set_platform(const Platform& p) { g_platform = p; }
+
+void check_integrity() {
+    if (g_platform.patched_function_intact && !g_platform.patched_function_intact() && !g_jni_table_reported.exchange(true)) {
+        report::Event ev;
+        ev.type = "close.jvm_hook_removed";
+        ev.level = report::Level::error;
+        ev.title = "Closed: the guard's hook on the JVM's GetEnv removed";
+        ev.fingerprint = {ev.type};
+        signal(config::Module::hook_self_check, config::Reason::hook_tampered, "jni_GetEnv", std::move(ev));
+        return;
+    }
+    // Read through a JNIEnv, not GetJNIFunctionTable: JVMTI answers only Java threads, this runs on the
+    // guard's own.
+    JNIEnv* env = g_main_env.load();
+    if (!env || g_vm_dead.load() || !g_orig_define_class || g_jni_table_reported.load()) return;
+    const JNINativeInterface_* table = env->functions;
+    const bool ours = table && table->DefineClass == &hook_define_class && table->RegisterNatives == &hook_register_natives;
+    if (ours || g_jni_table_reported.exchange(true)) return;
+    report::Event ev;
+    ev.type = "close.jni_table";
+    ev.level = report::Level::error;
+    ev.title = "Closed: the guard's JNI functions taken out of the JNI table";
+    ev.fingerprint = {ev.type};
+    signal(config::Module::hook_self_check, config::Reason::hook_tampered, "JNI table", std::move(ev));
+}
 bool started() { return g_started.load(); }
 
 }  // namespace mebet::jvm
@@ -232,8 +327,19 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char*, void*) {
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_START, nullptr);
-    if (config::enabled(config::Module::jvm_classes))
+    if (config::enabled(config::Module::jvm_classes) || config::enabled(config::Module::jvm_agents))
         jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_FILE_LOAD_HOOK, nullptr);
+    // Ours taken: from here on GetEnv gives no JVMTI environment to anyone (hook_get_env). The JavaVM
+    // every JNI_GetCreatedJavaVMs returns is this one, its table pointer in the JVM's writable data.
+    // Where the platform can, the JVM's GetEnv itself is patched too: a caller that finds the original
+    // table in jvm.dll's memory and calls the function it names comes here all the same.
+    static JNIInvokeInterface_ invoke;
+    invoke = *vm->functions;
+    jvm::g_orig_get_env = invoke.GetEnv;
+    invoke.GetEnv = &jvm::hook_get_env;
+    vm->functions = &invoke;
+    if (jvm::g_platform.patch_function)
+        jvm::g_platform.patch_function(reinterpret_cast<void**>(&jvm::g_orig_get_env), reinterpret_cast<void*>(&jvm::hook_get_env));
     return JNI_OK;
 }
 

@@ -1462,6 +1462,26 @@ SCENARIOS = [
         guard="close:foreign_code", marker="TARGET did ffm-quick-alloc2",
         title="FFM: VirtualAlloc2(RWX) (NtAllocateVirtualMemoryEx) + шелл-код, выход до обхода",
         build=lambda ctx, native, jar: dict(action="ffm-quick-alloc2")),
+    # A JVMTI environment from Java (FFM): with it any loaded class is rewritten in memory. GetEnv gives
+    # none — through the JavaVM's table or the original one found in jvm.dll (its code is hooked too).
+    # The layers behind it, with GetEnv let through as by one who got past it (test builds only): a
+    # class redefined, the JNI table changed.
+    _sc(id="jvmti_env_from_java", kind="attack", module="jvm_agents", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:jvm_attach", marker="TARGET did ffm-jvmti env",
+        title="FFM: JVMTI-окружение из Java (GetEnv через JavaVM) с can_redefine_classes",
+        build=lambda ctx, native, jar: dict(action="ffm-jvmti env")),
+    _sc(id="jvmti_env_original", kind="attack", module="jvm_agents", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:jvm_attach", marker="TARGET did ffm-jvmti original",
+        title="FFM: GetEnv(JVMTI) по оригинальной таблице, найденной в памяти jvm.dll",
+        build=lambda ctx, native, jar: dict(action="ffm-jvmti original")),
+    _sc(id="jvmti_redefine_class", kind="attack", module="jvm_agents", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:jvm_attach", marker="TARGET did ffm-jvmti redefine", timeout=60,
+        title="FFM + JVMTI: RedefineClasses класса JDK (окружение получено в обход GetEnv)",
+        build=lambda ctx, native, jar: dict(action="ffm-jvmti redefine", extra_env={"MEBET_TEST_ALLOW_JVMTI": "1"})),
+    _sc(id="jvmti_jni_table", kind="attack", module="hook_self_check", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:hook_tampered", marker="TARGET did ffm-jvmti jni-table", timeout=60,
+        title="FFM + JVMTI: SetJNIFunctionTable убирает DefineClass стража из таблицы JNI",
+        build=lambda ctx, native, jar: dict(action="ffm-jvmti jni-table", extra_env={"MEBET_TEST_ALLOW_JVMTI": "1"})),
     # An image section from a handle that can write the file: between the check and the section its
     # holder could change the bytes (the guard's copy of the test JDK: a signed file in its place).
     _sc(id="writable_image_section", kind="attack", module="module_trust", os=WIN, needs_ffm=True, ingame=True,

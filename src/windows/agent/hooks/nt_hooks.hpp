@@ -19,6 +19,11 @@ constexpr int kHookCount = 10;  // the six of the ТЗ, then the four Ex variant
 // Installs all of them that ntdll has in one Detours transaction (the six of the ТЗ must be there).
 // Returns false and names the failed function.
 bool install(std::string* failed);
+// One more detour, outside ntdll (jni_GetEnv in jvm.dll): `*real` becomes the trampoline. Its region is
+// allowed as the guard's own, and its first bytes are kept for patched_entry_intact().
+bool attach_function(void** real, void* hook);
+// The entry attach_function patched is still the guard's jump (the bytes it left there).
+bool patched_entry_intact();
 
 // The hooks install() put in place, as a bit mask (bit i = hook i).
 unsigned installed_mask();

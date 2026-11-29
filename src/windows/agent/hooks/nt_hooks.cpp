@@ -511,6 +511,38 @@ bool install(std::string* failed) {
     return true;
 }
 
+namespace {
+unsigned char* g_extra_entry = nullptr;   // the patched entry of attach_function
+unsigned char g_extra_expected[16] = {};  // its bytes once patched
+}  // namespace
+
+bool attach_function(void** real, void* hook) {
+    if (!real || !*real || g_extra_entry) return false;
+    auto* entry = static_cast<unsigned char*>(*real);
+    std::vector<HANDLE> threads = other_threads();
+    LONG err = DetourTransactionBegin();
+    if (err == NO_ERROR) err = DetourUpdateThread(GetCurrentThread());
+    for (HANDLE t : threads) DetourUpdateThread(t);
+    if (err == NO_ERROR) err = DetourAttach(real, hook);
+    if (err == NO_ERROR) err = DetourTransactionCommit();
+    else DetourTransactionAbort();
+    for (HANDLE t : threads) CloseHandle(t);
+    if (err != NO_ERROR) return false;
+    g_extra_entry = entry;
+    std::memcpy(g_extra_expected, entry, sizeof(g_extra_expected));
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(*real, &mbi, sizeof(mbi)) && mbi.Type == MEM_PRIVATE) {
+        std::uintptr_t begin = 0, end = 0;
+        if (execguard::allocation_range(reinterpret_cast<std::uintptr_t>(mbi.AllocationBase), &begin, &end))
+            exec::allow(begin, end, exec::Owner{trust::Trust::self, modules::self_base(), exec::Source::hooks});
+    }
+    return true;
+}
+
+bool patched_entry_intact() {
+    return !g_extra_entry || std::memcmp(g_extra_entry, g_extra_expected, sizeof(g_extra_expected)) == 0;
+}
+
 unsigned installed_mask() { return g_installed; }
 
 unsigned canary_round() {

@@ -272,6 +272,7 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     guard::add_periodic("integrity", sweep, &integrity::sweep, config::Module::image_integrity);
     guard::add_periodic("debugger", sweep, &env::check_debugger, config::Module::debugger);
     guard::add_periodic("hooks", sweep, &hooks::self_check, config::Module::hook_self_check);
+    guard::add_periodic("jni-table", 1000, &jvm::check_integrity, config::Module::hook_self_check);
     guard::add_periodic("time", 30000, &env::check_time, config::Module::time_check);
     guard::add_periodic("input", config::kLimit_input_report_interval_s * 1000u,
                         [] { game_window::report_input(false); }, config::Module::input_source);
@@ -287,6 +288,8 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     jvm::Platform p;
     p.current_thread_allowed = &jvm_thread_allowed;
     p.code_allowed = &jvm_code_allowed;
+    p.patch_function = &hooks::attach_function;
+    p.patched_function_intact = &hooks::patched_entry_intact;
     p.on_vm_init = &jvm_vm_init;
     p.on_vm_death = &jvm_vm_death;
     p.signal = &jvm_signal;
