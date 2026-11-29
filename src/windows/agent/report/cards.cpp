@@ -148,11 +148,14 @@ const char* machine_name(WORD m) {
     }
 }
 
+// The headers are the file's — a refused one's, a cheat's: every offset in them is checked in 64 bits.
+// e_lfanew 0xFFFFFFF0 made "e + 84" wrap around to 0x44 in 32, the check passed, and the read went
+// 4 GB past the buffer — inside the load hook, under the loader lock: the game hung, not closed.
 PeFacts pe_facts_from(const unsigned char* p, std::size_t n) {
     PeFacts f;
     if (n < 0x40 || p[0] != 'M' || p[1] != 'Z') return f;
     const std::uint32_t e = *reinterpret_cast<const std::uint32_t*>(p + 0x3C);
-    if (e + 24 + 60 > n || std::memcmp(p + e, "PE\0\0", 4) != 0) return f;
+    if (static_cast<std::uint64_t>(e) + 24 + 60 > n || std::memcmp(p + e, "PE\0\0", 4) != 0) return f;
     const auto* fh = reinterpret_cast<const IMAGE_FILE_HEADER*>(p + e + 4);
     f.machine = machine_name(fh->Machine);
     f.timestamp = fh->TimeDateStamp;
@@ -438,10 +441,11 @@ std::string region_json(std::uintptr_t addr, std::string* group_key) {
             w.field("pe_size_of_image", static_cast<std::uint64_t>(pe.size_of_image));
             // Export directory name, if the header survived (manual mappers usually erase it).
             const std::uint32_t e = *reinterpret_cast<const std::uint32_t*>(copy.data() + 0x3C);
-            const auto* nth = reinterpret_cast<const IMAGE_NT_HEADERS*>(copy.data() + e);
-            if (e + sizeof(IMAGE_NT_HEADERS) <= got) {
+            if (static_cast<std::uint64_t>(e) + sizeof(IMAGE_NT_HEADERS) <= got) {
+                const auto* nth = reinterpret_cast<const IMAGE_NT_HEADERS*>(copy.data() + e);
                 const IMAGE_DATA_DIRECTORY& dir = nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-                if (dir.VirtualAddress && dir.VirtualAddress + sizeof(IMAGE_EXPORT_DIRECTORY) <= got) {
+                if (dir.VirtualAddress &&
+                    static_cast<std::uint64_t>(dir.VirtualAddress) + sizeof(IMAGE_EXPORT_DIRECTORY) <= got) {
                     const auto* ed = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(copy.data() + dir.VirtualAddress);
                     if (ed->Name && ed->Name < got) {
                         const char* nm = reinterpret_cast<const char*>(copy.data() + ed->Name);
