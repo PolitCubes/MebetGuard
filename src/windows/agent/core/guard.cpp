@@ -48,6 +48,7 @@ struct Core {
     std::atomic<int> reason{-1};  // of the pending close, set together with exit_code
     std::atomic<CloseRequest*> close{nullptr};
     HANDLE wake = nullptr;
+    HANDLE reason_pipe = nullptr;  // to the launcher's stage (exe/main.cpp): it shows the reason window
     DWORD worker_tid = 0;
     SRWLOCK deferred_lock = SRWLOCK_INIT;
     std::vector<std::function<void()>> deferred;
@@ -179,7 +180,23 @@ report::Event close_event(const CloseRequest& r, report::Event ev) {
         std::wstring title;
         const std::wstring text = reason_text(r.reason, r.detail, &title);
         const bool no_ui = config::kTestBuild && !win::env(L"MEBET_TEST_NO_UI").empty();
-        if (!no_ui) {
+        // Started through the launcher's stage (as always but by hand): the window is its to show, after
+        // this process is gone — the game does not run on behind it for as long as the player looks.
+        bool handed = false;
+        if (c.reason_pipe) {
+            std::wstring msg = title;
+            msg.push_back(L'\0');
+            msg += text;
+            DWORD written = 0;
+            handed = WriteFile(c.reason_pipe, msg.data(), static_cast<DWORD>(msg.size() * sizeof(wchar_t)), &written,
+                               nullptr) &&
+                     written == msg.size() * sizeof(wchar_t);
+            if (handed) {
+                std::fputs("[Mebet] the reason window: handed to the launcher stage, the game ends now\n", stderr);
+                std::fflush(stderr);
+            }
+        }
+        if (!no_ui && !handed) {
             auto win = std::make_shared<WindowOutcome>();  // on the heap: the window thread outlives this wait
             const HANDLE dismissed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             if (dismissed) {
@@ -262,6 +279,16 @@ void init(const BootInfo* boot) {
     Core& c = core();
     c.boot = boot;
     c.wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    // The reason pipe of the launcher's stage: taken out of the environment (Java would show it to any
+    // mod) and made non-inheritable (a process the game starts would keep the pipe open, and the
+    // launcher's stage would never see it end).
+    wchar_t v[32];
+    const DWORD n = GetEnvironmentVariableW(L"MEBET_REASON_PIPE", v, 32);
+    SetEnvironmentVariableW(L"MEBET_REASON_PIPE", nullptr);
+    if (n && n < 32) {
+        const HANDLE h = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(wcstoull(v, nullptr, 16)));
+        if (h && GetFileType(h) == FILE_TYPE_PIPE && SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0)) c.reason_pipe = h;
+    }
 }
 
 const BootInfo& boot() { return *core().boot; }

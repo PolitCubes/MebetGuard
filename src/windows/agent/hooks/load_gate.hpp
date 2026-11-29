@@ -30,7 +30,11 @@ void register_loader_notifications();
 trust::Decision decide_loaded_module(std::uintptr_t base, std::size_t size, const std::wstring& peb_name);
 
 // Builds the "closed: module" report and asks the guard to close.
-void deny_module(const trust::Decision& d, config::Reason reason, const char* phase);
+// `running_base`: the module is in the process and may be running (found by the sweep): when the close is
+// real, its executable pages go non-executable at once (core/foreign_stop.hpp) — its code runs no
+// further while the close goes on. Not at start-up: no watchdog may exist yet to end a close that a
+// thread of ours, parked in such a module's hook, would never finish.
+void deny_module(const trust::Decision& d, config::Reason reason, const char* phase, std::uintptr_t running_base = 0);
 
 bool jvm_started();
 void set_jvm_started();

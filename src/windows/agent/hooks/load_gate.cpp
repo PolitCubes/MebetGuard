@@ -6,6 +6,7 @@
 #include <cstdio>
 
 #include "config.hpp"
+#include "core/foreign_stop.hpp"
 #include "core/guard.hpp"
 #include "core/module_table.hpp"
 #include "core/timing.hpp"
@@ -326,7 +327,7 @@ trust::Decision decide_loaded_module(std::uintptr_t base, std::size_t, const std
     return trust::decide_path(path);
 }
 
-void deny_module(const trust::Decision& d, config::Reason reason, const char* phase) {
+void deny_module(const trust::Decision& d, config::Reason reason, const char* phase, std::uintptr_t running_base) {
     // Test builds: which rule refused the file, so a failed e2e run says why. Not into a console:
     // this can run inside the load hook, and a console held by a text selection would hold the
     // loading thread with it.
@@ -370,6 +371,7 @@ void deny_module(const trust::Decision& d, config::Reason reason, const char* ph
     if (key.empty()) key = to_utf8(lower_ascii(file));
     ev.fingerprint = {ev.type, key};
     guard::signal(config::Module::module_trust, reason, file, std::move(ev));
+    if (running_base && guard::armed() && config::closes(config::Module::module_trust)) stop::hidden_image(running_base);
 }
 
 }  // namespace mebet::gate

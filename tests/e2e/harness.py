@@ -1357,12 +1357,12 @@ SCENARIOS = [
         guard="close:untrusted_module", title="System.load неподписанной нативной библиотеки",
         marker="TARGET did load-native",
         build=lambda ctx, native, jar: dict(action="load-native " + str(native))),
-    # The close with the reason window (no MEBET_TEST_NO_UI): the game keeps running behind it and
-    # the guard must end the process itself, with the code of the reason. On CI nobody touches the
-    # window, so the wait runs out (60 s); on a developer's machine a player may dismiss it, and the
-    # window may even fail to be created on a desktop the game does not belong to. Any of the three
-    # is honest — the outcome is said in the launcher log — so the proof accepts all of them and
-    # the code of the close stays the assertion.
+    # The close with the reason window (no MEBET_TEST_NO_UI): the game hands the reason to the wrapper's
+    # first stage and ends at once; the first stage shows the window and must end by itself, with the
+    # code of the reason. On CI nobody touches the window, so the wait runs out (60 s); on a developer's
+    # machine a player may dismiss it, and the window may even fail to be created on a desktop the game
+    # does not belong to. Any of the three is honest — the outcome is said in the launcher log — so the
+    # proof accepts all of them, and the game's own line says it did not wait for the window.
     _sc(id="close_window_timeout", kind="attack", module="guard_watchdog", os=WIN, needs_native=True, ingame=True,
         guard="close:untrusted_module",
         # The CI path runs the whole timeout out and only then closes: a 32-bit JVM under WOW64 often
@@ -1371,7 +1371,8 @@ SCENARIOS = [
         title="Окно причины: закрытие не ждёт игрока дольше срока и завершается кодом причины",
         marker="TARGET did load-native",
         proof=[r"\[Mebet\] the reason window: (shown, not closed in \d+ s|the call (failed|did not answer)|no thread for it)"
-               r"|shown and (dismissed|closed from another thread) after"],
+               r"|shown and (dismissed|closed from another thread) after",
+               r"\[Mebet\] the reason window: handed to the launcher stage, the game ends now"],
         build=lambda ctx, native, jar: dict(action="load-native " + str(native), iters=300,
                                             extra_env={"MEBET_TEST_NO_UI": ""})),
     _sc(id="jvm_agent_module", kind="attack", module="jvm_agents", os=WIN, guard="close:jvm_agent_module", ingame=True,
