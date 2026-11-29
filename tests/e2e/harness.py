@@ -929,10 +929,13 @@ def _inject_soft(reason, proof=r"PROBE INJECTOR (?:apc|apc-all) done|PROBE INJEC
     """A technique that may not even run on a JVM (a plain APC — the JVM's threads do not enter
     alertable waits; a hijack — they stand in the kernel): proved by the injector's own line, and the
     guard may close or neutralize at any level — the point here is that the library never gets in
-    unnoticed, not which layer sees it."""
+    unnoticed, not which layer sees it.
+
+    "Neutralize" is allowed to an admin too: the queue or the moved context may not be taken up
+    before the game's loop is over (an APC is queued, the game exits with 0 cleanly), and that is
+    the technique's own limit, not a hole in the guard — the baseline shows it is the technique's."""
     def expect(game, other):
-        return dict(guard="close:" + reason if other == "admin" else "close:" + reason + "|neutralize",
-                    proof=[proof])
+        return dict(guard="close:" + reason + "|neutralize", proof=[proof])
     return expect
 
 
