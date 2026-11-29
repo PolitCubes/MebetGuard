@@ -1015,10 +1015,13 @@ SCENARIOS = [
         marker="TARGET did load-native",
         build=lambda ctx, native, jar: dict(action="load-native " + str(native))),
     # The close with the reason window left open (no MEBET_TEST_NO_UI) and nobody to dismiss it:
-    # the game keeps running behind the window for 75 s, and the guard must end the process
-    # itself, with the code of the reason, when the time for a close is up.
+    # the game keeps running behind the window until the time for a close is up (60 s), and the
+    # guard must end the process itself, with the code of the reason.
     _sc(id="close_window_timeout", kind="attack", module="guard_watchdog", os=WIN, needs_native=True, ingame=True,
-        guard="close:untrusted_module", timeout=120,
+        guard="close:untrusted_module",
+        # The scenario runs the real window timeout (close_window_max_ms, 60 s) out and then waits for
+        # the report: a 32-bit JVM under WOW64 often needs most of the old 120 s for that alone.
+        timeout=180,
         title="Окно причины никто не закрыл: процесс завершается сам, с кодом причины",
         marker="TARGET did load-native", proof=[r"\[Mebet\] the reason window was not closed in \d+ s"],
         build=lambda ctx, native, jar: dict(action="load-native " + str(native), iters=300,
