@@ -119,23 +119,30 @@ jobs:
           New-Item -Path $k -Force | Out-Null
           New-ItemProperty -Path $k -Name DumpFolder -Value "$env:RUNNER_TEMP\dumps" -PropertyType ExpandString -Force | Out-Null
           New-ItemProperty -Path $k -Name DumpType -Value 1 -PropertyType DWord -Force | Out-Null
-      - name: "attack ${{ matrix.feature }} with the guard and without it"
+      # The two sides one after the other: the attack must work without the guard first, and only
+      # then is the same attack run through the guard. The summary step puts both in one table.
+      - name: "1. без стража: ${{ matrix.feature }}"
         shell: pwsh
         env:
           PYTHONUTF8: "1"   # the verdict lines are Russian: without it the log shows \uXXXX escapes
           FEATURE: ${{ matrix.feature }}
-        run: |
-          $select = $env:FEATURE
-          $extra = @()
-          if ($env:FEATURE -match '^paths-(\w+)-(quick|long)$') {
-            $extra = @('--paths', $Matches[1])
-            $select = if ($Matches[2] -eq 'quick') { $env:PATHS_QUICK } else { $env:PATHS_LONG }
-          }
-          if ($env:FEATURE -eq 'dev_mode') { $extra = @('--expect-dev-mode') }
-          python -m pytest tests/e2e -v -rP --no-header --no-skip -k $select `
-            --guard "$pwd\guard\$env:DIR\MebetGuard.exe" --java "$env:JAVA_HOME" `
-            --untrusted-native "$pwd\fixtures\mebet_fake_cheat.dll" @extra
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          SIDE: baseline
+          MEBET_RESULTS: ${{ runner.temp }}/e2e-results.jsonl
+        run: ./tools/ci/e2e-side.ps1
+      - name: "2. со стражем: ${{ matrix.feature }}"
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          FEATURE: ${{ matrix.feature }}
+          SIDE: guarded
+          MEBET_RESULTS: ${{ runner.temp }}/e2e-results.jsonl
+        run: ./tools/ci/e2e-side.ps1
+      - name: summary (без стража → со стражем)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: python tools/ci/e2e_summary.py "${{ runner.temp }}/e2e-results.jsonl" "windows ${{ matrix.arch }} · ${{ matrix.feature }}"
       - name: crash report (faulting module, JVM hs_err, stack)
         if: failure()
         shell: pwsh

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 PolitCubes
+import json
+import os
 from pathlib import Path
 
 import pytest
@@ -72,3 +74,26 @@ def ctx(request):
     c.expect_dev_mode = request.config.getoption("--expect-dev-mode")
     harness.build_fixtures(c)
     return c
+
+
+# ---- Verdicts for the CI run summary ------------------------------------------------------------
+# With MEBET_RESULTS set, every scenario test appends one JSON line there: the case, its outcome and
+# its verdict in words. The job runs the two sides as two steps (without the guard, then with it);
+# tools/ci/e2e_summary.py turns the file into one table row per case — "without → with" side by side.
+
+def pytest_runtest_logreport(report):
+    out = os.environ.get("MEBET_RESULTS")
+    if not out:
+        return
+    props = dict(report.user_properties)
+    case = props.get("mebet_case")
+    if not case:
+        return
+    # The call phase decides; a test stopped in setup (a failed fixture) never reaches it.
+    if report.when != "call" and not (report.when == "setup" and report.outcome != "passed"):
+        return
+    outcome = "xfail" if hasattr(report, "wasxfail") else report.outcome
+    verdict = props.get("mebet_verdict") or (str(report.longrepr).strip().splitlines() or [""])[-1]
+    row = dict(case, outcome=outcome, verdict=verdict)
+    with open(out, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")

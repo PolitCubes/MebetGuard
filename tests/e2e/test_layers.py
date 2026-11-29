@@ -27,20 +27,29 @@ IDS = ["-".join(x for x in (sc["id"], side, harness.variant_id(v)) if x) for sc,
 EVIDENCE = re.compile(r"TARGET (did|froze|killed|called|foreign|action-failed)|\[Mebet\] closed|PROBE ")
 
 
-def _label(side, variant):
+def _variant_text(variant):
     game, other = variant
     parts = []
     if game:
         parts.append("игра: " + LEVEL[game])
     if other:
         parts.append("другая программа: " + LEVEL[other])
-    return SIDES[side] + (" [" + ", ".join(parts) + "]" if parts else "")
+    return ", ".join(parts)
+
+
+def _label(side, variant):
+    v = _variant_text(variant)
+    return SIDES[side] + (" [" + v + "]" if v else "")
 
 
 @pytest.mark.parametrize("sc,variant,side", CASES, ids=IDS)
-def test_layer(ctx, sc, variant, side):
+def test_layer(ctx, sc, variant, side, request):
+    # For the run summary (conftest.py): which case this is, and below its verdict in words.
+    request.node.user_properties.append(("mebet_case", {"scenario": sc["id"], "title": sc["title"],
+                                                        "variant": _variant_text(variant), "side": side}))
     skip = harness.applies(sc, ctx, variant)
     if skip:
+        request.node.user_properties.append(("mebet_verdict", "не может выполниться здесь: " + skip))
         # In CI every selected scenario must really run: a skip there would show green.
         if ctx.no_skip:
             pytest.fail("[%s] не может выполниться здесь: %s" % (sc["id"], skip))
@@ -53,6 +62,7 @@ def test_layer(ctx, sc, variant, side):
     else:
         ok, msg = harness.guard_ok(ctx, sc, run, exp)
     label = _label(side, variant)
+    request.node.user_properties.append(("mebet_verdict", msg))
     assert ok, "[%s] %s: %s\n%s" % (sc["id"], label, msg, run["out"])
 
     # The verdict and its evidence, shown for passed tests too (pytest -rP): what the attack did

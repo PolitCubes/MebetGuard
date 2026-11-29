@@ -261,10 +261,27 @@ jobs:
         run: |
           chmod +x guard/${{ matrix.dir }}/MebetGuard
           sudo apt-get update && sudo apt-get install -y python3-pytest
-      - name: "attack ${{ matrix.feature }} with the guard and without it"
-        run: |
-          python3 -m pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
-            --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
+      - name: "1. без стража: ${{ matrix.feature }}"
+        env:
+          PYTEST: python3 -m pytest
+          SELECT: ${{ matrix.select || matrix.feature }}
+          SIDE: baseline
+          GUARD: ${{ github.workspace }}/guard/${{ matrix.dir }}/MebetGuard
+          EXTRA: ${{ matrix.extra }}
+          MEBET_RESULTS: ${{ runner.temp }}/e2e-results.jsonl
+        run: bash tools/ci/e2e-side.sh
+      - name: "2. со стражем: ${{ matrix.feature }}"
+        env:
+          PYTEST: python3 -m pytest
+          SELECT: ${{ matrix.select || matrix.feature }}
+          SIDE: guarded
+          GUARD: ${{ github.workspace }}/guard/${{ matrix.dir }}/MebetGuard
+          EXTRA: ${{ matrix.extra }}
+          MEBET_RESULTS: ${{ runner.temp }}/e2e-results.jsonl
+        run: bash tools/ci/e2e-side.sh
+      - name: summary (без стража → со стражем)
+        if: ${{ !cancelled() }}
+        run: python3 tools/ci/e2e_summary.py "${{ runner.temp }}/e2e-results.jsonl" "linux ${{ matrix.arch }} · ${{ matrix.feature }}"
 
   e2e-macos:
     needs: build-macos-binaries
@@ -303,10 +320,27 @@ jobs:
         run: |
           chmod +x guard/${{ matrix.dir }}/MebetGuard
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q pytest
-      - name: "attack ${{ matrix.feature }} with the guard and without it"
-        run: |
-          /tmp/venv/bin/pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
-            --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
+      - name: "1. без стража: ${{ matrix.feature }}"
+        env:
+          PYTEST: /tmp/venv/bin/pytest
+          SELECT: ${{ matrix.select || matrix.feature }}
+          SIDE: baseline
+          GUARD: ${{ github.workspace }}/guard/${{ matrix.dir }}/MebetGuard
+          EXTRA: ${{ matrix.extra }}
+          MEBET_RESULTS: ${{ runner.temp }}/e2e-results.jsonl
+        run: bash tools/ci/e2e-side.sh
+      - name: "2. со стражем: ${{ matrix.feature }}"
+        env:
+          PYTEST: /tmp/venv/bin/pytest
+          SELECT: ${{ matrix.select || matrix.feature }}
+          SIDE: guarded
+          GUARD: ${{ github.workspace }}/guard/${{ matrix.dir }}/MebetGuard
+          EXTRA: ${{ matrix.extra }}
+          MEBET_RESULTS: ${{ runner.temp }}/e2e-results.jsonl
+        run: bash tools/ci/e2e-side.sh
+      - name: summary (без стража → со стражем)
+        if: ${{ !cancelled() }}
+        run: python3 tools/ci/e2e_summary.py "${{ runner.temp }}/e2e-results.jsonl" "macos ${{ matrix.arch }} · ${{ matrix.feature }}"
 
   # ======= perf — what the guard costs: a report in the run summary, not part of ci-ok =======
   # tests/perf/bench.py: every workload gets 3 s of warm-up and at least 10 s measured, without
