@@ -286,15 +286,22 @@ void check_files(const Context& ctx) {
 void check_agent_args(Context& ctx) {
     std::vector<int> remove;
     for (const auto& f : ctx.args.findings) {
-        if (f.kind == jvmargs::Kind::report_only) {
-            report::Event ev = event("report.jvm_option", "Report: notable JVM option");
-            ev.level = report::Level::warning;
+        if (f.kind == jvmargs::Kind::unlisted) {
+            // An option config/jvm_options.json does not allow (ТЗ §4: unknown — close). The name
+            // groups the issue; the whole argument goes in anonymized, its value may be a path.
+            if (!config::enabled(config::Module::jvm_options)) continue;
+            report::Event ev = event("close.jvm_option", "Closed: Java option outside the allowed list: ");
+            ev.title += truncate_utf8(f.target, 120);
             JsonWriter w;
-            w.begin_object().field("option", truncate_utf8(cards::anonymize(win::from_ansi(f.arg)), 512)).end_object();
+            w.begin_object();
+            w.field("option", truncate_utf8(f.target, 200));
+            w.field("argument", truncate_utf8(cards::anonymize(win::from_ansi(f.arg)), 512));
+            w.end_object();
             ev.extra_json = w.take();
-            ev.fingerprint = {"report.jvm_option", f.arg.substr(0, f.arg.find_first_of(":=") )};
-            ev.dedupe_key = ev.fingerprint[1];
-            report::Reporter::instance().submit(std::move(ev));
+            ev.fingerprint = {ev.type, f.target};
+            guard::signal(config::Module::jvm_options, config::Reason::foreign_agent_arg, win::from_ansi(f.target),
+                          std::move(ev));
+            if (guard::closing()) return;
             continue;
         }
         if ((f.kind == jvmargs::Kind::agent_path || f.kind == jvmargs::Kind::agent_lib) && is_own_agent(ctx, f.kind, f.target)) {

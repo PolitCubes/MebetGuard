@@ -71,7 +71,7 @@ python tests/e2e/run.py --guard <MebetGuard> --java <JAVA_HOME> [--only id,id]
                                     в неудобных путях; long — долгие: пауза, churn, окно, tamper_*)
             Matrix: e2e-linux     x64 · arm64  ×  clean_launch · thread_churn · jit_hot · ffm_benign ·
                                   env_hardening_jto · env_hardening_jdk · jvm_agents_javaagent ·
-                                  jvm_agents_agentpath
+                                  jvm_agents_agentpath · jvm_options_unlisted
                                   + x64 × paths-<вариант> (все сценарии Linux в неудобных путях)
             Matrix: e2e-macos     x64 · arm64  ×  то же, что linux (paths-* — на arm64)
             <вариант>: cyrillic · ukrainian · latin · specials · beyond
@@ -166,6 +166,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `jvm_agents` | чужой `-javaagent` в строке | закрыть | 208 | ✅ |
 | `module_trust` | `System.load` неподписанного натива | закрыть | 210 | ✅ |
 | `jvm_agents` | `-agentpath` чужой нативный агент | закрыть | 208 | ✅ |
+| `jvm_options` | опция не из `config/jvm_options.json`: свой системный загрузчик классов (`-Djava.system.class.loader`) | закрыть | 208 | ✅ |
 | `env_hardening` | чужой агент через `JDK_JAVA_OPTIONS` | нейтрализовать | — | ✅ |
 | `jvm_agents` | агент-модуль JDK в рантайме (`System.loadLibrary("instrument")`) | закрыть | 217 | ✅ (Windows) |
 | `jvm_agents` | внешний attach к JVM | закрыть | 216 | ⬜ |

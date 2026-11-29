@@ -4,9 +4,14 @@
 // (ТЗ §4 step 9, §10 «Чужой агент при старте»). The arguments are the ones JLI itself
 // produced (JLI_GetStdArgs on Windows, argv on Linux/macOS), so quoting and order are
 // exactly what the JVM will see.
+//
+// Every option before the main class is either one of the kinds below that the jvm_agents
+// module judges (agents, attach, JVM libraries from elsewhere) or an entry of the built-in
+// allowlist (config/jvm_options.json); anything else is `unlisted`, for the jvm_options module.
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mebet::jvmargs {
@@ -19,14 +24,14 @@ enum class Kind {
     attach_enabling,  // -XX:+EnableDynamicAgentLoading, -XX:-DisableAttachMechanism, …
     options_file,     // -XX:VMOptionsFile=, -XX:Flags= — options read from a file
     jvm_location,     // -XXaltjvm=, -Dsun.boot.library.path= — JVM libraries from elsewhere
-    report_only,      // -Xbootclasspath/a:, -Djava.system.class.loader= — worth a report
+    unlisted,         // any other option that config/jvm_options.json does not allow
 };
 
 struct Finding {
     Kind kind;
     int index;           // position in argv
-    std::string arg;     // the whole argument
-    std::string target;  // path / library name / jar, without "=options"
+    std::string arg;     // the whole argument (with its value, for an option that takes the next one)
+    std::string target;  // path / library name / jar, without "=options"; unlisted: the option's name
 };
 
 struct Inspection {
@@ -49,5 +54,14 @@ Inspection inspect(const std::vector<std::string>& argv);
 void prescan_switches(const std::string& raw_command_line, bool& reports_enabled, bool& errors_enabled);
 
 const char* kind_name(Kind k);
+
+// The allowlist itself (config/jvm_options.json): an option on its own, and an option that
+// takes a value (the next argument, or the text after '=').
+bool allowed_option(std::string_view arg);
+bool allowed_value(std::string_view option, std::string_view value);
+
+// The name of an option for a report: the text before '=' or ':' ("-Xbootclasspath/a:x" →
+// "-Xbootclasspath/a"), never its value, which may be a path.
+std::string option_name(std::string_view arg);
 
 }  // namespace mebet::jvmargs

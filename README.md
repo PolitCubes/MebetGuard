@@ -35,6 +35,9 @@ JVM вместо `javaw.exe`, **одна библиотека-агент** ра�
   SMBIOS, драйверы гостя); хост с изоляцией ядра, WSL2 и Docker пропускается;
 - посторонние файлы рядом с exe, DLL с системными именами рядом с exe, в папке Java и
   natives, чужие `-agentpath` / `-agentlib` / `-javaagent` / `-Xrun` — закрыть;
+- опции JVM — только из вшитого списка (`config/jvm_options.json`: опции профилей и лаунчера); любая
+  другая опция до главного класса (`-Xbootclasspath/a`, `-Djava.system.class.loader`, `--patch-module`, …) —
+  закрыть (Windows, Linux, macOS);
 - всё, что попало в процесс раньше агента: модули, исполняемая память, потоки.
 
 **Во время игры (Windows)**
@@ -131,7 +134,11 @@ cmake --build build
 
 Списки разрешённого правятся только в `config/` и требуют пересборки и переподписи:
 `publishers.json` — доверенные издатели, `roots.json` + `roots/` — закреплённые корни,
-`denylist.json` — денилист, `hashes/*.txt` — нативы игры (`tools/snap_hashes.py`).
+`denylist.json` — денилист, `hashes/*.txt` — нативы игры (`tools/snap_hashes.py`),
+`jvm_options.json` — опции JVM (новая опция в профиле лаунчера без строки здесь закроет клиент с 208).
+
+Что и в какой версии появилось — [`CHANGELOG.md`](CHANGELOG.md): каждая защита приходит отдельным
+pull request и поднимает minor-версию; версия стража есть в каждом отчёте (`guard_version`).
 
 ## Code signing policy
 

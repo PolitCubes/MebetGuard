@@ -643,6 +643,8 @@ def build_fixtures(ctx):
     ctx.work.mkdir(parents=True, exist_ok=True)
     ctx.classes.mkdir(parents=True, exist_ok=True)
     _javac(ctx, [HERE / "target" / "MebetTarget.java"], ctx.classes)
+    # On the target's classpath: an option naming it (-Djava.system.class.loader) is the attack.
+    _javac(ctx, [HERE / "attacks" / "MebetMarkerLoader.java"], ctx.classes)
     # The FFM attacks need the final Foreign Function & Memory API (Java 22+) and a native
     # linker for the platform; 32-bit Windows JDKs have none.
     if ctx.java_feature >= 22:
@@ -1014,6 +1016,12 @@ SCENARIOS = [
         guard="close:foreign_agent_arg", title="Чужой -agentpath (нативный JVMTI-агент)",
         marker="ATTACK native Agent_OnLoad",
         build=lambda ctx, native, jar: dict(jvm_args=["-agentpath:" + str(native)])),
+    # An option that is no agent at all and still puts code in front of the game's classes: the JVM
+    # creates the named class loader before main(). Not on config/jvm_options.json — closed with it.
+    _sc(id="jvm_options_unlisted", kind="attack", module="jvm_options", guard="close:foreign_agent_arg",
+        title="Опция JVM не из списка: свой системный загрузчик классов (-Djava.system.class.loader)",
+        marker="ATTACK system class loader ran",
+        build=lambda ctx, native, jar: dict(jvm_args=["-Djava.system.class.loader=MebetMarkerLoader"])),
     # A library put into the process before any of the guard's code (LD_PRELOAD): its constructor runs
     # whatever happens — that is the proof it got in — and the game must not start after it.
     _sc(id="preload_foreign", kind="attack", module="posix_preload", os={"linux"}, needs_native=True,

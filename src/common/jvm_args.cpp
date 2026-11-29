@@ -5,6 +5,7 @@
 #include <cstring>
 #include <string_view>
 
+#include "mebet_config.hpp"
 #include "strings.hpp"
 
 namespace mebet::jvmargs {
@@ -35,6 +36,26 @@ std::string strip_options(std::string_view v, char sep) {
 
 bool is_false(std::string_view v) { return iequals_ascii(v, "false") || v == "0" || iequals_ascii(v, "off"); }
 
+bool all_digits(std::string_view v) {
+    if (v.empty()) return false;
+    for (const char c : v)
+        if (c < '0' || c > '9') return false;
+    return true;
+}
+
+bool value_fits(config::OptValue kind, std::string_view v) {
+    switch (kind) {
+        case config::OptValue::none: return v.empty();
+        case config::OptValue::any: return true;
+        case config::OptValue::integer: return all_digits(v);
+        case config::OptValue::size: {
+            if (!v.empty() && std::strchr("kKmMgGtT", v.back())) v.remove_suffix(1);
+            return all_digits(v);
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 const char* kind_name(Kind k) {
@@ -46,9 +67,47 @@ const char* kind_name(Kind k) {
         case Kind::attach_enabling: return "attach_enabling";
         case Kind::options_file: return "options_file";
         case Kind::jvm_location: return "jvm_location";
-        case Kind::report_only: return "report_only";
+        case Kind::unlisted: return "unlisted_option";
     }
     return "unknown";
+}
+
+bool allowed_option(std::string_view a) {
+    for (unsigned i = 0; i < config::kJvmOptionCount; ++i) {
+        const config::JvmOptionDef& d = config::kJvmOptions[i];
+        switch (d.match) {
+            case config::OptMatch::exact:
+                if (a == d.arg) return true;
+                break;
+            case config::OptMatch::prefix:
+                if (starts(a, d.arg) && value_fits(d.value, a.substr(std::strlen(d.arg)))) return true;
+                break;
+            case config::OptMatch::next: {
+                // "--add-opens=<value>": the same option, its value after '='.
+                const std::size_t n = std::strlen(d.arg);
+                if (a.size() > n && a[n] == '=' && a.compare(0, n, d.arg) == 0 && allowed_value(d.arg, a.substr(n + 1)))
+                    return true;
+                break;
+            }
+        }
+    }
+    return false;
+}
+
+bool allowed_value(std::string_view option, std::string_view value) {
+    for (unsigned i = 0; i < config::kJvmOptionCount; ++i) {
+        const config::JvmOptionDef& d = config::kJvmOptions[i];
+        if (d.match != config::OptMatch::next || option != d.arg) continue;
+        if (d.next_value ? value == d.next_value : value_fits(d.value, value)) return true;
+    }
+    return false;
+}
+
+std::string option_name(std::string_view a) {
+    // "-XX:Name=value" keeps its name; any other option ends at the first ':' or '='.
+    const std::size_t from = starts(a, "-XX:") ? 4 : 1;
+    const std::size_t end = a.find_first_of(from == 4 ? "=" : ":=", from);
+    return std::string(end == std::string_view::npos ? a : a.substr(0, end));
 }
 
 Inspection inspect(const std::vector<std::string>& argv) {
@@ -67,7 +126,15 @@ Inspection inspect(const std::vector<std::string>& argv) {
             break;
         }
         if (takes_separate_value(a)) {
-            ++i;  // skip the value
+            // The option and its value are judged together: the allowlist names the values an
+            // option like --add-opens may take; -cp takes any (the files are another layer's).
+            const bool has_value = i + 1 < static_cast<int>(argv.size());
+            const std::string_view value = has_value ? std::string_view(argv[i + 1]) : std::string_view();
+            if (!has_value || !allowed_value(a, value)) {
+                r.findings.push_back({Kind::unlisted, i, std::string(a) + (has_value ? " " + std::string(value) : ""),
+                                      std::string(a)});
+            }
+            ++i;
             continue;
         }
         if (starts(a, "--module=")) {
@@ -84,16 +151,17 @@ Inspection inspect(const std::vector<std::string>& argv) {
         } else if (starts(a, "-Xrun")) {
             add(Kind::xrun, strip_options(a.substr(5), ':'));
         } else if (a == "-XX:+EnableDynamicAgentLoading" || a == "-XX:+StartAttachListener" ||
-                   a == "-XX:-DisableAttachMechanism" || starts(a, "-Djdk.attach.allowAttachSelf=")) {
-            if (!(starts(a, "-Djdk.attach.allowAttachSelf=") && is_false(a.substr(29)))) add(Kind::attach_enabling, "");
+                   a == "-XX:-DisableAttachMechanism" ||
+                   (starts(a, "-Djdk.attach.allowAttachSelf") && !starts(a, "-Djdk.attach.allowAttachSelf=")) ||
+                   (starts(a, "-Djdk.attach.allowAttachSelf=") && !is_false(a.substr(29)))) {
+            // The JDK reads the property without "=" as true.
+            add(Kind::attach_enabling, "");
         } else if (starts(a, "-XX:VMOptionsFile=") || starts(a, "-XX:Flags=")) {
             add(Kind::options_file, std::string(a.substr(a.find('=') + 1)));
         } else if (starts(a, "-XXaltjvm=") || starts(a, "-J-XXaltjvm=") || starts(a, "-Dsun.boot.library.path=")) {
             add(Kind::jvm_location, std::string(a.substr(a.find('=') + 1)));
-        } else if (starts(a, "-Xbootclasspath/a:") || starts(a, "-Xbootclasspath/p:")) {
-            add(Kind::report_only, std::string(a.substr(18)));
-        } else if (starts(a, "-Djava.system.class.loader=")) {
-            add(Kind::report_only, std::string(a.substr(27)));
+        } else if (!allowed_option(a)) {
+            add(Kind::unlisted, option_name(a));
         } else if (starts(a, "-Djava.library.path=")) {
             r.library_path = std::string(a.substr(20));
         } else if (starts(a, "-Dmebet.reports=")) {

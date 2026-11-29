@@ -98,4 +98,25 @@ struct HashDef {
     const char* label;  // "<profile>:<path>"
 };
 
+// An allowed JVM option (config/jvm_options.json, ТЗ §4).
+enum class OptMatch : unsigned char {
+    exact,   // the whole argument
+    prefix,  // the argument starts with `arg`; the rest is judged by `value`
+    next,    // `arg` takes a value — the next argument or the text after '=': `next_value`, or any
+};
+
+enum class OptValue : unsigned char {
+    none,
+    any,
+    size,     // digits, then at most one of k K m M g G t T
+    integer,  // digits
+};
+
+struct JvmOptionDef {
+    const char* arg;
+    OptMatch match;
+    OptValue value;          // prefix: the rest of the argument; next: any when next_value is nullptr
+    const char* next_value;  // next: the one value this row allows (nullptr = any)
+};
+
 }  // namespace mebet::config
