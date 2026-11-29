@@ -35,6 +35,7 @@ import static java.lang.foreign.ValueLayout.JAVA_BYTE;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
+import static java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED;
 import static java.lang.foreign.ValueLayout.JAVA_SHORT_UNALIGNED;
 
 public final class MebetFfm {
@@ -78,6 +79,7 @@ public final class MebetFfm {
             case "ffm-quick-map-image": return quickMapImage(arg);
             case "ffm-quick-second-ntdll": return quickSecondNtdll();
             case "ffm-quick-writable-image": return quickWritableImage();
+            case "ffm-jvmti": return jvmti(arg);
             case "ffm-quick-stale-unmap": return quickStaleUnmap();
             case "ffm-quick-limited-handle": return quickLimitedHandle();
             case "ffm-resource-read": return resourceRead(arg);
@@ -381,6 +383,113 @@ public final class MebetFfm {
                 0, PAGE_READONLY, MemorySegment.NULL, 0);
         if (view.address() == 0) throw new IllegalStateException("MapViewOfFile3 was refused");
         return "TARGET did ffm-quick-map-image (an unsigned image mapped at 0x" + Long.toHexString(view.address()) + ")";
+    }
+
+    // ---- A JVMTI environment from Java: JNI_GetCreatedJavaVMs, GetEnv(JVMTI_VERSION_1_2), and with it ----
+    // RedefineClasses (any loaded class's bytecode, in memory — past the check of every jar) or the JNI
+    // table itself. arg: "env" (just the environment, through the JavaVM's table), "original" (GetEnv as
+    // the original table in jvm.dll's memory names it), "redefine" (a JDK class redefined with its
+    // own bytes — java.util.zip.Adler32), "jni-table" (DefineClass in the JNI table pointed elsewhere).
+
+    private static MemorySegment javaVm() throws Throwable {
+        MemorySegment jvm = (MemorySegment) Win.GetModuleHandleW.invokeExact(wstr("jvm.dll"));
+        MemorySegment created = (MemorySegment) Win.GetProcAddress.invokeExact(jvm, ARENA.allocateFrom("JNI_GetCreatedJavaVMs"));
+        MethodHandle getVms = LINKER.downcallHandle(created, FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
+        MemorySegment buf = ARENA.allocate(ADDRESS), count = ARENA.allocate(JAVA_INT);
+        if ((int) getVms.invokeExact(buf, 1, count) != 0 || count.get(JAVA_INT, 0) < 1)
+            throw new IllegalStateException("JNI_GetCreatedJavaVMs failed");
+        return buf.get(ADDRESS, 0);
+    }
+
+    // The original JNIInvokeInterface in jvm.dll: the three pointers after its reserved ones, as the
+    // JavaVM's current table has them, found in jvm.dll's own readable data — GetEnv comes next.
+    private static MemorySegment originalGetEnv(MemorySegment table) throws Throwable {
+        long d = table.getAtIndex(ADDRESS, 3).address(), a = table.getAtIndex(ADDRESS, 4).address(),
+             t = table.getAtIndex(ADDRESS, 5).address();
+        MemorySegment base = (MemorySegment) Win.GetModuleHandleW.invokeExact(wstr("jvm.dll"));
+        MemorySegment hdr = base.reinterpret(4096);
+        int lfanew = hdr.get(JAVA_INT_UNALIGNED, 0x3C);
+        int sections = hdr.get(JAVA_SHORT_UNALIGNED, lfanew + 6) & 0xFFFF;
+        int tableAt = lfanew + 24 + (hdr.get(JAVA_SHORT_UNALIGNED, lfanew + 20) & 0xFFFF);
+        for (int i = 0; i < sections; i++) {
+            int s = tableAt + i * 40;
+            int flags = hdr.get(JAVA_INT_UNALIGNED, s + 36);
+            if ((flags & 0x40000000) == 0 || (flags & 0x20000000) != 0) continue;  // readable data only
+            long rva = hdr.get(JAVA_INT_UNALIGNED, s + 12) & 0xFFFFFFFFL, size = hdr.get(JAVA_INT_UNALIGNED, s + 8) & 0xFFFFFFFFL;
+            MemorySegment sec = MemorySegment.ofAddress(base.address() + rva).reinterpret(size);
+            for (long off = 0; off + 32 <= size; off += 8) {
+                if (sec.get(JAVA_LONG_UNALIGNED, off) == d && sec.get(JAVA_LONG_UNALIGNED, off + 8) == a
+                        && sec.get(JAVA_LONG_UNALIGNED, off + 16) == t) {
+                    return MemorySegment.ofAddress(sec.get(JAVA_LONG_UNALIGNED, off + 24));
+                }
+            }
+        }
+        throw new IllegalStateException("the original JNIInvokeInterface was not found in jvm.dll");
+    }
+
+    private static String jvmti(String what) throws Throwable {
+        MemorySegment vm = javaVm();
+        MemorySegment table = vm.reinterpret(ADDRESS.byteSize()).get(ADDRESS, 0).reinterpret(8 * ADDRESS.byteSize());
+        MemorySegment getEnvFn = what.equals("original") ? originalGetEnv(table) : table.getAtIndex(ADDRESS, 6);
+        MethodHandle getEnv = LINKER.downcallHandle(getEnvFn, FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
+        MemorySegment envBuf = ARENA.allocate(ADDRESS);
+        int rc = (int) getEnv.invokeExact(vm, envBuf, 0x30010200);  // JVMTI_VERSION_1_2
+        if (rc != 0) throw new IllegalStateException("GetEnv(JVMTI) was refused (" + rc + ")");
+        MemorySegment jvmti = envBuf.get(ADDRESS, 0);
+        MemorySegment fns = jvmti.reinterpret(ADDRESS.byteSize()).get(ADDRESS, 0).reinterpret(160 * ADDRESS.byteSize());
+        MemorySegment caps = ARENA.allocate(16, 8);
+        caps.set(JAVA_BYTE, 1, (byte) 0x02);  // can_redefine_classes (bit 9)
+        MethodHandle addCaps = LINKER.downcallHandle(fns.getAtIndex(ADDRESS, 141), FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
+        int e = (int) addCaps.invokeExact(jvmti, caps);
+        if (e != 0) throw new IllegalStateException("AddCapabilities(can_redefine_classes): " + e);
+        System.out.println("TARGET jvmti environment with can_redefine_classes");
+        System.out.flush();
+        if (what.equals("redefine")) {
+            byte[] bytes;
+            try (var in = Object.class.getResourceAsStream("/java/util/zip/Adler32.class")) {
+                bytes = in.readAllBytes();
+            }
+            MemorySegment code = ARENA.allocate(bytes.length);
+            MemorySegment.copy(bytes, 0, code, JAVA_BYTE, 0, bytes.length);
+            MemorySegment jniEnv = ARENA.allocate(ADDRESS);
+            if ((int) getEnv.invokeExact(vm, jniEnv, 0x00010008) != 0) throw new IllegalStateException("GetEnv(JNI)");
+            MemorySegment env = jniEnv.get(ADDRESS, 0);
+            MemorySegment jni = env.reinterpret(ADDRESS.byteSize()).get(ADDRESS, 0).reinterpret(240 * ADDRESS.byteSize());
+            MethodHandle findClass = LINKER.downcallHandle(jni.getAtIndex(ADDRESS, 6), FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS));
+            MethodHandle newGlobalRef = LINKER.downcallHandle(jni.getAtIndex(ADDRESS, 21), FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS));
+            MethodHandle redefine = LINKER.downcallHandle(fns.getAtIndex(ADDRESS, 86), FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
+            MemorySegment def = ARENA.allocate(24, 8);  // jvmtiClassDefinition {jclass; jint; const unsigned char*}
+            MemorySegment name = ARENA.allocateFrom("java/util/zip/Adler32");
+            // A global reference at once: a local one made from FFM lives in no JNI frame of its own.
+            MemorySegment cls = (MemorySegment) newGlobalRef.invokeExact(env, (MemorySegment) findClass.invokeExact(env, name));
+            if (cls.address() == 0) throw new IllegalStateException("FindClass(java/util/zip/Adler32)");
+            def.set(ADDRESS, 0, cls);
+            def.set(JAVA_INT, 8, bytes.length);
+            def.set(ADDRESS, 16, code);
+            int r = (int) redefine.invokeExact(jvmti, 1, def);
+            if (r != 0) throw new IllegalStateException("RedefineClasses: " + r);
+            System.out.println("TARGET java.util.zip.Adler32 redefined");
+            System.out.flush();
+            Thread.sleep(5000);  // the close is asynchronous: the game must not outlive it
+            return "TARGET did ffm-jvmti redefine (a JDK class redefined from Java)";
+        }
+        if (what.equals("jni-table")) {
+            MethodHandle getTable = LINKER.downcallHandle(fns.getAtIndex(ADDRESS, 120), FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
+            MethodHandle setTable = LINKER.downcallHandle(fns.getAtIndex(ADDRESS, 119), FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
+            MemorySegment out = ARENA.allocate(ADDRESS);
+            if ((int) getTable.invokeExact(jvmti, out) != 0) throw new IllegalStateException("GetJNIFunctionTable");
+            long n = 236;  // 4 reserved + 232 functions (JDK 25 jni.h)
+            MemorySegment cur = out.get(ADDRESS, 0).reinterpret(n * ADDRESS.byteSize());
+            MemorySegment copy = ARENA.allocate(n * ADDRESS.byteSize(), 8);
+            MemorySegment.copy(cur, 0, copy, 0, n * ADDRESS.byteSize());
+            copy.setAtIndex(ADDRESS, 5, copy.getAtIndex(ADDRESS, 6));  // DefineClass → FindClass
+            if ((int) setTable.invokeExact(jvmti, copy) != 0) throw new IllegalStateException("SetJNIFunctionTable");
+            System.out.println("TARGET JNI table changed");
+            System.out.flush();
+            Thread.sleep(5000);
+            return "TARGET did ffm-jvmti jni-table (DefineClass in the JNI table pointed elsewhere)";
+        }
+        return "TARGET did ffm-jvmti " + what + " (a JVMTI environment from Java)";
     }
 
     // An image section made from a handle that can write the file: a signed library of the game's Java
