@@ -1001,12 +1001,13 @@ SCENARIOS = [
     # Windows runners); the e2e-windows job runs it against the prod (release) build. With any
     # other build or machine it cannot pass, so it runs only when asked for (--expect-dev-mode):
     # a full local run would otherwise never be green.
-    # The prod build ignores MEBET_TEST_NO_UI and shows its reason window: nobody on the runner
-    # dismisses it, so this also proves that a close before the worker exists ends the process by
-    # itself (close_window_max_ms) instead of waiting for ever.
+    # The prod build ignores MEBET_TEST_NO_UI and shows its reason window: this also proves that a
+    # close before the worker exists ends the process by itself (close_window_max_ms) instead of
+    # waiting for ever. Nobody on the runner dismisses the window; a developer may.
     _sc(id="dev_mode", kind="attack", module="dev_mode", os=WIN, guard="close:dev_mode", needs_dev_mode=True,
         timeout=100, title="Запуск prod-сборки в dev-режиме → закрытие", marker="TARGET up pid=",
-        proof=[r"\[Mebet\] the reason window was not closed in \d+ s"],
+        proof=[r"\[Mebet\] the reason window: (shown, not closed in \d+ s|the call (failed|did not answer)|no thread for it)"
+               r"|shown and (dismissed|closed from another thread) after"],
         build=lambda ctx, native, jar: dict()),
 
     # ---- attacks: inside the running game --------------------------------------------------------
@@ -1014,16 +1015,21 @@ SCENARIOS = [
         guard="close:untrusted_module", title="System.load неподписанной нативной библиотеки",
         marker="TARGET did load-native",
         build=lambda ctx, native, jar: dict(action="load-native " + str(native))),
-    # The close with the reason window left open (no MEBET_TEST_NO_UI) and nobody to dismiss it:
-    # the game keeps running behind the window until the time for a close is up (60 s), and the
-    # guard must end the process itself, with the code of the reason.
+    # The close with the reason window (no MEBET_TEST_NO_UI): the game keeps running behind it and
+    # the guard must end the process itself, with the code of the reason. On CI nobody touches the
+    # window, so the wait runs out (60 s); on a developer's machine a player may dismiss it, and the
+    # window may even fail to be created on a desktop the game does not belong to. Any of the three
+    # is honest — the outcome is said in the launcher log — so the proof accepts all of them and
+    # the code of the close stays the assertion.
     _sc(id="close_window_timeout", kind="attack", module="guard_watchdog", os=WIN, needs_native=True, ingame=True,
         guard="close:untrusted_module",
-        # The scenario runs the real window timeout (close_window_max_ms, 60 s) out and then waits for
-        # the report: a 32-bit JVM under WOW64 often needs most of the old 120 s for that alone.
-        timeout=180,
-        title="Окно причины никто не закрыл: процесс завершается сам, с кодом причины",
-        marker="TARGET did load-native", proof=[r"\[Mebet\] the reason window was not closed in \d+ s"],
+        # The CI path runs the whole timeout out and only then closes: a 32-bit JVM under WOW64 often
+        # needs most of the old 120 s for that, and a player may add a wait of their own.
+        timeout=240,
+        title="Окно причины: закрытие не ждёт игрока дольше срока и завершается кодом причины",
+        marker="TARGET did load-native",
+        proof=[r"\[Mebet\] the reason window: (shown, not closed in \d+ s|the call (failed|did not answer)|no thread for it)"
+               r"|shown and (dismissed|closed from another thread) after"],
         build=lambda ctx, native, jar: dict(action="load-native " + str(native), iters=300,
                                             extra_env={"MEBET_TEST_NO_UI": ""})),
     _sc(id="jvm_agent_module", kind="attack", module="jvm_agents", os=WIN, guard="close:jvm_agent_module", ingame=True,

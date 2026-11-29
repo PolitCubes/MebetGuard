@@ -6,8 +6,12 @@
 
 #include <string>
 
+#include <windows.h>
+
 namespace mebet::reason_window {
 
-void show(const std::wstring& title, const std::wstring& text);
+// Shown until the player dismisses it. `what` (UINT): 1 dismissed, 0 no window, 2 the call failed;
+// a 0 writes its reason code (0 alone = could not create it) to `last_error`.
+void show(const std::wstring& title, const std::wstring& text, UINT* what, unsigned* last_error);
 
 }  // namespace mebet::reason_window
