@@ -17,6 +17,8 @@ namespace mebet::gate {
 bool on_image_section(HANDLE file);
 // NtCreateSection succeeded: the next map of this handle on this thread is pre-approved.
 void on_section_created(HANDLE section);
+// The real NtCreateSection has returned (whatever it returned): the file may be written again.
+void on_section_call_done();
 
 // NtMapViewOfSection of an image into our process succeeded. false = unmap and deny.
 bool on_image_view(HANDLE section, void* base, SIZE_T size);

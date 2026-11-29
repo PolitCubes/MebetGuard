@@ -48,6 +48,7 @@ public final class MebetFfm {
     private static final int THREAD_TERMINATE = 0x0001, THREAD_SUSPEND_RESUME = 0x0002, THREAD_QUERY_INFORMATION = 0x0040;
     private static final int PAGE_READONLY = 0x02, SEC_IMAGE = 0x1000000, FILE_MAP_READ = 0x4;
     private static final int GENERIC_READ = 0x80000000, GENERIC_EXECUTE = 0x20000000, FILE_SHARE_READ = 0x1, OPEN_EXISTING = 3;
+    private static final int GENERIC_WRITE = 0x40000000, FILE_SHARE_WRITE = 0x2, FILE_SHARE_DELETE = 0x4;
     private static final int SECTION_QUERY = 0x1, SECTION_MAP_READ = 0x4, SECTION_MAP_EXECUTE = 0x8;
     private static final int PROCESS_VM_OPERATION = 0x0008;
     private static final int LOAD_LIBRARY_AS_IMAGE_RESOURCE = 0x20;
@@ -76,6 +77,7 @@ public final class MebetFfm {
             case "ffm-quick-alloc2": return quickAlloc2();
             case "ffm-quick-map-image": return quickMapImage(arg);
             case "ffm-quick-second-ntdll": return quickSecondNtdll();
+            case "ffm-quick-writable-image": return quickWritableImage();
             case "ffm-quick-stale-unmap": return quickStaleUnmap();
             case "ffm-quick-limited-handle": return quickLimitedHandle();
             case "ffm-resource-read": return resourceRead(arg);
@@ -379,6 +381,29 @@ public final class MebetFfm {
                 0, PAGE_READONLY, MemorySegment.NULL, 0);
         if (view.address() == 0) throw new IllegalStateException("MapViewOfFile3 was refused");
         return "TARGET did ffm-quick-map-image (an unsigned image mapped at 0x" + Long.toHexString(view.address()) + ")";
+    }
+
+    // An image section made from a handle that can write the file: a signed library of the game's Java
+    // (its copy in the work folder), opened read-write, CreateFileMapping2(SEC_IMAGE) from that handle and
+    // mapped. The system allows it; between the guard's check and the section, whoever holds such a
+    // handle can put other bytes into the file.
+    private static String quickWritableImage() throws Throwable {
+        Path bin = Path.of(System.getProperty("java.home"), "bin");
+        Path p = bin.resolve("writable-" + ProcessHandle.current().pid() + ".dll");
+        Files.copy(bin.resolve("sunmscapi.dll"), p, StandardCopyOption.REPLACE_EXISTING);
+        MemorySegment file = (MemorySegment) Win.CreateFileW.invokeExact(wstr(p.toString()),
+                GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                MemorySegment.NULL, OPEN_EXISTING, 0, MemorySegment.NULL);
+        if (file.address() == 0 || file.address() == -1L) throw new IllegalStateException("cannot open " + p);
+        MemorySegment map = (MemorySegment) WinEx.CreateFileMapping2.invokeExact(file, MemorySegment.NULL,
+                SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_EXECUTE, PAGE_READONLY, SEC_IMAGE, 0L,
+                MemorySegment.NULL, MemorySegment.NULL, 0);
+        if (map.address() == 0) throw new IllegalStateException("CreateFileMapping2(SEC_IMAGE) from a writable handle was refused");
+        MemorySegment proc = (MemorySegment) Win.GetCurrentProcess.invokeExact();
+        MemorySegment view = (MemorySegment) WinEx.MapViewOfFile3.invokeExact(map, proc, MemorySegment.NULL, 0L, 0L,
+                0, PAGE_READONLY, MemorySegment.NULL, 0);
+        if (view.address() == 0) throw new IllegalStateException("MapViewOfFile3 was refused");
+        return "TARGET did ffm-quick-writable-image (an image section made from a handle open for writing)";
     }
 
     // ntdll mapped once more from System32 (signed by Microsoft, in its place): its system-call stubs are

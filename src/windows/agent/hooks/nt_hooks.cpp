@@ -106,8 +106,12 @@ NTSTATUS create_section(PHANDLE section, ULONG allocation, HANDLE file, Real rea
     if (!image_attributes(allocation) || !file || guard::shutting_down() || gate::own_read_on_this_thread()) {
         return real();  // fast path
     }
-    if (!gate::on_image_section(file)) return kAccessDenied;
+    if (!gate::on_image_section(file)) {
+        gate::on_section_call_done();
+        return kAccessDenied;
+    }
     const NTSTATUS s = real();
+    gate::on_section_call_done();
     if (nt::ok(s) && section) gate::on_section_created(*section);
     return s;
 }

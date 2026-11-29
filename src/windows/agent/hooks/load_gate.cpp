@@ -29,8 +29,9 @@ struct ThreadState {
     trust::Trust last_trust;
     std::wstring* last_path;     // owned
     trust::FileIdentity* last_id;  // owned; the judged file
+    HANDLE no_writers;           // the file reopened denying writes, from the check until the section exists
 };
-thread_local ThreadState t_gate = {false, nullptr, trust::Trust::unknown, nullptr, nullptr};
+thread_local ThreadState t_gate = {false, nullptr, trust::Trust::unknown, nullptr, nullptr, nullptr};
 thread_local int t_own_read = 0;
 
 std::atomic<bool> g_jvm_started{false};
@@ -272,8 +273,46 @@ bool refuse_second_ntdll(HANDLE file) {
 
 }  // namespace
 
+namespace {
+
+// The file is checked through the handle the section will be made from, and then the kernel reads it
+// again to make the section. A handle that can write it — the very one handed in (CreateFileMapping
+// from a file opened read-write: the system makes an image section of it) or another one — could put
+// other bytes there in between: after the check, before the section (an oplock on the file says
+// exactly when the check reads it). So the file is reopened here denying writes, held until the real
+// call has returned; the image section keeps what it was made of after that. When that reopen fails
+// for a sharing violation, someone holds the file open for writing: refused. The loader's own open
+// (LoadLibrary) already denies writes, so a normal load never meets this.
+bool open_for_writing(HANDLE file) {
+    const HANDLE h = ReOpenFile(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_SHARING_VIOLATION;
+    // Held by the outer load only: a nested one (inside a check on this thread) checks, and lets go.
+    if (t_gate.busy || t_gate.no_writers) {
+        CloseHandle(h);
+    } else {
+        t_gate.no_writers = h;
+    }
+    return false;
+}
+
+}  // namespace
+
+void on_section_call_done() {
+    if (!t_gate.busy && t_gate.no_writers) {  // a nested call ends inside the outer one's check
+        CloseHandle(t_gate.no_writers);
+        t_gate.no_writers = nullptr;
+    }
+}
+
 bool on_image_section(HANDLE file) {
     if (!config::enabled(config::Module::module_trust)) return true;
+    if (open_for_writing(file)) {
+        trust::Decision d;
+        d.facts.path = trust::final_path(file);
+        d.verdict.rule = "open_for_write";
+        deny_module(d, config::Reason::untrusted_module, jvm_started() ? "game" : "prestart");
+        return !config::closes(config::Module::module_trust);
+    }
     if (config::enabled(config::Module::hook_self_check) && second_ntdll(file)) return refuse_second_ntdll(file);
     if (t_gate.busy) {
         // A load while this thread is verifying another file: the crypto providers were
