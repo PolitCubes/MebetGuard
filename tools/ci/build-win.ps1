@@ -24,20 +24,24 @@ function Jdk-Machine([string]$jdk) {
 }
 $want = @{ 'x64' = 0x8664; 'Win32' = 0x14c; 'ARM64' = 0xaa64 }[$Platform]
 $candidates = @()
-if ($env:JAVA_HOME) { $candidates += $env:JAVA_HOME.TrimEnd('\') }
-$bits = @{ 'x64' = 'X64'; 'Win32' = 'X86'; 'ARM64' = 'ARM64' }[$Platform]
-$candidates += @(Get-ChildItem "$env:RUNNER_TOOL_CACHE\Java\*\$bits" -Directory -ErrorAction Ignore |
-                 Sort-Object Name -Descending | ForEach-Object FullName)
+# The image's own JAVA_HOME_<version>_<ARCH> variables and a setup-java JDK: JAVA_HOME may be
+# anything, including a 64-bit JDK the image preinstalls in its tool cache.
+$suffix = @{ 'x64' = 'X64'; 'Win32' = 'X86'; 'ARM64' = 'ARM64' }[$Platform]
+if ($env:JAVA_HOME) { $candidates += $env:JAVA_HOME }
+$candidates += @(Get-ChildItem env: | Where-Object { $_.Name -match "^JAVA_HOME_\d+_$suffix$" } | ForEach-Object Value)
+# The tool cache: "<vendor>\<version>\<arch>".
+$candidates += @(Get-ChildItem "$env:RUNNER_TOOL_CACHE\Java\*" -Directory -ErrorAction Ignore |
+                 ForEach-Object { Join-Path $_.FullName $suffix })
 # "<vendor>\<jdk>\include" -> the JDK is the folder holding include.
 $roots = @("$env:ProgramFiles", "${env:ProgramFiles(x86)}") | Where-Object { $_ }
 $candidates += @($roots | ForEach-Object { Get-ChildItem "$_\*\*\include" -ErrorAction Ignore } |
                  ForEach-Object { Split-Path $_.FullName })
 $jdk = $null
 foreach ($c in $candidates) {
-  if ((Jdk-Machine $c) -eq $want) { $jdk = $c; break }
+  if ($c -and (Jdk-Machine $c) -eq $want) { $jdk = $c; break }
 }
 if (-not $jdk) {
-  throw "no $Platform JDK found (JAVA_HOME=$env:JAVA_HOME, tool cache, Program Files)"
+  throw "no $Platform JDK found (JAVA_HOME=$env:JAVA_HOME, JAVA_HOME_*_$suffix, tool cache, Program Files)"
 }
 Write-Host "jdk: $jdk"
 # Quote the -D args: PowerShell does not expand $Kind in a bare token that starts with '-'.
