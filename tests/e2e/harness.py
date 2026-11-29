@@ -1385,6 +1385,11 @@ SCENARIOS = [
         guard="close:foreign_code", marker="TARGET did ffm-quick-limited-handle",
         title="FFM: VirtualAllocEx(RWX) через хэндл своего процесса без права запроса, выход до обхода",
         build=lambda ctx, native, jar: dict(action="ffm-quick-limited-handle")),
+    # Executable memory asked by Java through a bridge: an OS function that calls the pointer it is given.
+    _sc(id="bridge_exec_alloc", kind="attack", module="foreign_exec_memory", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:foreign_code", marker="TARGET did ffm-bridge-alloc",
+        title="FFM: VirtualAlloc(RWX) через user32 CallWindowProcW (первый кадр — модуль ОС) + шелл-код",
+        build=lambda ctx, native, jar: dict(action="ffm-bridge-alloc")),
     # The JVM's code cache is no origin (it is RWX, Java writes into it): a thread started at an FFM upcall
     # stub, a native method bound to one — the stub stands for any code a mod wrote there.
     _sc(id="jit_thread_start", kind="attack", module="foreign_threads", os=WIN, needs_ffm=True, ingame=True,

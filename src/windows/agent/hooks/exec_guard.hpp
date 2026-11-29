@@ -20,6 +20,10 @@ struct Requester {
     bool allowed = false;
     bool from_exec_region = false;  // JIT stub or other recorded executable memory
     bool from_jvm_code = false;     // that memory is code the JVM generated (JIT, FFM stubs)
+    // The first frame is an allowed module, but only as a bridge: Java code called straight into an
+    // OS function that calls a pointer it is given (CallWindowProcW, an enumerator), or into a
+    // module's generic "call this address" export (LWJGL JNI.invoke*, libffi ffi_call, JNA invoke).
+    bool via_bridge = false;
 };
 
 Requester find_requester();

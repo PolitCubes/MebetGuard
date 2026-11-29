@@ -3,6 +3,7 @@
 #include "hooks/exec_guard.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "config.hpp"
@@ -51,7 +52,7 @@ void close_foreign_code(const Requester& r, const char* operation, std::uintptr_
     w.field("address", cards::address_hex(address));
     w.field("size", static_cast<std::uint64_t>(size));
     w.key("requester").raw(cards::address_json(r.address));
-    if (r.from_jvm_code) w.field("requester_kind", "jvm_generated_code");
+    if (r.from_jvm_code) w.field("requester_kind", r.via_bridge ? "jvm_generated_code_via_bridge" : "jvm_generated_code");
     w.end_object();
     ev.extra_json = w.take();
     // Java code has no module to name it by, and the hash of the JIT region it sits in is new in
@@ -106,10 +107,110 @@ bool confirmed_current_process(HANDLE process) {
     return process_owner(process) == Owner::ours;
 }
 
+#if !defined(_M_IX86)
+namespace {
+
+// The exports through which Java calls any address it names, whatever is behind it: LWJGL's JNI
+// invokers (callPPJ, invokePV …) and its libffi and dyncall calls, JNA's Native.invoke* and ffi_call.
+constexpr const char* kBridgeExports[] = {
+    "Java_org_lwjgl_system_JNI_",
+    "JavaCritical_org_lwjgl_system_JNI_",
+    "Java_org_lwjgl_system_libffi_LibFFI_nffi_1call",
+    "Java_org_lwjgl_system_dyncall_DynCall_ndcCall",
+    "Java_com_sun_jna_Native_invoke",
+    "Java_com_sun_jna_Native_ffi_1call",
+};
+
+// The function `pc` is in, by the image's own unwind data (not "the nearest export below", which a
+// static function placed after an export would be taken for): its start, as an RVA of `base`.
+bool function_start(std::uintptr_t base, std::uintptr_t pc, DWORD* rva) {
+    DWORD64 image = 0;
+    PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(pc, &image, nullptr);
+    if (!f || image != base) return false;
+#if defined(_M_X64)
+    // A function split in parts (hot and cold) chains each part's unwind data to the first one.
+    for (int k = 0; k < 8; ++k) {
+        const auto* ui = reinterpret_cast<const unsigned char*>(base + f->UnwindData);
+        if (!((ui[0] >> 3) & UNW_FLAG_CHAININFO)) break;
+        const unsigned codes = ui[2];
+        f = reinterpret_cast<PRUNTIME_FUNCTION>(const_cast<unsigned char*>(ui) + 4 + ((codes + 1) & ~1u) * 2);
+    }
+#endif
+    *rva = f->BeginAddress;
+    return true;
+}
+
+// `pc` is inside one of the bridge exports of the image at `base`.
+bool in_bridge_export(std::uintptr_t base, std::uintptr_t pc) {
+    DWORD start = 0;
+    if (!function_start(base, pc, &start)) return false;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    const auto* nth = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nth->Signature != IMAGE_NT_SIGNATURE) return false;
+    const IMAGE_DATA_DIRECTORY& dir = nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    const DWORD image_size = nth->OptionalHeader.SizeOfImage;
+    if (!dir.VirtualAddress || dir.VirtualAddress + sizeof(IMAGE_EXPORT_DIRECTORY) > image_size) return false;
+    const auto* ex = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
+    if (ex->AddressOfNames + 4ull * ex->NumberOfNames > image_size ||
+        ex->AddressOfNameOrdinals + 2ull * ex->NumberOfNames > image_size ||
+        ex->AddressOfFunctions + 4ull * ex->NumberOfFunctions > image_size)
+        return false;
+    const auto* names = reinterpret_cast<const DWORD*>(base + ex->AddressOfNames);
+    const auto* ords = reinterpret_cast<const WORD*>(base + ex->AddressOfNameOrdinals);
+    const auto* funcs = reinterpret_cast<const DWORD*>(base + ex->AddressOfFunctions);
+    for (DWORD k = 0; k < ex->NumberOfNames; ++k) {
+        if (ords[k] >= ex->NumberOfFunctions || funcs[ords[k]] != start || names[k] >= image_size) continue;
+        const char* name = reinterpret_cast<const char*>(base + names[k]);
+        for (const char* prefix : kBridgeExports)
+            if (std::strncmp(name, prefix, std::strlen(prefix)) == 0) return true;
+    }
+    return false;
+}
+
+// From the requester (frame i, an allowed module) down: the frames stay in modules until the first one
+// that is not — and that one is the JVM's generated code, Java calling straight into this chain. Then
+// the module did not ask on its own behalf when:
+//  - every frame of the chain is the OS's: an OS function calling a pointer Java gave it
+//    (CallWindowProcW(VirtualAlloc, …), an enumerator's callback);
+//  - the frames from the requester on are one module's and one of them is its bridge export.
+// A driver allocating its shader code under LWJGL's JNI.callV is neither: the requester is the driver,
+// not LWJGL. The JVM growing its code cache is neither: jvm.dll is not the OS, and exports no bridge.
+bool java_through_bridge(void* const* frames, USHORT i, USHORT n) {
+    trust::Trust t0;
+    std::uintptr_t base0 = 0;
+    if (!modules::find(reinterpret_cast<std::uintptr_t>(frames[i]), &t0, &base0)) return false;
+    bool all_os = true;
+    USHORT own_end = i;  // frames [i, own_end) are the requester module's own, from the top
+    bool contiguous = true;
+    for (USHORT k = i; k < n; ++k) {
+        const auto a = reinterpret_cast<std::uintptr_t>(frames[k]);
+        trust::Trust t;
+        std::uintptr_t base = 0;
+        if (modules::find(a, &t, &base)) {
+            if (t != trust::Trust::os && t != trust::Trust::known_dll) all_os = false;  // user32 is a KnownDll
+            if (base != base0) contiguous = false;
+            else if (contiguous) own_end = static_cast<USHORT>(k + 1);
+            continue;
+        }
+        exec::Owner o{};
+        if (!exec::find(a, &o) || o.trust != trust::Trust::java) return false;
+        if (all_os) return true;
+        // Only now, with Java right under the chain, the export table: not for every request.
+        for (USHORT b = i; b < own_end; ++b)
+            if (in_bridge_export(base0, reinterpret_cast<std::uintptr_t>(frames[b]))) return true;
+        return false;
+    }
+    return false;  // the stack ended, or was cut, inside modules: as before
+}
+
+}  // namespace
+#endif
+
 Requester find_requester() {
     Requester r;
-    void* frames[16];
-    const USHORT n = RtlCaptureStackBackTrace(0, 16, frames, nullptr);
+    void* frames[32];
+    const USHORT n = RtlCaptureStackBackTrace(0, 32, frames, nullptr);
     USHORT i = 0;
     // The agent's own frames on top (this function, the slow path, the hook) …
     while (i < n && modules::in_self(reinterpret_cast<std::uintptr_t>(frames[i]))) ++i;
@@ -129,6 +230,13 @@ Requester find_requester() {
         r.trust = t;
         r.module_base = base;
         r.allowed = t != trust::Trust::unknown;
+#if !defined(_M_IX86)  // the stack walk past the JVM's frames is not reliable there (see below)
+        if (r.allowed && java_through_bridge(frames, i, n)) {
+            r.via_bridge = true;
+            r.from_jvm_code = true;
+            r.allowed = false;
+        }
+#endif
         return r;
     }
     exec::Owner owner{};
