@@ -206,10 +206,16 @@ static void stub_bytes(BYTE *s, size_t *n, ULONG_PTR flag) {
     s[(*n)++] = 0xEB;
     s[(*n)++] = 0xFE;
 #elif defined(_M_ARM64) || defined(__aarch64__)
-    /* ldr w2, [x1]; subs w2, w2, #1; str w2, [x1]; b .  — x1 is set by the context */
-    const unsigned insns[] = {0xB9400022u, 0x71000442u, 0xB9000022u, 0x14000000u};
+    /* ldr x1, =flag; ldr w2, [x1]; subs w2, w2, #1; str w2, [x1]; b .; nop; .quad flag
+     * The flag's address is a literal of the stub itself, as on x64 (mov rdx, imm64): x1 set in the
+     * context does not survive LoadLibraryW (x0-x17 are the callee's to clobber), the stub then
+     * decremented a word nowhere, the flag never dropped and the injector hung until it was killed. */
+    const unsigned insns[] = {0x580000C1u, 0xB9400022u, 0x71000442u, 0xB9000022u, 0x14000000u, 0xD503201Fu};
     memcpy(s + *n, insns, sizeof(insns));
     *n += sizeof(insns);
+    const UINT64 f = (UINT64)flag;
+    memcpy(s + *n, &f, 8);
+    *n += 8;
 #else
 #error "unknown architecture"
 #endif
@@ -887,23 +893,32 @@ static void run_everything_thunk(BYTE *b, size_t *n, ULONG_PTR load, DWORD rva, 
     b[(*n)++] = 0x5B; /* pop ebx */
     b[(*n)++] = 0xC3;
 #else
-    /* arm64, the thread's argument in x0 (our args block: [path, slot]):
-     *   ldr x3, [x0, #8]              the slot
-     *   ldr x5, #8 ; blr x5           load (the address follows as literal data)
-     *   mov x4, x0                    keep the base
-     *   ldr x0, [x0] ; ldr x5, #8 ; blr x5   Sleep(300, x0 = path)
-     *   mov x0, x4 ; cbz x0, end      nothing loaded: done
-     *   mov x1, x0                    base as the export's argument
-     *   movz/movk w9, rva ; mov x0, x9 ; blr x1
-     *   ret
+    /* arm64, the thread's argument in x0 (our args block: [path, slot]). x19/x20 are callee-saved, so
+     * the args block and the base survive both calls; lr is saved, so `ret` goes back to the thread's
+     * start. The two addresses are literals after the code — inline between instructions they were
+     * executed as code (EXCEPTION_ILLEGAL_INSTRUCTION at +0xc).
+     *   00 stp x29, x30, [sp, #-32]!     04 stp x19, x20, [sp, #16]
+     *   08 mov x19, x0                   0c ldr x0, [x19]          the path
+     *   10 ldr x16, load ; 14 blr x16    18 ldr x1, [x19, #8]      the slot
+     *   1c str x0, [x1]                  20 mov x20, x0            the base
+     *   24 mov w0, #300 ; 28 ldr x16, sleep ; 2c blr x16
+     *   30 cbz x20, 48                   nothing loaded: done
+     *   34 mov x0, x20                   the export's argument
+     *   38 movz/movk w9, rva ; 40 add x9, x20, x9 ; 44 blr x9
+     *   48 mov x0, x20 ; ldp x19, x20, [sp, #16] ; ldp x29, x30, [sp], #32 ; ret
+     *   58 .quad load ; 60 .quad sleep
      * The hold lets the marker be printed before the guard's close takes the process down. */
     const unsigned insns[] = {
-        0xF9400403u, 0x58000045u, (unsigned)load, (unsigned)((ULONG_PTR)load >> 32), 0xD63F00A0u, 0xAA0003E4u,
-        0xF9400000u, 0x58000045u, (unsigned)sleep_fn, (unsigned)((ULONG_PTR)sleep_fn >> 32), 0xD63F00A0u, 0xAA0403E0u,
-        0xB4000100u, 0xAA0003E1u, 0x52800009u | ((rva & 0xFFFFu) << 5), 0x72A00009u | ((rva >> 16) << 5), 0xAA0903E0u,
-        0xD63F0020u, 0xD65F03C0u};
+        0xA9BE7BFDu, 0xA90153F3u, 0xAA0003F3u, 0xF9400260u, 0x58000250u, 0xD63F0200u,
+        0xF9400661u, 0xF9000020u, 0xAA0003F4u, 0x52802580u, 0x580001D0u, 0xD63F0200u,
+        0xB40000D4u, 0xAA1403E0u, 0x52800009u | ((rva & 0xFFFFu) << 5), 0x72A00009u | ((rva >> 16) << 5),
+        0x8B090289u, 0xD63F0120u, 0xAA1403E0u, 0xA94153F3u, 0xA8C27BFDu, 0xD65F03C0u};
+    (void)three_hundred;
     memcpy(b + *n, insns, sizeof(insns));
     *n += sizeof(insns);
+    const UINT64 lits[2] = {(UINT64)load, (UINT64)sleep_fn};
+    memcpy(b + *n, lits, sizeof(lits));
+    *n += sizeof(lits);
 #endif
 }
 
@@ -1092,6 +1107,9 @@ out:
 
 int wmain(int argc, wchar_t **argv) {
     InitializeCriticalSection(&g_log);
+    /* Unbuffered: a pipe makes stdout fully buffered, and an injector killed by the harness's timeout
+     * then left "(no output)" instead of the line it got to. */
+    setvbuf(stdout, NULL, _IONBF, 0);
     if (argc < 4) {
         printf("INJECTOR usage: mebet_injector <technique> <pid> <dll>\n");
         return 2;
