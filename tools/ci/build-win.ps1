@@ -13,8 +13,9 @@ $b = "build/$Dir-$Kind"
 # empty, and then every JNI/JVMTI callback (Agent_OnLoad included) is __cdecl where the 32-bit JVM
 # calls __stdcall — the process dies in the VM before it starts.
 #
-# The JDK for the arch: JAVA_HOME (setup-java's, itself taken from a path to a 32-bit JDK for Win32),
-# else the tool cache, else the machine. Only a JDK whose PE machine type is the target's is used.
+# The JDK for the arch, first one whose PE machine type is the target's: JAVA_HOME, the image's own
+# JAVA_HOME_<version>_<ARCH> variables, the tool cache, the machine. Nothing is trusted by its name
+# (the image preinstalls a 64-bit JDK and may point JAVA_HOME at it).
 function Jdk-Machine([string]$jdk) {
   $exe = Join-Path $jdk 'bin\java.exe'
   if (-not (Test-Path $exe)) { return 0 }
