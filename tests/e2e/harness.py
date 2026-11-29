@@ -1462,6 +1462,12 @@ SCENARIOS = [
         guard="close:foreign_code", marker="TARGET did ffm-quick-alloc2",
         title="FFM: VirtualAlloc2(RWX) (NtAllocateVirtualMemoryEx) + шелл-код, выход до обхода",
         build=lambda ctx, native, jar: dict(action="ffm-quick-alloc2")),
+    # An image section from a handle that can write the file: between the check and the section its
+    # holder could change the bytes (the guard's copy of the test JDK: a signed file in its place).
+    _sc(id="writable_image_section", kind="attack", module="module_trust", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:untrusted_module", marker="TARGET did ffm-quick-writable-image",
+        title="FFM: секция-образ из хэндла, открытого на запись (подмена между проверкой и секцией)",
+        build=lambda ctx, native, jar: dict(action="ffm-quick-writable-image", java_home=_java_copy(ctx))),
     # A second ntdll mapped from System32: its system-call stubs are not the hooked ones.
     _sc(id="second_ntdll", kind="attack", module="hook_self_check", os=WIN, needs_ffm=True, ingame=True,
         guard="close:hook_tampered", marker="TARGET did ffm-quick-second-ntdll",
