@@ -154,12 +154,9 @@ Judged judge_holder(ULONG_PTR pid, const std::map<ULONG_PTR, ProcessFacts>& proc
     const auto it = procs.find(pid);
     if (it == procs.end()) return j;  // gone meanwhile: nothing to judge
     const ProcessFacts& f = it->second;
-    // The launcher that started the game holds the handle CreateProcess gave it. Proven by the time:
-    // a parent id taken over by a later process (the launcher exited, its id reused) is not the parent.
-    if (self != procs.end() && self->second.parent == pid && f.created && f.created <= self->second.created) {
-        j.holder = Holder::allowed;
-        return j;
-    }
+    // No exception for the parent: the game's parent is the wrapper's first stage (exe/main.cpp), which
+    // keeps only SYNCHRONIZE | QUERY_LIMITED on it — never a right this sweep looks at. A parent that does
+    // hold the game open for its memory started the game itself, past the first stage: judged as anyone.
     const ULONG own_session = self != procs.end() ? self->second.session : 0;
     // Services (session 0: the system's own, antivirus) beside a game in the player's session. A game
     // that runs in session 0 itself (a CI runner as a service) has its neighbours judged like any other.

@@ -116,6 +116,102 @@ bool read_all(HANDLE f, std::string& out) {
     return true;
 }
 
+// ---- Two stages: the launcher's process is not the game (ТЗ §7 «Чужие хэндлы») ----------------------
+// CreateProcess gives whoever starts a process a handle with every right on it, before any DACL of the
+// game exists, and a DACL takes no handle back. Were the game the process the launcher starts, the
+// launcher — and whatever runs in it, or duplicates its handles — could read and write the game's memory
+// for the whole session. So the process the launcher starts only starts the game as its own child,
+// suspended, inside a job that ends the game with it, keeps no more than SYNCHRONIZE |
+// PROCESS_QUERY_LIMITED_INFORMATION on it, lets it run and hands its exit code back. The game itself
+// lets nobody hold more (scan/handles.cpp has no exception for the parent any more).
+constexpr wchar_t kGameStageVar[] = L"MEBET_GAME_STAGE";
+
+bool game_stage() {
+    wchar_t v[4];
+    return GetEnvironmentVariableW(kGameStageVar, v, 4) > 0;
+}
+
+// An inheritable copy of a standard handle for the game, or nullptr (none, or not a handle).
+HANDLE inheritable(DWORD which) {
+    const HANDLE h = GetStdHandle(which);
+    if (!h || h == INVALID_HANDLE_VALUE) return nullptr;
+    HANDLE copy = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &copy, 0, TRUE, DUPLICATE_SAME_ACCESS))
+        return nullptr;
+    return copy;
+}
+
+[[noreturn]] void run_launcher_stage(const std::wstring& exe) {
+    SetEnvironmentVariableW(kGameStageVar, L"1");
+    // Only the standard handles go to the game: the launcher's log pipes, nothing else this process has.
+    const HANDLE std_in = inheritable(STD_INPUT_HANDLE), std_out = inheritable(STD_OUTPUT_HANDLE),
+                 std_err = inheritable(STD_ERROR_HANDLE);
+    HANDLE list[3];
+    DWORD count = 0;
+    for (HANDLE h : {std_in, std_out, std_err})
+        if (h) list[count++] = h;
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+    alignas(void*) static unsigned char attr_buf[256];
+    auto* attrs = attr_size <= sizeof(attr_buf) ? reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf) : nullptr;
+    const bool have_list = attrs && count && InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size) &&
+                           UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list,
+                                                     count * sizeof(HANDLE), nullptr, nullptr);
+    STARTUPINFOEXW si{};
+    GetStartupInfoW(&si.StartupInfo);
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.lpReserved = nullptr;
+    si.StartupInfo.cbReserved2 = 0;
+    si.StartupInfo.lpReserved2 = nullptr;
+    si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = std_in;
+    si.StartupInfo.hStdOutput = std_out;
+    si.StartupInfo.hStdError = std_err;
+    si.lpAttributeList = have_list ? attrs : nullptr;
+
+    // The same command line, the same folder, the same environment (with the stage set).
+    const wchar_t* cl = GetCommandLineW();
+    std::wstring cmd(cl ? cl : L"");
+    cmd.push_back(L'\0');
+    PROCESS_INFORMATION pi{};
+    const DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | (have_list ? EXTENDED_STARTUPINFO_PRESENT : 0);
+    // Inheriting is on whenever there are standard handles: restricted to them by the list, and without
+    // a list only inheritable handles go — the copies made above and what the launcher itself passed on.
+    const BOOL started = CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, count != 0 ? TRUE : FALSE, flags,
+                                        nullptr, nullptr, &si.StartupInfo, &pi);
+    const DWORD error = GetLastError();
+    if (have_list) DeleteProcThreadAttributeList(attrs);
+    for (HANDLE h : {std_in, std_out, std_err})
+        if (h) CloseHandle(h);
+    if (!started) fail(Reason::internal_error, L"CreateProcess " + std::to_wstring(error));
+
+    // The game ends with this process (the launcher's "stop" kills this one). Nested jobs need Windows 8;
+    // on 7 a launcher's own job keeps the game, and the launcher ends it as before.
+    if (const HANDLE job = CreateJobObjectW(nullptr, nullptr)) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li));
+        AssignProcessToJobObject(job, pi.hProcess);  // kept open for good: closing it ends the game
+    }
+    // Only now may the game run — with no full handle on it left here.
+    HANDLE game = nullptr;
+    DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &game,
+                    SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0);
+    if (!game) {
+        // Without a handle to wait on, the game cannot be let run: it would outlive this process.
+        TerminateProcess(pi.hProcess, static_cast<UINT>(mebet::config::reason(Reason::internal_error).exit_code));
+        fail(Reason::internal_error, L"DuplicateHandle");
+    }
+    CloseHandle(pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    WaitForSingleObject(game, INFINITE);
+    DWORD code = 0;
+    if (!GetExitCodeProcess(game, &code))
+        code = static_cast<DWORD>(mebet::config::reason(Reason::internal_error).exit_code);
+    ExitProcess(code);
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
@@ -127,6 +223,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     // Step 0 — no program of the player may open the game for its memory, from the very start.
     mebet::win::protect_process_early();
+
+    // The process the launcher started: it starts the game as its child and waits for it.
+    if (!game_stage()) run_launcher_stage(module_path(nullptr));
 
     // Step 1 — before anything else.
     mebet::win::harden_process(boot);

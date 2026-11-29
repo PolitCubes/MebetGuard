@@ -196,7 +196,8 @@ jobs:
       features: >-
         ["process_dacl_open", "process_dacl_read", "inject_remote_thread", "inject_apc", "inject_apc_queue",
          "inject_apc_queue_all", "inject_apc_special", "inject_apc_special_all", "inject_exec_thread",
-         "inject_thread_hijack", "inject_manual_map", "inject_manual_run", "foreign_handle_hold"]
+         "inject_thread_hijack", "inject_manual_map", "inject_manual_run", "foreign_handle_hold",
+         "foreign_handles_parent", "foreign_handles_direct"]
 
   # The OS's own extension points: the library is in the process before any of the game's code, so
   # only the wrapper's mitigation policy can stop it. HKLM-wide, so administrator only.

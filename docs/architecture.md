@@ -7,6 +7,7 @@
 
 | Шаг | Где | Что |
 |---|---|---|
+| 0 | `src/windows/exe/main.cpp` (`run_launcher_stage`) | процесс, который запустил лаунчер, — только первая стадия: игру он запускает своим дочерним процессом (та же строка, `MEBET_GAME_STAGE=1`), приостановленной, в job с `KILL_ON_JOB_CLOSE`, оставляет себе хэндл `SYNCHRONIZE \| QUERY_LIMITED`, ждёт и отдаёт её код выхода; всё ниже — в процессе игры |
 | 1 | `src/windows/exe/main.cpp`, `src/windows/shared/hardening.cpp` | порядок поиска DLL, отключение точек расширения, очистка окружения — до загрузки любой DLL; exe импортирует только `kernel32`, `user32` — отложенно |
 | 2 | `exe/main.cpp`, `shared/pe_hash.cpp` | агент проверяется по вшитому хэшу (не меняется от подписи) и грузится по полному пути через тот же открытый дескриптор |
 | 3 | `agent/entry.cpp` → `window/splash.cpp` | заставка в своём потоке |
@@ -40,7 +41,7 @@
 | `virtual_machine`, `dev_mode`, `kernel_state`, `driver_names`, `wine`, `debugger`, `time_check`, `extension_points` | `system/environment.cpp` |
 | `input_source`, `window_identity` | `window/game_window.cpp` |
 | `process_dacl` | `process/dacl.cpp` |
-| `foreign_handles` | `scan/handles.cpp` |
+| `foreign_handles` | `scan/handles.cpp` (раз в 5 с и один раз до `JLI_Launch`; без исключения для родителя — `exe/main.cpp`) |
 | `splash` | `window/splash.cpp` |
 | `linux_wsl`, `posix_preload` | `src/posix/agent/entry.cpp` |
 
