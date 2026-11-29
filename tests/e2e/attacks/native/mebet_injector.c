@@ -394,26 +394,22 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
         return 0;
     }
     /* Wait for the stub, then stop the thread in its spin there and put the found register file back.
-     * A thread may carry extra suspensions of its own (the JVM parks threads that way). */
+     * The whole file: the loader's direct-syscall thunks (a 32-bit JVM on WOW64 is full of them)
+     * leave ssp / TargetFramePointer / P1Home…P4Home of the context in use, and the thread sits in
+     * them once it is put back. The stack pointer is the found one too, not the entry stack in our
+     * section — with its own stack the thread no longer depends on a view that is unmapped at the
+     * teardown. A thread may carry extra suspensions of its own (the JVM parks threads that way). */
     const DWORD end = GetTickCount() + (moved ? 2000 : 4000);
     while (*flag && GetTickCount() < end) Sleep(5);
     SuspendThread(t);
-    CONTEXT back = after;
-#if defined(_M_X64) || defined(__x86_64__)
-    back.Rsp = start.Rsp;
-#elif defined(_M_IX86) || defined(__i386__)
-    back.Esp = start.Esp;
-#else
-    back.Sp = start.Sp;
-#endif
-    SetThreadContext(t, &back);
+    const BOOL restored = SetThreadContext(t, &after) != 0;
     ResumeThread(t);
     CloseHandle(t);
     if (getenv("MEBET_TRACE")) {
-        printf("INJECTOR try tid %lu flag %ld\n", (unsigned long)tid, (long)*flag);
+        printf("INJECTOR try tid %lu flag %ld restored %d\n", (unsigned long)tid, (long)*flag, (int)restored);
         fflush(stdout);
     }
-    return *flag == 0;
+    return *flag == 0 && restored;
 }
 
 /* The same, on one named thread: the game prints its own sleeping main thread, so the caller can
