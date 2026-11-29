@@ -167,6 +167,9 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `module_trust` | `System.load` неподписанного натива | закрыть | 210 | ✅ |
 | `jvm_agents` | `-agentpath` чужой нативный агент | закрыть | 208 | ✅ |
 | `jvm_options` | опция не из `config/jvm_options.json`: свой системный загрузчик классов (`-Djava.system.class.loader`) | закрыть | 208 | ✅ |
+| `client_files` | легит: jar из списка файлов клиента (`config/client/test.txt`) в classpath | не мешать | — | ✅ (Windows) |
+| `client_files` | посторонний jar в classpath | закрыть | 230 | ✅ (Windows) |
+| `client_files` | посторонний мод в `<gameDir>/mods` | закрыть | 230 | ✅ (Windows) |
 | `env_hardening` | чужой агент через `JDK_JAVA_OPTIONS` | нейтрализовать | — | ✅ |
 | `jvm_agents` | агент-модуль JDK в рантайме (`System.loadLibrary("instrument")`) | закрыть | 217 | ✅ (Windows) |
 | `jvm_agents` | внешний attach к JVM | закрыть | 216 | ⬜ |

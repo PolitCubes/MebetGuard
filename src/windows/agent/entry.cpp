@@ -28,6 +28,7 @@
 #include "json_writer.hpp"
 #include "jvm_args.hpp"
 #include "jvm_guard.hpp"
+#include "launch/client_files.hpp"
 #include "launch/launch.hpp"
 #include "process/dacl.hpp"
 #include "report/cards.hpp"
@@ -234,6 +235,8 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     launch::check_files(ctx);
     stop_if_closing();
     launch::check_agent_args(ctx);
+    stop_if_closing();
+    clientfiles::check(ctx);  // the jars and mods the JVM is about to run: the client's own only
     stop_if_closing();
 
     // 6. Reports of the environment, DACL, worker thread.

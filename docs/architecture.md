@@ -28,6 +28,7 @@
 | `jvm_options` | `src/common/jvm_args.cpp` (сверка со списком `config/jvm_options.json`), `launch/launch.cpp` и `src/posix/agent/entry.cpp` (`check_agent_args`) |
 | `startup_self_check` | `scan/scans.cpp` (`startup_check`), `entry.cpp` (`check_jvm_library`) |
 | `proxy_dll` | `launch/launch.cpp` (`check_files`) |
+| `client_files` | `launch/client_files.cpp` (jar classpath и моды по `config/client/*.txt` перед `JLI_Launch`, новый мод в `mods/` — раз в секунду) |
 | `module_trust` | `hooks/load_gate.cpp` (решение в потоке загрузки), `trust/*` (правила) |
 | `foreign_threads` | `scan/scans.cpp` (`on_thread_attach`, `thread_sweep`) |
 | `hidden_images` | `scan/scans.cpp` (`memory_sweep`) |

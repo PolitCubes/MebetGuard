@@ -160,7 +160,7 @@ jobs:
     with:
       features: >-
         ["clean_launch", "thread_churn", "jit_hot", "trusted_native_load", "ffm_benign", "process_hold",
-         "native_load_churn", "resource_read_unsigned", "module_file_unreadable"]
+         "native_load_churn", "resource_read_unsigned", "module_file_unreadable", "client_files_listed"]
 
   e2e-win-start:
     needs: build-windows-binaries
@@ -169,7 +169,7 @@ jobs:
     with:
       features: >-
         ["env_hardening_jto", "env_hardening_jdk", "jvm_agents_javaagent", "jvm_agents_agentpath",
-         "jvm_options_unlisted", "dev_mode"]
+         "jvm_options_unlisted", "client_files_classpath", "client_files_mods", "dev_mode"]
 
   e2e-win-modules:
     needs: build-windows-binaries

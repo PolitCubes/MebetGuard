@@ -27,7 +27,10 @@
 //   -Dmebet.cmd=<file>   optional file whose first line is an in-process action
 //   -Dmebet.stop=<file>  optional flag file; when it appears the loop stops early
 
+import java.io.File;
 import java.lang.reflect.InvocationTargetException;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 
@@ -112,6 +115,23 @@ public class MebetTarget {
             } else if (action.startsWith("jit-hot ")) {
                 long ms = Long.parseLong(action.substring("jit-hot ".length()).trim());
                 System.out.println("TARGET did jit-hot " + jitHot(ms));
+            } else if (action.startsWith("load-class ")) {
+                // A class from the classpath, as the game loads its libraries.
+                String name = action.substring("load-class ".length()).trim();
+                Class.forName(name);
+                System.out.println("TARGET did load-class " + name);
+            } else if (action.startsWith("load-mods ")) {
+                // Every jar of a mods folder, as a mod loader does: a class loader per jar, the mod's
+                // class initialized.
+                File dir = new File(action.substring("load-mods ".length()).trim());
+                int loaded = 0;
+                File[] jars = dir.listFiles((d, n) -> n.endsWith(".jar"));
+                for (File jar : jars == null ? new File[0] : jars) {
+                    URLClassLoader loader = new URLClassLoader(new URL[] {jar.toURI().toURL()}, null);
+                    Class.forName("MebetMarkerMod", true, loader);
+                    loaded++;
+                }
+                System.out.println("TARGET did load-mods " + loaded);
             } else if (action.startsWith("ffm-")) {
                 // Java 22+ only: the class is built only when the JDK has the FFM API.
                 Class<?> ffm = Class.forName("MebetFfm");

@@ -4,6 +4,7 @@
     { "id": "env_hardening",           "title": "Закалка окружения",                     "section": "4",  "release": "on",     "test": "on" },
     { "id": "jvm_launch",              "title": "Порядок запуска JVM",                   "section": "4",  "release": "on",     "test": "on" },
     { "id": "jvm_options",             "title": "Опции JVM только из вшитого списка",     "section": "4",  "release": "close",  "test": "close" },
+    { "id": "client_files",            "title": "Файлы игры: jar classpath и моды по SHA-256", "section": "6", "release": "close", "test": "close" },
     { "id": "startup_self_check",      "title": "Самопроверка при старте",               "section": "5",  "release": "close",  "test": "close" },
     { "id": "proxy_dll",               "title": "Прокси-DLL и лишние файлы",             "section": "4",  "release": "close",  "test": "close" },
     { "id": "module_trust",            "title": "Доверие модулей (собранный список)",    "section": "6",  "release": "close",  "test": "close" },

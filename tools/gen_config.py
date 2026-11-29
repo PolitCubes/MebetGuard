@@ -319,6 +319,38 @@ def gen_hashes(config_dir, target_os, arch):
     return ordered, profiles
 
 
+def gen_client_files(config_dir, kind):
+    """The client's own jars (config/client/<profile>.txt, tools/snap_client.py): classpath and
+    mods, trusted by size + SHA-256 whatever the OS. test.txt only in test/devtest builds."""
+    rows = {}
+    profiles = []
+    cdir = os.path.join(config_dir, "client")
+    if not os.path.isdir(cdir):
+        return [], profiles
+    for name in sorted(os.listdir(cdir)):
+        if not name.endswith(".txt"):
+            continue
+        profile = name[:-4]
+        if profile == "test" and kind not in ("test", "devtest"):
+            continue
+        profiles.append(profile)
+        with open(os.path.join(cdir, name), encoding="utf-8") as fh:
+            for ln, line in enumerate(fh, 1):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split(None, 2)
+                if len(parts) != 3:
+                    fail("client/%s:%d: expected 'sha256 size path'" % (name, ln))
+                sha, size, path = parts
+                if not size.isdigit():
+                    fail("client/%s:%d: size must be a number" % (name, ln))
+                digest = hex32(sha, "client/%s:%d" % (name, ln))
+                rows[(int(size), digest)] = profile + ":" + path
+    ordered = sorted(rows.items(), key=lambda kv: (kv[0][0], kv[0][1]))
+    return ordered, profiles
+
+
 # Options no entry of jvm_options.json may allow, even by a prefix that covers them: agents,
 # attach, other JVM libraries, classes put before the game's, options read from files, commands
 # the JVM runs, diagnostics that open the VM. The allowlist cannot be widened into them by mistake.
@@ -425,6 +457,11 @@ def main():
     pubs, signers = gen_publishers(load(os.path.join(cfg_dir, "publishers.json")), roots)
     deny = gen_denylist(load(os.path.join(cfg_dir, "denylist.json")))
     hashes, profiles = gen_hashes(cfg_dir, a.os, a.arch)
+    client_files, client_profiles = gen_client_files(cfg_dir, a.kind)
+    for p in profiles:
+        if p not in client_profiles:
+            print("gen_config: warning: no client file list for profile %s — its jars and mods will be "
+                  "treated as unknown (run tools/snap_client.py)" % p, file=sys.stderr)
 
     os.makedirs(a.out, exist_ok=True)
 
@@ -532,6 +569,17 @@ def main():
     else:
         t.append("inline constexpr HashDef kNativeHashes[1] = {};")
         t.append("inline constexpr unsigned kNativeHashCount = 0;")
+    t.append("// The client's jars (classpath and mods) by SHA-256, sorted by size. Profiles: %s"
+             % ", ".join(client_profiles))
+    if client_files:
+        t.append("inline constexpr HashDef kClientFiles[] = {")
+        for (size, digest), label in client_files:
+            t.append("    { %du, { %s }, %s }," % (size, bytes_init(digest), c_str(label)))
+        t.append("};")
+        t.append("inline constexpr unsigned kClientFileCount = %d;" % len(client_files))
+    else:
+        t.append("inline constexpr HashDef kClientFiles[1] = {};")
+        t.append("inline constexpr unsigned kClientFileCount = 0;")
     t.append("}  // namespace mebet::config")
     write(os.path.join(a.out, "mebet_trust_data.hpp"), "\n".join(t) + "\n")
 

@@ -107,6 +107,8 @@ class Ctx:
         self.untrusted_native = Path(untrusted_native).resolve() if untrusted_native else None
         self.classes = self.work / "classes"
         self.marker_jar = self.work / "mebet-marker.jar"
+        self.mod_jar = self.work / "mebet-mod.jar"  # a jar on no list (client_files)
+        self.listed_jar = HERE / "fixtures" / "mebet-listed.jar"  # on config/client/test.txt
         self.native = None  # filled by build_fixtures()
         self.extension = None  # the AppInit/AppCert helper exe
         self.extension_dll = None  # the library it registers (the same source)
@@ -662,6 +664,13 @@ def build_fixtures(ctx):
     if r != 0:
         raise RuntimeError("jar (marker) failed:\n" + out)
 
+    tmp = ctx.work / "mod"
+    tmp.mkdir(parents=True, exist_ok=True)
+    _javac(ctx, [HERE / "attacks" / "MebetMarkerMod.java"], tmp)
+    r, out, _ = run_cmd([ctx.tool("jar"), "cf", ctx.mod_jar, "-C", tmp, "MebetMarkerMod.class"], os.environ.copy(), 120)
+    if r != 0:
+        raise RuntimeError("jar (mod) failed:\n" + out)
+
     ctx.native = _build_native(ctx)
     if ctx.os == "windows":
         ctx.inject_dll = _build_win(ctx, "mebet_inject_marker.c", "mebet_inject_marker.dll", dll=True)
@@ -753,9 +762,13 @@ def _build_native(ctx):
 # --- launching -----------------------------------------------------------------------------------
 
 def launch(ctx, mode, jvm_args=(), extra_env=None, action=None, iters=8, timeout=None, probe=None,
-           game=None, other=None):
+           game=None, other=None, cp_extra=(), app_args=()):
     """mode 'baseline' uses plain java; 'guarded' uses the guard wrapper. game / other are the
-    privilege levels ("user" / "admin", Windows) of the game and of the probing program."""
+    privilege levels ("user" / "admin", Windows) of the game and of the probing program. cp_extra
+    goes on the classpath after the target's classes, app_args after the main class (the game's own
+    arguments, such as Minecraft's --gameDir)."""
+    classpath = os.pathsep.join([str(ctx.classes)] + [str(p) for p in cp_extra])
+    tail = ["-cp", classpath, "MebetTarget"] + [str(a) for a in app_args]
     env = os.environ.copy()
     env["JAVA_HOME"] = str(ctx.java_env or ctx.java_home)
     env["MEBET_TEST_NO_UI"] = "1"
@@ -772,7 +785,7 @@ def launch(ctx, mode, jvm_args=(), extra_env=None, action=None, iters=8, timeout
         # The probe's helper starts the game itself (a fresh process, as the OS brings the library in
         # before any of the game's code): it gets the whole command line, the wrapper or plain java.
         head = [str(ctx.guard if mode == "guarded" else ctx.java)]
-        cmd = head + pre + list(jvm_args) + ["-cp", str(ctx.classes), "MebetTarget"]
+        cmd = head + pre + list(jvm_args) + tail
         sink = Sink()
         fn = lambda: PROBES[probe](0, sink, ctx)  # noqa: E731
         if other:
@@ -781,7 +794,7 @@ def launch(ctx, mode, jvm_args=(), extra_env=None, action=None, iters=8, timeout
             sink.lines.append(fn() + "\n")
         return {"exit": 0, "out": "".join(sink.lines), "timed_out": False, "cmd": cmd}
     head = ctx.guard if mode == "guarded" else ctx.java
-    cmd = [head] + pre + list(jvm_args) + ["-cp", ctx.classes, "MebetTarget"]
+    cmd = [head] + pre + list(jvm_args) + tail
     limit = timeout or (10 + iters)
     start = time.monotonic()
     proc = winpriv.UserProc(cmd, env, str(ctx.work)) if game == "user" else Proc(cmd, env, str(ctx.work))
@@ -827,7 +840,8 @@ def run_scenario(ctx, sc, mode, variant=(None, None)):
     if s.get("probe") == "action" and action is not None:
         action = None
     return launch(ctx, mode, s.get("jvm_args", ()), s.get("extra_env"), action,
-                  s.get("iters", 8), sc.get("timeout"), sc.get("probe"), variant[0], variant[1])
+                  s.get("iters", 8), sc.get("timeout"), sc.get("probe"), variant[0], variant[1],
+                  s.get("cp_extra", ()), s.get("app_args", ()))
 
 
 # --- scenarios -----------------------------------------------------------------------------------
@@ -858,6 +872,15 @@ def _preload_path(native):
 
 def _agent(jar):
     return "-javaagent:" + str(jar)
+
+
+def _mods_game(ctx):
+    """A game folder of its own whose mods/ holds the unlisted jar, handed over as Minecraft does
+    (--gameDir); the target loads every jar of it the way a mod loader would."""
+    game = ctx.work / "game-mods"
+    (game / "mods").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ctx.mod_jar, game / "mods" / "mebet-mod.jar")
+    return dict(action="load-mods " + str(game / "mods"), app_args=["--gameDir", game])
 
 
 def _agent_env(jar):
@@ -1022,6 +1045,17 @@ SCENARIOS = [
         title="Опция JVM не из списка: свой системный загрузчик классов (-Djava.system.class.loader)",
         marker="ATTACK system class loader ran",
         build=lambda ctx, native, jar: dict(jvm_args=["-Djava.system.class.loader=MebetMarkerLoader"])),
+    # The game's own files (client_files): a jar on config/client/<profile>.txt runs, any other jar on the
+    # classpath or in <gameDir>/mods closes the game before the JVM starts.
+    _sc(id="client_files_listed", kind="legit", module="client_files", os=WIN, guard="allow",
+        title="Jar из списка файлов клиента в classpath", marker="TARGET did none",
+        build=lambda ctx, native, jar: dict(action="none", cp_extra=[ctx.listed_jar])),
+    _sc(id="client_files_classpath", kind="attack", module="client_files", os=WIN, guard="close:client_file",
+        title="Посторонний jar в classpath (чит, подложенный в библиотеки)", marker="ATTACK unlisted mod code ran",
+        build=lambda ctx, native, jar: dict(action="load-class MebetMarkerMod", cp_extra=[ctx.mod_jar])),
+    _sc(id="client_files_mods", kind="attack", module="client_files", os=WIN, guard="close:client_file",
+        title="Посторонний мод в <gameDir>/mods (загрузчик модов грузит его сам)", marker="ATTACK unlisted mod code ran",
+        build=lambda ctx, native, jar: _mods_game(ctx)),
     # A library put into the process before any of the guard's code (LD_PRELOAD): its constructor runs
     # whatever happens — that is the proof it got in — and the game must not start after it.
     _sc(id="preload_foreign", kind="attack", module="posix_preload", os={"linux"}, needs_native=True,
