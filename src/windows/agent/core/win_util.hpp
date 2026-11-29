@@ -14,9 +14,13 @@ namespace mebet::win {
 
 struct OsVersion {
     DWORD major = 0, minor = 0, build = 0;
+    // What the process is told (RtlGetVersion reads the PEB, which a compatibility layer rewrites).
+    DWORD told_major = 0, told_minor = 0, told_build = 0;
     bool at_least(DWORD ma, DWORD mi) const { return major > ma || (major == ma && minor >= mi); }
+    bool told_otherwise() const { return told_major && (told_major != major || told_minor != minor); }
 };
-const OsVersion& os_version();  // RtlGetVersion: not affected by compatibility shims
+// The real version, from KUSER_SHARED_DATA (the kernel writes it; no compatibility layer changes it).
+const OsVersion& os_version();
 bool is_windows8_or_later();
 bool is_wow64();
 bool is_native_x86_os();  // 32-bit Windows (not WOW64)

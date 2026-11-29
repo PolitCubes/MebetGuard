@@ -2,6 +2,8 @@
 // Copyright (c) 2026 PolitCubes
 #include "report/session_tags.hpp"
 
+#include <cstdio>
+
 #include <string>
 
 #include "config.hpp"
@@ -59,6 +61,18 @@ void init() {
     if (win::is_wow64()) r.set_tag("wow64", "yes");
     const auto& v = win::os_version();
     r.set_tag("os_version", std::to_string(v.major) + "." + std::to_string(v.minor) + "." + std::to_string(v.build));
+    if (v.told_otherwise()) {
+        // A compatibility layer on the wrapper: the game itself is told an older Windows. Not a close
+        // (a player may tick the box), but worth knowing — and the guard keeps the real version's rules.
+        const std::string told = std::to_string(v.told_major) + "." + std::to_string(v.told_minor) + "." +
+                                 std::to_string(v.told_build);
+        r.set_tag("compat_layer", told);
+        if (config::kTestBuild) {
+            std::fprintf(stderr, "[Mebet] compatibility layer: the process is told Windows %s, it is %lu.%lu.%lu\n",
+                         told.c_str(), v.major, v.minor, v.build);
+            std::fflush(stderr);
+        }
+    }
     const wchar_t* nt = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
     r.set_tag("os_edition", to_utf8(win::reg_string(HKEY_LOCAL_MACHINE, nt, L"EditionID", KEY_WOW64_64KEY)));
     r.set_tag("language", language());
