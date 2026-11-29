@@ -280,6 +280,25 @@ def probe_hold_process(pid, proc):
     return winpriv.as_other("admin", hold)
 
 
+def probe_post_input(pid, proc):
+    """A background clicker and key sender: PostMessage to the game's window, no SendInput, nothing in
+    the input queue — a key (W down and up: TranslateMessage in the game makes a WM_CHAR of it) and a
+    left click. Neither the key nor the button is really down."""
+    import ctypes
+    m = _wait_line(proc, r"TARGET window hwnd=0x([0-9a-f]+)", 30)
+    if not m:
+        return "PROBE post input: the game never showed its window"
+    hwnd = ctypes.c_void_p(int(m.group(1), 16))
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+    sent = 0
+    for msg, w, l in ((0x0100, 0x57, 0x00110001), (0x0101, 0x57, 0xC0110001 - (1 << 32)),
+                      (0x0201, 0x0001, (100 << 16) | 100), (0x0202, 0, (100 << 16) | 100)):
+        sent += 1 if u32.PostMessageW(hwnd, msg, w, l) else 0
+        time.sleep(0.05)
+    return "PROBE posted %d input messages" % sent
+
+
 def probe_parent_read(pid, proc):
     """The game's parent — the launcher, or a program that started the game itself — reads the game's
     memory with the handle CreateProcess gave it: a value the game put in native memory, at the address
@@ -788,6 +807,7 @@ def probe_image_patch(pid, proc):
 PROBES = {"open_process": probe_open_process, "hold_process": probe_hold_process, "remote_code": probe_remote_code,
           "hold_all_but_spinner": probe_hold_all_but_spinner, "remote_code_moving": probe_remote_code_moving,
           "hold_handle": probe_hold_handle, "image_patch": probe_image_patch, "parent_read": probe_parent_read, "early:main_thread": probe_early_main_thread,
+          "post_input": probe_post_input,
           "hold_thread_handle": probe_hold_thread_handle, "hold_handle_ps": probe_hold_handle_ps,
           "open_process_read": probe_open_process_read,
           "extension:appinit": probe_extension("appinit"), "extension:appcert": probe_extension("appcert")}
@@ -1385,6 +1405,13 @@ SCENARIOS = [
         guard="close:foreign_code", marker="TARGET did ffm-quick-limited-handle",
         title="FFM: VirtualAllocEx(RWX) через хэндл своего процесса без права запроса, выход до обхода",
         build=lambda ctx, native, jar: dict(action="ffm-quick-limited-handle")),
+    # Input posted to the game's window by another program (a background clicker): no real key or button
+    # down behind it — dropped, with the WM_CHAR the game's TranslateMessage made of the key.
+    _sc(id="posted_input", kind="attack", module="input_source", os=WIN, needs_ffm=True, ingame=True,
+        guard="neutralize", probe="post_input", marker="TARGET msg input",
+        proof=[r"PROBE posted 4 input messages"],
+        title="PostMessage клавиши и клика в окно игры (фоновый кликер), без нажатия на самом деле",
+        build=lambda ctx, native, jar: dict(action="ffm-window 6", iters=2)),
     # Executable memory asked by Java through a bridge: an OS function that calls the pointer it is given.
     _sc(id="bridge_exec_alloc", kind="attack", module="foreign_exec_memory", os=WIN, needs_ffm=True, ingame=True,
         guard="close:foreign_code", marker="TARGET did ffm-bridge-alloc",

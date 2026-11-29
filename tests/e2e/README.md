@@ -207,6 +207,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `dev_mode` | дев-режим / test-signing Windows | закрыть (заблокировано) | 203 | 🟡 (на GitHub-раннере он включён) |
 | `debugger` | юзермод-отладчик | закрыть | 218 | ⬜ |
 | `input_source` | синтетический ввод `SendInput` | отбросить + отчёт | — | ⬜ (Windows) |
+| `input_source` | `PostMessage` клавиши и клика в окно игры (фоновый кликер), без реального нажатия | отбросить (и парный `WM_CHAR`) + отчёт | — | ✅ (Windows x64/arm64) |
 | `process_dacl` | чужая программа: `OpenProcess` на запись памяти и создание потоков | DACL не пускает | — | ✅ (Windows) |
 | `process_dacl` | программа пользователя открывает главный поток игры в первые мгновения (`THREAD_SET_CONTEXT`) | DACL не пускает | — | ✅ (Windows) |
 | `module_trust` | копия подписанной Microsoft библиотеки вне системных папок | закрыть | 210 | ✅ (Windows) |

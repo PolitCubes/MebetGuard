@@ -21,6 +21,7 @@ struct InputCounters {
     std::uint64_t hardware = 0;
     std::uint64_t injected_clicks = 0, injected_keys = 0, injected_moves = 0, injected_raw = 0;
     std::uint64_t posted = 0;  // input messages without a source: PostMessage clickers
+    std::uint64_t posted_dropped = 0;  // of those, keys and clicks the real key state does not back
     std::uint64_t peak_injected_per_s = 0;
 };
 InputCounters counters();
