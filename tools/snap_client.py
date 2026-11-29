@@ -54,7 +54,9 @@ def main():
                 for chunk in iter(lambda: fh.read(1 << 20), b""):
                     h.update(chunk)
             rows.add((path, os.path.getsize(full), h.hexdigest()))
-    out = sys.stdout
+    # LF on every OS: the list is a build input and .gitattributes keeps text files LF.
+    out = open(sys.stdout.fileno(), "w", encoding="utf-8", newline="
+", closefd=False)
     out.write("# profile: %s\n" % profile)
     out.write("# snapped: %s by tools/snap_client.py\n" % datetime.date.today().isoformat())
     out.write("# columns: sha256  size  path\n")
