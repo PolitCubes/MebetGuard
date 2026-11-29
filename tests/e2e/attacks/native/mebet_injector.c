@@ -214,7 +214,12 @@ static void stub_bytes(BYTE *s, size_t *n, ULONG_PTR flag) {
 #endif
 }
 
+#if defined(_M_ARM64) || defined(__aarch64__)
+/* The arm64 CONTEXT has no segment registers: CONTEXT_SEGMENTS is not even defined for it. */
+#define CTX_FLAGS (CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT)
+#else
 #define CTX_FLAGS (CONTEXT_CONTROL | CONTEXT_SEGMENTS | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT)
+#endif
 #define STUB_LEN 0x80
 #define FRAME_LEN 0x20
 
@@ -704,8 +709,9 @@ static BYTE *read_image(const wchar_t *dll, DWORD *size) {
     if (f == INVALID_HANDLE_VALUE) return NULL;
     *size = GetFileSize(f, NULL);
     BYTE *img = *size && *size < (128u << 20) ? malloc(*size) : NULL;
-    SIZE_T read = 0;
-    const BOOL ok = img && ReadFile(f, img, *size, &read, NULL) && read == *size;
+    /* ReadFile takes DWORD* — not SIZE_T* on a 64-bit build under clang. */
+    DWORD got = 0;
+    const BOOL ok = img && ReadFile(f, img, *size, &got, NULL) && got == *size;
     CloseHandle(f);
     if (!ok) {
         free(img);

@@ -593,28 +593,38 @@ PROBES = {"open_process": probe_open_process, "hold_process": probe_hold_process
 
 def _msvc_shell():
     """`cl` on a machine with Visual Studio but no developer prompt. The CI job runs vcvarsall itself;
-    a developer's own run has no PATH for it. Returns the vcvarsall path or None."""
+    a developer's own run has no PATH for it. Returns the vcvarsall path or None.
+
+    Every Visual Studio on the machine is offered, not only the newest: a newer one may be installed
+    without the target's toolchain (the arm64 runner image carries a VS whose arm64 tools are a
+    separate component), and the check for that is done where cl is actually run."""
     vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / \
         "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
     if not vswhere.exists():
         return None
-    r, out, _ = run_cmd([vswhere, "-latest", "-products", "*", "-property", "installationPath"], os.environ.copy(), 30)
-    root = out.strip().splitlines()[0].strip() if r == 0 and out.strip() else ""
-    path = Path(root) / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat" if root else None
-    return path if path and path.exists() else None
+    r, out, _ = run_cmd([vswhere, "-products", "*", "-property", "installationPath"], os.environ.copy(), 30)
+    roots = [line.strip() for line in out.splitlines() if line.strip()] if r == 0 else []
+    found = [Path(root) / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat" for root in roots]
+    return [p for p in found if p.exists()] or None
 
 
 def _with_msvc(cmd, cwd, target="x64"):
     """Run cmd under vcvarsall of the *target* arch when vcvarsall is there (a developer's run without
     a developer prompt). The command comes back as one shell string: vcvarsall's own path has
     parentheses a plain argument list would break on. `target` is the game Java's arch — a 32-bit
-    Java on 64-bit Windows needs x64_x86, whatever this machine is."""
-    vcvars = _msvc_shell()
-    if not vcvars or not str(cmd[0]).lower().startswith("cl"):
+    Java on 64-bit Windows needs x64_x86, whatever this machine is.
+
+    Every Visual Studio is tried until one makes a `cl` for the arch; the shell command says so with
+    a `where cl` after the setup, so a setup that leaves no cl fails at once instead of at the link."""
+    vcvars_all = _msvc_shell()
+    if not vcvars_all or not str(cmd[0]).lower().startswith("cl"):
         return [str(c) for c in cmd], cwd
     arch = {"x64": "x64", "x86": "x64_x86", "arm64": "arm64"}.get(target, "x64")
-    line = 'call "%s" %s >nul && ' % (vcvars, arch) + subprocess.list2cmdline([str(c) for c in cmd])
-    return line, cwd
+    parts = []
+    for vcvars in vcvars_all:
+        call = 'call "%s" %s >nul 2>&1 && where cl >nul 2>&1' % (vcvars, arch)
+        parts.append('(%s && %s)' % (call, subprocess.list2cmdline([str(c) for c in cmd])))
+    return " || ".join(parts), cwd
 
 
 def build_fixtures(ctx):
