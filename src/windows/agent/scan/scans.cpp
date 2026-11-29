@@ -452,9 +452,10 @@ void sweep_memory(SweepMode mode) {
     std::uintptr_t last_image_base = 0;
     while (addr < max && !guard::closing()) {
         const std::uint64_t forgotten_before = exec::forget_generation();  // before the look (exec::forgotten_since)
-        // WOW64's system calls throw (not return 0) for the last unmapped page before the 2 GB line: no
-        // address from there on can be asked.
-        if (addr >= 0x7FFF0000u) break;
+        // A 32-bit process on WOW64: its system calls throw (not return 0) for the last unmapped page
+        // before the 2 GB line, so nothing from there on can be asked. A 64-bit process has its whole
+        // address space above that line — the limit must not be applied there.
+        if (sizeof(void*) == 4 && addr >= 0x7FFF0000u) break;
         MEMORY_BASIC_INFORMATION mbi{};
         const BOOL vq = VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi));
         if (!vq) break;
