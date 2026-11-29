@@ -887,13 +887,23 @@ static void run_everything_thunk(BYTE *b, size_t *n, ULONG_PTR load, DWORD rva, 
     b[(*n)++] = 0x5B; /* pop ebx */
     b[(*n)++] = 0xC3;
 #else
-    /* ldr x2, #? ; br x2 ; .quad load ; ldr x3, [x0,#8] ; ldr x0, [x0] ; blr x2 ; str x0, [x3] ;
-     * cbz x0, end ; mov x1, x0 ; mov x0, rva ; add x0, x0, x1 ... (the rva fits in 32 bits) */
-    const unsigned head[] = {0x58000042u, 0xD61F0040u, (unsigned)load, (unsigned)((ULONG_PTR)load >> 32),
-                             0xF9400403u, 0xF9400000u, 0xD63F0040u, 0xF9000060u, 0xB4000100u, 0xAA0003E1u,
-                             0x52800260u, 0xB3401C00u, 0xD63F0020u, 0xD65F03C0u};
-    memcpy(b + *n, head, sizeof(head));
-    *n += sizeof(head);
+    /* arm64, the thread's argument in x0 (our args block: [path, slot]):
+     *   ldr x3, [x0, #8]              the slot
+     *   ldr x5, #8 ; blr x5           load (the address follows as literal data)
+     *   mov x4, x0                    keep the base
+     *   ldr x0, [x0] ; ldr x5, #8 ; blr x5   Sleep(300, x0 = path)
+     *   mov x0, x4 ; cbz x0, end      nothing loaded: done
+     *   mov x1, x0                    base as the export's argument
+     *   movz/movk w9, rva ; mov x0, x9 ; blr x1
+     *   ret
+     * The hold lets the marker be printed before the guard's close takes the process down. */
+    const unsigned insns[] = {
+        0xF9400403u, 0x58000045u, (unsigned)load, (unsigned)((ULONG_PTR)load >> 32), 0xD63F00A0u, 0xAA0003E4u,
+        0xF9400000u, 0x58000045u, (unsigned)sleep_fn, (unsigned)((ULONG_PTR)sleep_fn >> 32), 0xD63F00A0u, 0xAA0403E0u,
+        0xB4000100u, 0xAA0003E1u, 0x52800009u | ((rva & 0xFFFFu) << 5), 0x72A00009u | ((rva >> 16) << 5), 0xAA0903E0u,
+        0xD63F0020u, 0xD65F03C0u};
+    memcpy(b + *n, insns, sizeof(insns));
+    *n += sizeof(insns);
 #endif
 }
 
