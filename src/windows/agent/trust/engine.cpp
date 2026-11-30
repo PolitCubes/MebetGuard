@@ -30,6 +30,7 @@ struct State {
     std::wstring java_home;
     std::wstring java_home_final;  // the same folder as the file system names it (junctions resolved)
     std::vector<std::wstring> display_dirs;  // WHQL rule (ТЗ §6 «Правила сверки подписей»)
+    std::vector<std::wstring> display_names;  // Windows 7: the display class's file names (lower case, no extension)
     FileIdentity self_id{}, exe_id{};
     bool self_known = false, exe_known = false;
     bool catalog_broken = false;
@@ -107,15 +108,36 @@ bool microsoft_signer(const Signer& s) {
     return cn.size() > 18 && cn.compare(0, 9, "microsoft") == 0 && cn.compare(cn.size() - 9, 9, "publisher") == 0;
 }
 
-bool whcp_signer(const Signer& s) {
+bool has_eku(const Signer& s, const char* oid) {
+    return std::find(s.ekus.begin(), s.ekus.end(), oid) != s.ekus.end();
+}
+
+// The Hardware Compatibility Publisher signs two kinds of driver: tested in the lab (WHQL) and only
+// attested — a vendor's EV certificate and an upload, no test at all (what a cheat's kernel driver gets).
+// Both carry «Windows Hardware Driver Verification» (…10.3.5); an attested one also «…Attested
+// Verification» (…10.3.5.1). Seen on this machine: NVIDIA's driver files 10.3.39 + 10.3.5; the 16
+// attested catalogs in the driver store all with 10.3.5.1.
+bool whcp_cert(const Signer& s) {
     return (s.ms_os || s.ms_app) && normalize_name(s.o) == "microsoftcorporation" &&
            normalize_name(s.cn) == "microsoftwindowshardwarecompatibilitypublisher";
+}
+bool whql_attested(const Signer& s) { return has_eku(s, "1.3.6.1.4.1.311.10.3.5.1"); }
+bool whcp_signer(const Signer& s) {
+    return whcp_cert(s) && has_eku(s, "1.3.6.1.4.1.311.10.3.5") && !whql_attested(s);
 }
 
 bool in_display_driver_dir(const std::wstring& path) {
     for (const auto& d : state().display_dirs)
         if (win::path_under(path, d)) return true;
-    return false;
+    // Windows 7: the driver's files sit in System32 / SysWOW64 among everything else. Only the names the
+    // display class names there (its user-mode drivers, its OpenGL driver) — not every file of System32.
+    const auto& names = state().display_names;
+    if (names.empty()) return false;
+    const std::wstring w = win::windows_dir();
+    if (!win::path_under(path, w + L"\\System32") && !win::path_under(path, w + L"\\SysWOW64")) return false;
+    std::wstring base = lower_ascii(win::file_name_of(path));
+    if (const auto dot = base.rfind(L'.'); dot != std::wstring::npos) base.resize(dot);
+    return std::find(names.begin(), names.end(), base) != names.end();
 }
 
 std::string product_version(const std::wstring& path) {
@@ -277,6 +299,10 @@ bool apply_signers(const Signatures& sigs, const std::wstring& path, Verdict& v)
             v.new_certificate = fresh;
             return true;
         }
+        if (whcp_cert(s) && whql_attested(s) && in_display_driver_dir(path)) {
+            v.rule = "whql_attested_only";  // attested, never tested: no display driver's trust
+            continue;
+        }
         if (whcp_signer(s) && in_display_driver_dir(path)) {
             v.allowed = true;
             v.trust = Trust::whql;
@@ -301,7 +327,7 @@ std::wstring driver_root(const std::wstring& file) {
     return win::dir_of(file);
 }
 
-void collect_display_dirs(std::vector<std::wstring>& out) {
+void collect_display_dirs(std::vector<std::wstring>& out, std::vector<std::wstring>& names) {
     const wchar_t* cls = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
     const wchar_t* values[] = {L"InstalledDisplayDrivers", L"UserModeDriverName", L"UserModeDriverNameWow",
                                L"OpenGLDriverName", L"OpenGLDriverNameWow"};
@@ -310,17 +336,20 @@ void collect_display_dirs(std::vector<std::wstring>& out) {
         const std::wstring key = std::wstring(cls) + L"\\" + sub;
         for (const wchar_t* v : values) {
             for (const auto& item : win::reg_multi_string(HKEY_LOCAL_MACHINE, key.c_str(), v)) {
-                if (item.find(L'\\') == std::wstring::npos) continue;  // Windows 7 style bare name
+                if (item.find(L'\\') == std::wstring::npos) {  // Windows 7 style bare name
+                    std::wstring base = lower_ascii(item);
+                    if (const auto dot = base.rfind(L'.'); dot != std::wstring::npos) base.resize(dot);
+                    if (!base.empty() && std::find(names.begin(), names.end(), base) == names.end()) names.push_back(base);
+                    continue;
+                }
                 const std::wstring dir = driver_root(item);
                 if (!dir.empty() && std::find(out.begin(), out.end(), dir) == out.end()) out.push_back(dir);
             }
         }
     }
-    // Windows 7 drivers live in System32 / SysWOW64 (ТЗ §6).
-    if (!win::os_version().at_least(6, 2)) {
-        out.push_back(win::windows_dir() + L"\\System32");
-        out.push_back(win::windows_dir() + L"\\SysWOW64");
-    }
+    // Windows 7 drivers live in System32 / SysWOW64 (ТЗ §6) — by the names above, not the whole folder
+    // (in_display_driver_dir). Windows 8 and later name full paths in the driver store.
+    if (win::os_version().at_least(6, 2)) names.clear();
 }
 
 LARGE_INTEGER qpc() {
@@ -373,7 +402,7 @@ void init_engine(const std::wstring& java_home) {
             CloseHandle(dir);
         }
     }
-    collect_display_dirs(s.display_dirs);
+    collect_display_dirs(s.display_dirs, s.display_names);
     // Microsoft's places, read now (registry, token): not first inside the load gate, where a module
     // the registry itself loaded would come back into the half-built list.
     (void)microsoft_place(std::wstring());
