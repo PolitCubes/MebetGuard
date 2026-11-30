@@ -1001,11 +1001,25 @@ public final class MebetFfm {
         throw new IllegalStateException("no data section");
     }
 
-    // Legit: a system library whose exports are forwarder thunks (secur32: fothk), loaded and kept while the
-    // image comparison runs. The loader rewrites those thunks to stubs Windows 11 keeps behind ntdll's image.
+    // Legit: a system library whose exports are forwarder thunks (secur32: fothk), loaded away from its own
+    // base and kept while the image comparison runs. At its base the thunks come rewritten in the image's
+    // shared pages; anywhere else the loader rewrites them in the process's own copy — to stubs Windows 11
+    // keeps behind ntdll's image — and the comparison looks at them. Its base is held (reserved) so the
+    // second load goes elsewhere, as a library loaded and unloaded under churn sometimes does.
     private static String systemForwarders() throws Throwable {
-        SymbolLookup lib = SymbolLookup.libraryLookup("secur32.dll", ARENA);  // stays loaded
-        System.out.println("TARGET loaded secur32.dll (forwarder thunks)");
+        MemorySegment name = wstr("secur32.dll");
+        MemorySegment first = (MemorySegment) Win.LoadLibraryExW.invokeExact(name, MemorySegment.NULL, 0);
+        if (first.address() == 0) throw new IllegalStateException("secur32.dll did not load");
+        MemorySegment hdr = first.reinterpret(4096);
+        long size = hdr.get(JAVA_INT_UNALIGNED, hdr.get(JAVA_INT_UNALIGNED, 0x3C) + 24 + 56) & 0xFFFFFFFFL;  // SizeOfImage
+        int freed = (int) Win.FreeLibrary.invokeExact(first);
+        MemorySegment held = (MemorySegment) Win.VirtualAlloc.invokeExact(MemorySegment.ofAddress(first.address()),
+                size, MEM_RESERVE, 0x01 /* PAGE_NOACCESS */);
+        MemorySegment again = (MemorySegment) Win.LoadLibraryExW.invokeExact(name, MemorySegment.NULL, 0);
+        if (again.address() == 0) throw new IllegalStateException("secur32.dll did not load again");
+        System.out.println("TARGET loaded secur32.dll at 0x" + Long.toHexString(again.address()) + " (its base 0x"
+                + Long.toHexString(first.address()) + (held.address() != 0 ? " held" : " not held: loaded elsewhere already")
+                + ")");
         System.out.flush();
         Thread.sleep(15000);  // a few rounds of the comparison
         return "TARGET did ffm-system-forwarders";
