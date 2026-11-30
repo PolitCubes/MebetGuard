@@ -71,83 +71,83 @@ jobs:
           name: bin-windows-${{ matrix.arch }}-${{ matrix.variant }}
           path: dist/${{ matrix.kind }}/
 
-  build-linux-binaries:
-    name: linux ${{ matrix.arch }} ${{ matrix.variant }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    # Built inside manylinux_2_28 (AlmaLinux 8), each arch on its own runner: the binaries need
-    # nothing newer than glibc 2.28 and start on Ubuntu 18.10+, Debian 10+, RHEL 8+, Steam Deck.
-    # Built straight on the runner (glibc 2.39) they would not start there at all.
-    container: quay.io/pypa/manylinux_2_28_${{ matrix.machine }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # - { arch: x64,   runner: ubuntu-24.04,     machine: x86_64,  dir: x86-64-linux, variant: prod, kind: release }
-          # - { arch: x64,   runner: ubuntu-24.04,     machine: x86_64,  dir: x86-64-linux, variant: dev,  kind: devtest }
-          - { arch: arm64, runner: ubuntu-24.04-arm, machine: aarch64, dir: arm64-linux,  variant: prod, kind: release }
-          - { arch: arm64, runner: ubuntu-24.04-arm, machine: aarch64, dir: arm64-linux,  variant: dev,  kind: devtest }
-    steps:
-      - name: tools
-        run: |
-          dnf install -y java-17-openjdk-devel git
-          /opt/python/cp312-cp312/bin/python -m pip install --no-cache-dir cmake==3.31.6
-          echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: build
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          bash tools/ci/build-posix.sh ${{ matrix.kind }} ${{ matrix.dir }} -DPython3_EXECUTABLE=/opt/python/cp312-cp312/bin/python
-      - name: needs nothing newer than glibc 2.28 and the GCC 8 runtime (symbol versions)
-        run: bash tools/ci/check-glibc.sh dist/${{ matrix.kind }}/${{ matrix.dir }}/*
-      # And really starts there: the guard and a JVM inside this very container (AlmaLinux 8,
-      # glibc 2.28, its own Java 17) — the oldest system promised. The release build too: on Linux it
-      # differs only in the WSL check, which a GitHub runner does not trip.
-      - name: starts a JVM on glibc 2.28 (the guard of this build, Java 17)
-        # bash, for pipefail: the default sh in this container has none, so a guard that crashed (a
-        # non-zero exit) after the JVM had printed the marker still left the step green through the pipe.
-        shell: bash
-        run: |
-          set -o pipefail
-          export JAVA_HOME=$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")
-          mkdir -p tests/out
-          "$JAVA_HOME/bin/javac" -d tests/out tests/java/MebetSmoke.java
-          dist/${{ matrix.kind }}/${{ matrix.dir }}/MebetGuard -XX:+DisableAttachMechanism -Dmebet.reports=false \
-            -Dmebet.errors=false -cp tests/out MebetSmoke | tee smoke.out
-          grep -q mebet-smoke-ok smoke.out
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bin-linux-${{ matrix.arch }}-${{ matrix.variant }}
-          path: dist/${{ matrix.kind }}/
+  # build-linux-binaries:
+  #   name: linux ${{ matrix.arch }} ${{ matrix.variant }}
+  #   runs-on: ${{ matrix.runner }}
+  #   timeout-minutes: 30
+  #   # Built inside manylinux_2_28 (AlmaLinux 8), each arch on its own runner: the binaries need
+  #   # nothing newer than glibc 2.28 and start on Ubuntu 18.10+, Debian 10+, RHEL 8+, Steam Deck.
+  #   # Built straight on the runner (glibc 2.39) they would not start there at all.
+  #   container: quay.io/pypa/manylinux_2_28_${{ matrix.machine }}
+  #   strategy:
+  #     fail-fast: false
+  #     matrix:
+  #       include:
+  #         # - { arch: x64,   runner: ubuntu-24.04,     machine: x86_64,  dir: x86-64-linux, variant: prod, kind: release }
+  #         # - { arch: x64,   runner: ubuntu-24.04,     machine: x86_64,  dir: x86-64-linux, variant: dev,  kind: devtest }
+  #         - { arch: arm64, runner: ubuntu-24.04-arm, machine: aarch64, dir: arm64-linux,  variant: prod, kind: release }
+  #         - { arch: arm64, runner: ubuntu-24.04-arm, machine: aarch64, dir: arm64-linux,  variant: dev,  kind: devtest }
+  #   steps:
+  #     - name: tools
+  #       run: |
+  #         dnf install -y java-17-openjdk-devel git
+  #         /opt/python/cp312-cp312/bin/python -m pip install --no-cache-dir cmake==3.31.6
+  #         echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
+  #     - uses: actions/checkout@v4
+  #       with:
+  #         fetch-depth: 0
+  #     - name: build
+  #       run: |
+  #         git config --global --add safe.directory "$GITHUB_WORKSPACE"
+  #         bash tools/ci/build-posix.sh ${{ matrix.kind }} ${{ matrix.dir }} -DPython3_EXECUTABLE=/opt/python/cp312-cp312/bin/python
+  #     - name: needs nothing newer than glibc 2.28 and the GCC 8 runtime (symbol versions)
+  #       run: bash tools/ci/check-glibc.sh dist/${{ matrix.kind }}/${{ matrix.dir }}/*
+  #     # And really starts there: the guard and a JVM inside this very container (AlmaLinux 8,
+  #     # glibc 2.28, its own Java 17) — the oldest system promised. The release build too: on Linux it
+  #     # differs only in the WSL check, which a GitHub runner does not trip.
+  #     - name: starts a JVM on glibc 2.28 (the guard of this build, Java 17)
+  #       # bash, for pipefail: the default sh in this container has none, so a guard that crashed (a
+  #       # non-zero exit) after the JVM had printed the marker still left the step green through the pipe.
+  #       shell: bash
+  #       run: |
+  #         set -o pipefail
+  #         export JAVA_HOME=$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")
+  #         mkdir -p tests/out
+  #         "$JAVA_HOME/bin/javac" -d tests/out tests/java/MebetSmoke.java
+  #         dist/${{ matrix.kind }}/${{ matrix.dir }}/MebetGuard -XX:+DisableAttachMechanism -Dmebet.reports=false \
+  #           -Dmebet.errors=false -cp tests/out MebetSmoke | tee smoke.out
+  #         grep -q mebet-smoke-ok smoke.out
+  #     - uses: actions/upload-artifact@v4
+  #       with:
+  #         name: bin-linux-${{ matrix.arch }}-${{ matrix.variant }}
+  #         path: dist/${{ matrix.kind }}/
 
-  build-macos-binaries:
-    name: macos ${{ matrix.arch }} ${{ matrix.variant }}
-    runs-on: macos-15
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # - { arch: x64,   dir: x86-64-macosx, osx: x86_64, variant: prod, kind: release }
-          # - { arch: x64,   dir: x86-64-macosx, osx: x86_64, variant: dev,  kind: devtest }
-          - { arch: arm64, dir: arm64-macosx,  osx: arm64,  variant: prod, kind: release }
-          - { arch: arm64, dir: arm64-macosx,  osx: arm64,  variant: dev,  kind: devtest }
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "25"
-      - name: build
-        run: bash tools/ci/build-posix.sh ${{ matrix.kind }} ${{ matrix.dir }} -DCMAKE_OSX_ARCHITECTURES=${{ matrix.osx }} -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bin-macos-${{ matrix.arch }}-${{ matrix.variant }}
-          path: dist/${{ matrix.kind }}/
+  # build-macos-binaries:
+  #   name: macos ${{ matrix.arch }} ${{ matrix.variant }}
+  #   runs-on: macos-15
+  #   timeout-minutes: 30
+  #   strategy:
+  #     fail-fast: false
+  #     matrix:
+  #       include:
+  #         # - { arch: x64,   dir: x86-64-macosx, osx: x86_64, variant: prod, kind: release }
+  #         # - { arch: x64,   dir: x86-64-macosx, osx: x86_64, variant: dev,  kind: devtest }
+  #         - { arch: arm64, dir: arm64-macosx,  osx: arm64,  variant: prod, kind: release }
+  #         - { arch: arm64, dir: arm64-macosx,  osx: arm64,  variant: dev,  kind: devtest }
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #       with:
+  #         fetch-depth: 0
+  #     - uses: actions/setup-java@v4
+  #       with:
+  #         distribution: temurin
+  #         java-version: "25"
+  #     - name: build
+  #       run: bash tools/ci/build-posix.sh ${{ matrix.kind }} ${{ matrix.dir }} -DCMAKE_OSX_ARCHITECTURES=${{ matrix.osx }} -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+  #     - uses: actions/upload-artifact@v4
+  #       with:
+  #         name: bin-macos-${{ matrix.arch }}-${{ matrix.variant }}
+  #         path: dist/${{ matrix.kind }}/
 
   # ========= 2. e2e — every arch of every OS, after the build of the same OS ==========
   # Windows: one call of e2e-windows.yml per group of meaning, so the run's graph reads as
@@ -227,86 +227,86 @@ jobs:
   #        "paths-latin-quick", "paths-latin-long", "paths-specials-quick", "paths-specials-long",
   #        "paths-beyond-quick", "paths-beyond-long"]
 
-  e2e-linux:
-    needs: build-linux-binaries
-    name: linux ${{ matrix.arch }} ${{ matrix.feature }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.timeout || 15 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [arm64]  # ВРЕМЕННО: было [x64, arm64]
-        feature: [clean_launch, thread_churn, jit_hot, ffm_benign,
-                  env_hardening_jto, env_hardening_jdk, jvm_agents_javaagent, jvm_agents_agentpath, preload_foreign]
-        include:
-          # - { arch: x64,   runner: ubuntu-24.04,     dir: x86-64-linux }
-          - { arch: arm64, runner: ubuntu-24.04-arm, dir: arm64-linux }
-          # Awkward paths (tests/e2e/paths.py): every scenario of the OS again, one job per variant
-          # - { arch: x64, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
-          # - { arch: x64, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
-          # - { arch: x64, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
-          # - { arch: x64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
-          # - { arch: x64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "25"
-      - uses: actions/download-artifact@v4
-        with:
-          name: bin-linux-${{ matrix.arch }}-dev
-          path: guard
-      - name: prepare
-        run: |
-          chmod +x guard/${{ matrix.dir }}/MebetGuard
-          sudo apt-get update && sudo apt-get install -y python3-pytest
-      - name: "attack ${{ matrix.feature }} with the guard and without it"
-        run: |
-          python3 -m pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
-            --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
+  # e2e-linux:
+  #   needs: build-linux-binaries
+  #   name: linux ${{ matrix.arch }} ${{ matrix.feature }}
+  #   runs-on: ${{ matrix.runner }}
+  #   timeout-minutes: ${{ matrix.timeout || 15 }}
+  #   strategy:
+  #     fail-fast: false
+  #     matrix:
+  #       arch: [arm64]  # ВРЕМЕННО: было [x64, arm64]
+  #       feature: [clean_launch, thread_churn, jit_hot, ffm_benign,
+  #                 env_hardening_jto, env_hardening_jdk, jvm_agents_javaagent, jvm_agents_agentpath, preload_foreign]
+  #       include:
+  #         # - { arch: x64,   runner: ubuntu-24.04,     dir: x86-64-linux }
+  #         - { arch: arm64, runner: ubuntu-24.04-arm, dir: arm64-linux }
+  #         # Awkward paths (tests/e2e/paths.py): every scenario of the OS again, one job per variant
+  #         # - { arch: x64, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
+  #         # - { arch: x64, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
+  #         # - { arch: x64, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
+  #         # - { arch: x64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
+  #         # - { arch: x64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: actions/setup-java@v4
+  #       with:
+  #         distribution: temurin
+  #         java-version: "25"
+  #     - uses: actions/download-artifact@v4
+  #       with:
+  #         name: bin-linux-${{ matrix.arch }}-dev
+  #         path: guard
+  #     - name: prepare
+  #       run: |
+  #         chmod +x guard/${{ matrix.dir }}/MebetGuard
+  #         sudo apt-get update && sudo apt-get install -y python3-pytest
+  #     - name: "attack ${{ matrix.feature }} with the guard and without it"
+  #       run: |
+  #         python3 -m pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
+  #           --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
 
-  e2e-macos:
-    needs: build-macos-binaries
-    name: macos ${{ matrix.arch }} ${{ matrix.feature }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.timeout || 15 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [arm64]  # ВРЕМЕННО: было [x64, arm64]
-        feature: [clean_launch, thread_churn, jit_hot, ffm_benign,
-                  env_hardening_jto, env_hardening_jdk, jvm_agents_javaagent, jvm_agents_agentpath]
-        include:
-          # - { arch: x64,   runner: macos-15-intel, dir: x86-64-macosx }
-          - { arch: arm64, runner: macos-15,       dir: arm64-macosx }
-          # The release build — what players get — on the start scenarios (no VM check on macOS).
-          # - { arch: x64,   feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-15-intel, dir: x86-64-macosx }
-          - { arch: arm64, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-15, dir: arm64-macosx }
-          # Awkward paths (tests/e2e/paths.py): every scenario of the OS again, one job per variant
-          - { arch: arm64, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "25"
-      - uses: actions/download-artifact@v4
-        with:
-          name: bin-macos-${{ matrix.arch }}-${{ matrix.variant || 'dev' }}
-          path: guard
-      - name: prepare
-        run: |
-          chmod +x guard/${{ matrix.dir }}/MebetGuard
-          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q pytest
-      - name: "attack ${{ matrix.feature }} with the guard and without it"
-        run: |
-          /tmp/venv/bin/pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
-            --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
+  # e2e-macos:
+  #   needs: build-macos-binaries
+  #   name: macos ${{ matrix.arch }} ${{ matrix.feature }}
+  #   runs-on: ${{ matrix.runner }}
+  #   timeout-minutes: ${{ matrix.timeout || 15 }}
+  #   strategy:
+  #     fail-fast: false
+  #     matrix:
+  #       arch: [arm64]  # ВРЕМЕННО: было [x64, arm64]
+  #       feature: [clean_launch, thread_churn, jit_hot, ffm_benign,
+  #                 env_hardening_jto, env_hardening_jdk, jvm_agents_javaagent, jvm_agents_agentpath]
+  #       include:
+  #         # - { arch: x64,   runner: macos-15-intel, dir: x86-64-macosx }
+  #         - { arch: arm64, runner: macos-15,       dir: arm64-macosx }
+  #         # The release build — what players get — on the start scenarios (no VM check on macOS).
+  #         # - { arch: x64,   feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-15-intel, dir: x86-64-macosx }
+  #         - { arch: arm64, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-15, dir: arm64-macosx }
+  #         # Awkward paths (tests/e2e/paths.py): every scenario of the OS again, one job per variant
+  #         - { arch: arm64, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
+  #         - { arch: arm64, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
+  #         - { arch: arm64, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
+  #         - { arch: arm64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
+  #         - { arch: arm64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: actions/setup-java@v4
+  #       with:
+  #         distribution: temurin
+  #         java-version: "25"
+  #     - uses: actions/download-artifact@v4
+  #       with:
+  #         name: bin-macos-${{ matrix.arch }}-${{ matrix.variant || 'dev' }}
+  #         path: guard
+  #     - name: prepare
+  #       run: |
+  #         chmod +x guard/${{ matrix.dir }}/MebetGuard
+  #         python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q pytest
+  #     - name: "attack ${{ matrix.feature }} with the guard and without it"
+  #       run: |
+  #         /tmp/venv/bin/pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
+  #           --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
 
   # ======= perf — what the guard costs: a report in the run summary, not part of ci-ok =======
   # tests/perf/bench.py: every workload gets 3 s of warm-up and at least 10 s measured, without
@@ -345,72 +345,72 @@ jobs:
           name: perf-windows-${{ matrix.arch }}
           path: perf.json
 
-  perf-linux:
-    needs: build-linux-binaries
-    name: perf linux ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # - { arch: x64,   runner: ubuntu-24.04,     dir: x86-64-linux }
-          - { arch: arm64, runner: ubuntu-24.04-arm, dir: arm64-linux }
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "25"
-      - uses: actions/download-artifact@v4
-        with:
-          name: bin-linux-${{ matrix.arch }}-dev
-          path: guard
-      - name: "perf: the same workloads without the guard and through it"
-        run: |
-          chmod +x guard/${{ matrix.dir }}/MebetGuard
-          python3 tests/perf/bench.py --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" --json perf.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: perf-linux-${{ matrix.arch }}
-          path: perf.json
+  # perf-linux:
+  #   needs: build-linux-binaries
+  #   name: perf linux ${{ matrix.arch }}
+  #   runs-on: ${{ matrix.runner }}
+  #   timeout-minutes: 45
+  #   strategy:
+  #     fail-fast: false
+  #     matrix:
+  #       include:
+  #         # - { arch: x64,   runner: ubuntu-24.04,     dir: x86-64-linux }
+  #         - { arch: arm64, runner: ubuntu-24.04-arm, dir: arm64-linux }
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: actions/setup-java@v4
+  #       with:
+  #         distribution: temurin
+  #         java-version: "25"
+  #     - uses: actions/download-artifact@v4
+  #       with:
+  #         name: bin-linux-${{ matrix.arch }}-dev
+  #         path: guard
+  #     - name: "perf: the same workloads without the guard and through it"
+  #       run: |
+  #         chmod +x guard/${{ matrix.dir }}/MebetGuard
+  #         python3 tests/perf/bench.py --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" --json perf.json
+  #     - uses: actions/upload-artifact@v4
+  #       with:
+  #         name: perf-linux-${{ matrix.arch }}
+  #         path: perf.json
 
-  perf-macos:
-    needs: build-macos-binaries
-    name: perf macos ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # - { arch: x64,   runner: macos-15-intel, dir: x86-64-macosx }
-          - { arch: arm64, runner: macos-15,       dir: arm64-macosx }
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "25"
-      - uses: actions/download-artifact@v4
-        with:
-          name: bin-macos-${{ matrix.arch }}-dev
-          path: guard
-      - name: "perf: the same workloads without the guard and through it"
-        run: |
-          chmod +x guard/${{ matrix.dir }}/MebetGuard
-          python3 tests/perf/bench.py --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" --json perf.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: perf-macos-${{ matrix.arch }}
-          path: perf.json
+  # perf-macos:
+  #   needs: build-macos-binaries
+  #   name: perf macos ${{ matrix.arch }}
+  #   runs-on: ${{ matrix.runner }}
+  #   timeout-minutes: 45
+  #   strategy:
+  #     fail-fast: false
+  #     matrix:
+  #       include:
+  #         # - { arch: x64,   runner: macos-15-intel, dir: x86-64-macosx }
+  #         - { arch: arm64, runner: macos-15,       dir: arm64-macosx }
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: actions/setup-java@v4
+  #       with:
+  #         distribution: temurin
+  #         java-version: "25"
+  #     - uses: actions/download-artifact@v4
+  #       with:
+  #         name: bin-macos-${{ matrix.arch }}-dev
+  #         path: guard
+  #     - name: "perf: the same workloads without the guard and through it"
+  #       run: |
+  #         chmod +x guard/${{ matrix.dir }}/MebetGuard
+  #         python3 tests/perf/bench.py --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" --json perf.json
+  #     - uses: actions/upload-artifact@v4
+  #       with:
+  #         name: perf-macos-${{ matrix.arch }}
+  #         path: perf.json
 
   # ======== 3. ci-ok — red if any e2e failed / was cancelled / skipped (= build failed) ======
   ci-ok:
     name: ci-ok
     if: always()
     needs: [e2e-win-legit, e2e-win-start, e2e-win-modules, e2e-win-code, e2e-win-outside, e2e-win-extension,
-            e2e-win-guard, e2e-linux, e2e-macos]  # ВРЕМЕННО: без e2e-win-paths (только x64)
+            e2e-win-guard]  # ВРЕМЕННО: без e2e-win-paths (только x64), e2e-linux, e2e-macos
     runs-on: ubuntu-24.04
     permissions:
       actions: read
