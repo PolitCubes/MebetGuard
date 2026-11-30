@@ -23,6 +23,8 @@ void tag_kernel_state();
 void report_wine();               // ТЗ §7: Wine/Proton — closes (level of the wine module)
 void report_extension_points();   // ТЗ §7: IFEO, AppInit_DLLs, AppCertDlls — report only
 void report_drivers();            // ТЗ §12: once per session, non-Microsoft drivers
+void check_input_drivers();       // filter drivers on the keyboard / mouse classes (Interception) — close;
+                                  // HID devices of boards that play a keyboard or a mouse (Arduino) — report
 
 void check_debugger();            // periodic, close
 void check_time();                // periodic, report only

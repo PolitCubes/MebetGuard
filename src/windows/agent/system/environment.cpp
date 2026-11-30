@@ -556,6 +556,113 @@ void report_extension_points() {
     report::Reporter::instance().submit(std::move(ev));
 }
 
+// ---- Input: what sends keys and clicks the game takes for a device's. ----------------------------------
+// Interception (github.com/oblitum/Interception) installs two filter drivers, keyboard.sys and mouse.sys,
+// as services "keyboard" and "mouse" on the keyboard and mouse device classes: then any program of the
+// user sends input that is a device's to everything above the class driver — no injection, no
+// SendInput, nothing the posted-input filter (0.11.0) can tell apart. The WDK's sample filters (kbfiltr,
+// moufiltr) are the usual base of the rest. Windows itself puts kbdclass / mouclass there, and a vendor
+// its own (Razer, Logitech, a touchpad's): those are only reported.
+namespace {
+
+struct InputFilter {
+    std::wstring cls, name, image;
+};
+
+std::vector<InputFilter> input_filters() {
+    std::vector<InputFilter> out;
+    const wchar_t* classes[][2] = {{L"keyboard", L"{4d36e96b-e325-11ce-bfc1-08002be10318}"},
+                                   {L"mouse", L"{4d36e96f-e325-11ce-bfc1-08002be10318}"}};
+    for (const auto& c : classes) {
+        const std::wstring key = std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") + c[1];
+        for (const wchar_t* v : {L"UpperFilters", L"LowerFilters"}) {
+            for (const auto& f : win::reg_multi_string(HKEY_LOCAL_MACHINE, key.c_str(), v)) {
+                if (f.empty()) continue;
+                const std::wstring svc = L"SYSTEM\\CurrentControlSet\\Services\\" + f;
+                out.push_back({c[0], f, win::reg_string(HKEY_LOCAL_MACHINE, svc.c_str(), L"ImagePath")});
+            }
+        }
+    }
+    if (config::kTestBuild) {  // MEBET_TEST_INPUT_FILTER=<name>: as if that filter were on the keyboard class
+        const std::wstring t = win::env(L"MEBET_TEST_INPUT_FILTER");
+        if (!t.empty()) out.push_back({L"keyboard", t, L"\\SystemRoot\\system32\\drivers\\" + t + L".sys"});
+    }
+    return out;
+}
+
+// Interception's two, and the WDK samples, by service name and the file name of the driver.
+const wchar_t* forbidden_filter(const InputFilter& f) {
+    const std::wstring n = lower_ascii(f.name);
+    const std::wstring file = lower_ascii(win::file_name_of(f.image));
+    if ((n == L"keyboard" && file == L"keyboard.sys") || (n == L"mouse" && file == L"mouse.sys")) return L"interception";
+    if (n == L"kbfiltr" || n == L"moufiltr") return L"wdk_sample_filter";
+    return nullptr;
+}
+
+}  // namespace
+
+void check_input_drivers() {
+    if (!config::enabled(config::Module::input_drivers)) return;
+    JsonWriter w;
+    w.begin_object();
+    w.key("filters").begin_array();
+    const InputFilter* bad = nullptr;
+    const wchar_t* why = nullptr;
+    const auto filters = input_filters();
+    bool foreign = false;
+    for (const auto& f : filters) {
+        const std::wstring n = lower_ascii(f.name);
+        if (n == L"kbdclass" || n == L"mouclass") continue;  // Windows' own class drivers
+        foreign = true;
+        w.begin_object();
+        w.field("class", to_utf8(f.cls));
+        w.field("service", to_utf8(f.name));
+        w.field("image", cards::anonymize(f.image));
+        if (const wchar_t* k = forbidden_filter(f)) {
+            w.field("kind", to_utf8(k));
+            if (!bad) {
+                bad = &f;
+                why = k;
+            }
+        }
+        w.end_object();
+    }
+    w.end_array();
+    // HID devices the system has seen from boards that are sold to play a keyboard or a mouse: Arduino
+    // (Leonardo, Micro, Pro Micro), SparkFun, Adafruit, Teensy, pid.codes, Raspberry Pi RP2040. Not a
+    // close — the same boards are a hobby — a fact for the report.
+    w.key("hid_boards").begin_array();
+    static const wchar_t* const kVids[] = {L"VID_2341", L"VID_2A03", L"VID_1B4F", L"VID_239A", L"VID_16C0",
+                                           L"VID_1209", L"VID_2E8A"};
+    unsigned boards = 0;
+    for (const auto& dev : win::reg_subkeys(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Enum\\HID")) {
+        if (boards >= config::kLimit_list_items) break;
+        for (const wchar_t* v : kVids)
+            if (dev.size() >= 8 && iequals_ascii(std::wstring_view(dev).substr(0, 8), v)) {
+                w.value(to_utf8(dev.substr(0, dev.size() < 40 ? dev.size() : 40)));
+                ++boards;
+                break;
+            }
+    }
+    w.end_array();
+    w.end_object();
+    if (bad) {
+        const std::wstring file = bad->name + L" (" + win::file_name_of(bad->image) + L")";
+        report::Event ev = make_event("close.input_driver", "Closed: an input interception driver is installed",
+                                      report::Level::error);
+        ev.extra_json = w.take();
+        ev.fingerprint = {"close.input_driver", to_utf8(why)};
+        guard::signal(config::Module::input_drivers, config::Reason::input_driver, file, std::move(ev));
+        return;
+    }
+    if (!foreign && !boards) return;
+    report::Event ev = make_event("report.input_devices", "Report: foreign input filters or HID boards", report::Level::warning);
+    ev.extra_json = w.take();
+    ev.fingerprint = {"report.input_devices"};
+    ev.dedupe_key = "report.input_devices";
+    report::Reporter::instance().submit(std::move(ev));
+}
+
 void report_drivers() {
     if (!config::enabled(config::Module::driver_names)) return;
     JsonWriter w;

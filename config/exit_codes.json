@@ -94,6 +94,9 @@
     { "id": "client_file",         "code": 230, "title_ru": "Изменённые файлы игры", "title_en": "Modified game files",
       "ru": "Файла игры нет в списке файлов клиента: {file}. Это посторонний мод или изменённая библиотека. Уберите его и проверьте файлы клиента в лаунчере.",
       "en": "A game file is not on the client's file list: {file}. It is a foreign mod or a modified library. Remove it and verify the client files in the launcher." },
+    { "id": "input_driver",        "code": 232, "title_ru": "Драйвер перехвата ввода", "title_en": "Input interception driver",
+      "ru": "Установлен драйвер, через который программа посылает клавиши и клики как настоящие устройства: {file}. Удалите его и перезагрузите компьютер.",
+      "en": "A driver is installed that lets a program send keys and clicks as if from a real device: {file}. Remove it and restart the computer." },
     { "id": "java_file",           "code": 231, "title_ru": "Изменённые файлы Java", "title_en": "Modified Java files",
       "ru": "Файл Java клиента изменён или лишний: {file}. Переустановите Java клиента: удалите её папку и запустите игру из лаунчера.",
       "en": "A file of the client Java is modified or extra: {file}. Reinstall the client Java: delete its folder and start the game from the launcher." }
