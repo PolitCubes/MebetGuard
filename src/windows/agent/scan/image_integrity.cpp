@@ -54,6 +54,7 @@ struct Layout {
     bool usable = false;
     std::uint64_t image_base = 0;
     std::uint32_t section_alignment = 0;
+    std::uint32_t size_of_image = 0;
     std::vector<Section> sections;
     std::uint32_t reloc_rva = 0, reloc_size = 0;
     bool relocs_loaded = false;
@@ -134,6 +135,7 @@ Layout read_layout(HANDLE f) {
             return l;
         l.image_base = oh.ImageBase;
         l.section_alignment = oh.SectionAlignment;
+        l.size_of_image = oh.SizeOfImage;
         if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) reloc = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
         if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IAT) iat = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
         if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) pdata = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
@@ -144,6 +146,7 @@ Layout read_layout(HANDLE f) {
             return l;
         l.image_base = oh.ImageBase;
         l.section_alignment = oh.SectionAlignment;
+        l.size_of_image = oh.SizeOfImage;
         if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) reloc = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
         if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IAT) iat = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
         if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) pdata = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
@@ -193,7 +196,10 @@ bool load_relocs(HANDLE f, Layout& l) {
     if (!l.reloc_rva || !l.reloc_size || l.reloc_size > (16u << 20)) return true;  // none: nothing to apply
     l.relocs.resize(l.reloc_size);
     if (!file_view(f, l, l.reloc_rva, l.reloc_size, l.relocs.data())) {
+        // Not "no relocations": read again next time. Taken for none, every relocated pointer of the
+        // module would differ from the file from then on.
         l.relocs.clear();
+        l.relocs_loaded = false;
         return false;
     }
     return true;
@@ -206,7 +212,10 @@ void load_pdata(HANDLE f, Layout& l) {
     l.pdata_loaded = true;
     if (!l.pdata_rva || !l.pdata_size || l.pdata_size > (16u << 20)) return;
     l.pdata.resize(l.pdata_size);
-    if (!file_view(f, l, l.pdata_rva, l.pdata_size, l.pdata.data())) l.pdata.clear();
+    if (!file_view(f, l, l.pdata_rva, l.pdata_size, l.pdata.data())) {
+        l.pdata.clear();
+        l.pdata_loaded = false;  // read again next time
+    }
 }
 
 // Applies the base relocations of the blocks that touch rva [from, from + n) to `buf`, as the loader
@@ -693,6 +702,87 @@ struct Candidate {
     std::uint32_t rva;
 };
 
+// (module base, page rva) → sweeps in a row the page could not be read.
+std::map<std::pair<std::uintptr_t, std::uint32_t>, int>& unreadable() {
+    static auto* m = new std::map<std::pair<std::uintptr_t, std::uint32_t>, int>();
+    return *m;
+}
+
+std::string hex32(std::uint32_t v) {
+    char b[16];
+    std::snprintf(b, sizeof(b), "0x%x", static_cast<unsigned>(v));
+    return b;
+}
+
+// What else than changed bytes closes: code where the file has none, a changed page nobody can read.
+void close_page(const modules::Record& rec, std::uint32_t rva, const char* kind, DWORD protect) {
+    report::Event ev;
+    ev.type = "close.image_patched";
+    ev.level = report::Level::error;
+    const std::wstring name = win::file_name_of(rec.path);
+    ev.title = std::string("Closed: ") +
+               (std::strcmp(kind, "executable_data") == 0 ? "data made executable inside " : "a changed page hidden inside ") +
+               to_utf8(name);
+    JsonWriter w;
+    w.begin_object();
+    w.key("module").raw(cards::file_card_json(rec.path));
+    w.field("rva", hex32(rva));
+    w.field("kind", kind);
+    w.field("protect", hex32(protect));
+    w.end_object();
+    ev.extra_json = w.take();
+    ev.fingerprint = {"close.image_patched", to_utf8(lower_ascii(name)), kind};
+    if (config::kTestBuild) {
+        std::fprintf(stderr, "[Mebet] integrity: %s+0x%x %s (protect 0x%lx)\n", to_utf8(name).c_str(),
+                     static_cast<unsigned>(rva), kind, static_cast<unsigned long>(protect));
+        std::fflush(stderr);
+    }
+    guard::signal(config::Module::image_integrity, config::Reason::image_patched, name, std::move(ev));
+}
+
+bool executable_protect(DWORD p) {
+    return (p & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+}
+
+// Executable memory of the image where its file has no code: a data section (or the headers) made
+// executable after the load — code there was never compared with anything, and the memory sweep takes
+// the image's pages for the image's. The first such page, by VirtualQuery over the image as its file
+// lays it out (SizeOfImage): Windows 11 maps one executable page of its own right behind every system
+// image (a table and multi-byte NOPs, a reserved range after it) — no byte of it is in the file.
+bool executable_outside_code(const modules::Record& r, const Layout& l, std::uint32_t* at, DWORD* protect) {
+    std::uintptr_t a = r.base;
+    const std::uint64_t image = l.size_of_image ? align_up(l.size_of_image, kPage) : r.size;
+    const std::uintptr_t end = r.base + (image < r.size ? image : r.size);
+    while (a < end) {
+        MEMORY_BASIC_INFORMATION m{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(a), &m, sizeof(m)) ||
+            reinterpret_cast<std::uintptr_t>(m.AllocationBase) != r.base || !m.RegionSize)
+            return false;  // not this image any more (unloaded under the walk)
+        const std::uintptr_t rb = reinterpret_cast<std::uintptr_t>(m.BaseAddress);
+        const std::uintptr_t re = rb + m.RegionSize < end ? rb + m.RegionSize : end;
+        if (m.State == MEM_COMMIT && executable_protect(m.Protect)) {
+            // Each page of the region must lie in a section the file marks executable.
+            for (std::uintptr_t p = rb; p < re; p += kPage) {
+                const std::uint64_t rva = p - r.base;
+                bool code = false;
+                for (const Section& s : l.sections)
+                    if (rva >= s.va && rva < std::uint64_t{s.va} + align_up(s.vsize ? s.vsize : s.raw_size, kPage)) {
+                        code = (s.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
+                        if (code) p = r.base + std::uint64_t{s.va} + align_up(s.vsize ? s.vsize : s.raw_size, kPage) - kPage;
+                        break;
+                    }
+                if (!code) {
+                    *at = static_cast<std::uint32_t>(rva);
+                    *protect = m.Protect;
+                    return true;
+                }
+            }
+        }
+        a = rb + m.RegionSize;
+    }
+    return false;
+}
+
 }  // namespace
 
 void sweep() {
@@ -732,6 +822,12 @@ void sweep() {
         }
         const Layout& l = it->second.layout;
         if (!l.usable) continue;
+        std::uint32_t xrva = 0;
+        DWORD xprot = 0;
+        if (executable_outside_code(r, l, &xrva, &xprot) && still_mapped(r)) {
+            close_page(r, xrva, "executable_data", xprot);
+            if (config::closes(config::Module::image_integrity)) return;
+        }
         for (const Section& s : l.sections) {
             if (!(s.characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
             const std::uint32_t end = s.va + align_up(s.vsize ? s.vsize : s.raw_size, kPage);
@@ -751,25 +847,46 @@ void sweep() {
 
     std::vector<unsigned char> mem(kPage), file(kPage);
     for (std::size_t p = 0; p < pages.size() && !guard::closing(); ++p) {
-        const auto& a = pages[p].VirtualAttributes;
-        if (!a.Valid || a.Shared) continue;  // shared with the file's other mappings: unchanged
+        // Bit 15 is Shared in both of the block's forms: for a page in the working set and for one out of
+        // it. Shared — the file's own page, the same in every mapping: unchanged. A page that is not shared
+        // was written; one out of the working set (trimmed, paged out) is just as changed and is read in:
+        // skipped, a patch in a rarely run function was compared only when it happened to be resident.
+        if ((pages[p].VirtualAttributes.Flags >> 15) & 1) continue;
         const modules::Record& r = recs[where[p].record];
         const std::uint32_t rva = where[p].rva;
         const std::uintptr_t page = r.base + rva;
-        if (!read_self(page, mem.data(), kPage)) continue;
+        const auto key = std::make_pair(r.base, rva);
+        if (!read_self(page, mem.data(), kPage)) {
+            // A changed page of code that cannot be read (PAGE_NOACCESS, PAGE_GUARD): hidden from this
+            // comparison while it runs through an exception handler. A moment's state (a page being
+            // unmapped) passes; three sweeps in a row do not.
+            if (++unreadable()[key] >= 3 && still_mapped(r)) {
+                MEMORY_BASIC_INFORMATION m{};
+                VirtualQuery(reinterpret_cast<const void*>(page), &m, sizeof(m));
+                close_page(r, rva, "unreadable_page", m.Protect);
+                unreadable().erase(key);
+                if (config::closes(config::Module::image_integrity)) return;
+            }
+            continue;
+        }
+        unreadable().erase(key);
         const std::uint64_t h = fnv(mem.data(), kPage);
         auto& j = judged();
-        const auto key = std::make_pair(r.base, rva);
         const auto seen = j.find(key);
         if (seen != j.end() && seen->second == h) continue;
 
         Layout& l = known[r.base].layout;
         const HANDLE f = open_module_file(r);
         if (f == INVALID_HANDLE_VALUE) continue;
-        const bool built = file_view(f, l, rva, kPage, file.data()) && load_relocs(f, l) &&
-                           relocate(l, r.base, rva, kPage, file.data());
+        const bool read = file_view(f, l, rva, kPage, file.data()) && load_relocs(f, l);
         watchdog::worker_beat();
-        if (!built) {
+        if (!read) {
+            // An I/O error (a disk gone slow, an open cancelled by the watchdog): judged next sweep. Never
+            // let be for good — that turned one failed read into a page no later change was looked at in.
+            CloseHandle(f);
+            continue;
+        }
+        if (!relocate(l, r.base, rva, kPage, file.data())) {
             CloseHandle(f);
             j[key] = h;  // cannot be rebuilt (an unknown relocation kind): not judged, not retried
             continue;
