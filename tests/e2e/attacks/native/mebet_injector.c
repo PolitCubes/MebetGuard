@@ -289,11 +289,16 @@ static int hijack_setup(HijackCtx *h, HANDLE proc, const wchar_t *dll) {
      * in the section the thread inside LoadLibraryW then had no writable stack, the fault could not
      * even be dispatched, and the kernel ended the game with 0xC0000005 (no report, no dump) instead
      * of the thread being parked at the stub and the guard closing the game with its own code.
-     * Several pages: the call itself pushes far below the entry point. */
-    h->stack_size = 0x4000;
+     * A thread's full 1 MB: under the guard the loader runs the library's trust check on this
+     * stack (signature checks go deep), and past the end of an allocation there is no guard page —
+     * an overflow is the same silent 0xC0000005. Top-down: above every thread stack of the game,
+     * so __chkstk (x64: it probes from the TEB's StackLimit down to the new rsp when rsp is below
+     * it) never walks the gap between the thread's own stack and this one. */
+    h->stack_size = 0x100000;
     const SIZE_T total = pages;
     h->total = total;
-    h->stack_base = VirtualAllocEx(proc, NULL, h->stack_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    h->stack_base =
+        VirtualAllocEx(proc, NULL, h->stack_size, MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE);
     if (!h->stack_base) return fail("VirtualAllocEx(stack)");
     NtCreateSectionFn create =
         (NtCreateSectionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateSection");
