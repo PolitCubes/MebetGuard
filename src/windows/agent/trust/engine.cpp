@@ -171,6 +171,11 @@ int publisher_of(const Signer& s, const std::wstring& path, bool* new_cert) {
         const auto& p = config::kPublishers[d.publisher];
         if ((p.root_mask & s.pinned_mask) == 0 || cn != d.cn || o != d.o) continue;
         if (d.issuer_cn && issuer != d.issuer_cn) continue;
+        // The country (and for a person the state and locality) of the publisher's real certificates: a
+        // certificate with the same name issued to someone elsewhere is not this publisher.
+        if (d.c && normalize_name(s.c) != d.c) continue;
+        if (d.st && normalize_name(s.st) != d.st) continue;
+        if (d.l && normalize_name(s.l) != d.l) continue;
         if (p.min_product_version && compare_versions(product_version(path), p.min_product_version) < 0) continue;
         bool seen = false;
         bool any_observation = false;
@@ -181,6 +186,7 @@ int publisher_of(const Signer& s, const std::wstring& path, bool* new_cert) {
             if (s.serial.compare(0, std::strlen(pre), pre) == 0) seen = true;
         }
         *new_cert = any_observation && !seen;
+        if (p.pin_serials && !seen) continue;  // pinned: only the serials already seen are this publisher
         return d.publisher;
     }
     return -1;
