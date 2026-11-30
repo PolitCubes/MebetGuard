@@ -74,6 +74,7 @@ public final class MebetFfm {
             case "ffm-quick-overwrite": return quickOverwrite(arg);
             case "ffm-quick-patch-cached": return quickPatchCached(arg);
             case "ffm-image-hook": return imageHook(arg);
+            case "ffm-system-forwarders": return systemForwarders();
             case "ffm-kill-guard": return tamperGuardThreads(true, arg);
             case "ffm-unload-guard": return unloadGuard(arg);
             case "ffm-jam-sweep": return jamSweep();
@@ -898,6 +899,16 @@ public final class MebetFfm {
         System.out.flush();
         Thread.sleep(15000);  // a few rounds of the comparison
         return "TARGET did ffm-image-hook (" + how + ")";
+    }
+
+    // Legit: a system library whose exports are forwarder thunks (secur32: fothk), loaded and kept while the
+    // image comparison runs. The loader rewrites those thunks to stubs Windows 11 keeps behind ntdll's image.
+    private static String systemForwarders() throws Throwable {
+        SymbolLookup lib = SymbolLookup.libraryLookup("secur32.dll", ARENA);  // stays loaded
+        System.out.println("TARGET loaded secur32.dll (forwarder thunks)");
+        System.out.flush();
+        Thread.sleep(15000);  // a few rounds of the comparison
+        return "TARGET did ffm-system-forwarders";
     }
 
     // An address in kernel32's first writable, not executable section (its .data).
