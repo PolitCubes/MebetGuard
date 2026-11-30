@@ -805,6 +805,8 @@ void sweep() {
         if (!live) {
             auto& j = judged();
             for (auto k = j.begin(); k != j.end();) k = k->first.first == it->first ? j.erase(k) : std::next(k);
+            auto& u = unreadable();
+            for (auto k = u.begin(); k != u.end();) k = k->first.first == it->first ? u.erase(k) : std::next(k);
             it = known.erase(it);
         } else {
             ++it;
@@ -866,11 +868,19 @@ void sweep() {
         const auto key = std::make_pair(r.base, rva);
         if (!read_self(page, mem.data(), kPage)) {
             // A changed page of code that cannot be read (PAGE_NOACCESS, PAGE_GUARD): hidden from this
-            // comparison while it runs through an exception handler. A moment's state (a page being
-            // unmapped) passes; three sweeps in a row do not.
+            // comparison while it runs through an exception handler. Counted only while its protection
+            // says so, in this very image: a read that failed because the library was being unloaded
+            // (its page readable, the image going) is no hiding — counted, it added up across the loads
+            // of a library loaded and unloaded all the time and closed the game (secur32 under churn).
+            MEMORY_BASIC_INFORMATION m{};
+            const bool hidden = VirtualQuery(reinterpret_cast<const void*>(page), &m, sizeof(m)) &&
+                                m.State == MEM_COMMIT && reinterpret_cast<std::uintptr_t>(m.AllocationBase) == r.base &&
+                                (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0;
+            if (!hidden) {
+                unreadable().erase(key);
+                continue;
+            }
             if (++unreadable()[key] >= 3 && still_mapped(r)) {
-                MEMORY_BASIC_INFORMATION m{};
-                VirtualQuery(reinterpret_cast<const void*>(page), &m, sizeof(m));
                 close_page(r, rva, "unreadable_page", m.Protect);
                 unreadable().erase(key);
                 if (config::closes(config::Module::image_integrity)) return;
