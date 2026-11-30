@@ -47,6 +47,9 @@ std::wstring full_path(const std::wstring& path);  // GetFullPathNameW, no trail
 bool name_equals(std::wstring_view a, std::wstring_view b);
 bool name_starts_with(std::wstring_view s, std::wstring_view prefix);
 bool path_under(const std::wstring& path, const std::wstring& dir);  // case-insensitive
+// Under a folder only an administrator writes into: Windows, Program Files (both views). Anything else —
+// the game's folder, the client's Java in the profile, natives unpacked to %TEMP% — its user can.
+bool admin_only_dir(const std::wstring& path);
 bool same_path(const std::wstring& a, const std::wstring& b);
 bool file_exists(const std::wstring& path);
 bool dir_exists(const std::wstring& path);

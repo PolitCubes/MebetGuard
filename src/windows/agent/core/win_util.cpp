@@ -174,6 +174,21 @@ bool name_starts_with(std::wstring_view s, std::wstring_view prefix) {
     return s.size() >= prefix.size() && name_equals(s.substr(0, prefix.size()), prefix);
 }
 
+bool admin_only_dir(const std::wstring& path) {
+    static const std::vector<std::wstring> dirs = [] {
+        std::vector<std::wstring> v{windows_dir()};
+        const wchar_t* key = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
+        for (const wchar_t* name : {L"ProgramFilesDir", L"ProgramFilesDir (x86)", L"ProgramW6432Dir"}) {
+            const std::wstring d = reg_string(HKEY_LOCAL_MACHINE, key, name, KEY_WOW64_64KEY);
+            if (!d.empty()) v.push_back(d);
+        }
+        return v;
+    }();
+    for (const auto& d : dirs)
+        if (!d.empty() && path_under(path, d)) return true;
+    return false;
+}
+
 bool path_under(const std::wstring& path, const std::wstring& dir) {
     const std::wstring p = strip_long_prefix(path);
     std::wstring d = strip_long_prefix(dir);

@@ -190,9 +190,11 @@ NTSTATUS map_view(const char* operation, HANDLE section, HANDLE process, PVOID* 
     watchdog::check_from_hook();
     if (guard::shutting_down() || !execguard::is_current_process(process)) return real(out_base, out_size);
     const bool confirmed = execguard::confirmed_current_process(process);
-    bool image = section_is_image(section);
     execguard::Requester req;
-    if (!image && execguard::executable(protect)) {
+    // NtQuerySection only for a view asked executable: a data view (every ZGC heap view, every file
+    // mapping) needs no section type here — the view's own kind is read after the map. One system call
+    // less per map.
+    if (execguard::executable(protect) && !section_is_image(section)) {
         req = execguard::find_requester();
         if (!execguard::may_create_exec(req, operation, 0, out_size ? *out_size : 0)) return kAccessDenied;
     }
@@ -237,7 +239,6 @@ NTSTATUS map_view(const char* operation, HANDLE section, HANDLE process, PVOID* 
         execguard::record(reinterpret_cast<std::uintptr_t>(lbase), lsize, req, exec::Source::map);
     }
     // A non-executable data view (whatever NtQuerySection said) can run no code: nothing to judge.
-    (void)image;
     exec::op_end(op);
     give_back(out_base, out_size);
     return s;
