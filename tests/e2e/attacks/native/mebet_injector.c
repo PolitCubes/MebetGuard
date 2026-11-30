@@ -245,8 +245,8 @@ static void shape_context(CONTEXT *c, BYTE *frame, ULONG_PTR remote_frame, ULONG
     c->Rdx = 0;
     c->R8 = 0;
     c->Rsp = (DWORD64)((ULONG_PTR)remote_stack);
-    /* The return slot is in the target's view and holds the target's stub address. */
-    *(ULONG_PTR *)((BYTE *)frame + ((ULONG_PTR)remote_stack - (ULONG_PTR)remote_frame)) = remote_stub;
+    /* The return slot ([rsp] -> the stub) is written by try_thread: the stack is not in the section. */
+    (void)remote_stub;
 #elif defined(_M_IX86) || defined(__i386__)
     c->Eip = (DWORD)(ULONG_PTR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
     ((DWORD *)frame)[0] = (DWORD)stub; /* the return address: where `ret 0x0C` lands */
@@ -273,6 +273,7 @@ static void shape_context(CONTEXT *c, BYTE *frame, ULONG_PTR remote_frame, ULONG
 typedef struct HijackCtx {
     HANDLE proc, section;
     BYTE *own, *remote, *remote_stack;
+    BYTE *stack_base; /* the call's stack in the target: never freed, a parked thread may sit on it */
     SIZE_T frame_off, path_off, flag_off, stack_size, total;
     int in_flight; /* a thread was left inside the call: the target's view must stay mapped */
 } HijackCtx;
@@ -283,11 +284,17 @@ static int hijack_setup(HijackCtx *h, HANDLE proc, const wchar_t *dll) {
     h->path_off = h->frame_off + FRAME_LEN;
     h->flag_off = h->path_off + path_bytes;
     const SIZE_T pages = (h->flag_off + 16 + 0xFFF) & ~(SIZE_T)0xFFF;
-    /* The stack for the call goes at the end of the section: the call itself may push below it, so
-     * several pages are kept free under the entry point. */
+    /* The stack for the call is memory of its own, read-write and never executable — not a part of
+     * the section. The guard stops foreign executable memory by making it read-only; with the stack
+     * in the section the thread inside LoadLibraryW then had no writable stack, the fault could not
+     * even be dispatched, and the kernel ended the game with 0xC0000005 (no report, no dump) instead
+     * of the thread being parked at the stub and the guard closing the game with its own code.
+     * Several pages: the call itself pushes far below the entry point. */
     h->stack_size = 0x4000;
-    const SIZE_T total = pages + h->stack_size;
+    const SIZE_T total = pages;
     h->total = total;
+    h->stack_base = VirtualAllocEx(proc, NULL, h->stack_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!h->stack_base) return fail("VirtualAllocEx(stack)");
     NtCreateSectionFn create =
         (NtCreateSectionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateSection");
     NtMapViewOfSectionFn map =
@@ -307,7 +314,7 @@ static int hijack_setup(HijackCtx *h, HANDLE proc, const wchar_t *dll) {
      * function is entered with rsp % 16 == 8 (the call pushed it); started at rsp % 16 == 0, the
      * loader's first `and rsp, -16` and the cleanup afterwards disagree by 8, and the return goes
      * to a wrong slot (the stub was never reached, the game died with 0xC0000005). */
-    h->remote_stack = (BYTE *)(((ULONG_PTR)(h->remote + total - 0x100)) & ~(ULONG_PTR)0xF);
+    h->remote_stack = (BYTE *)(((ULONG_PTR)(h->stack_base + h->stack_size - 0x100)) & ~(ULONG_PTR)0xF);
 #if defined(_M_X64) || defined(__x86_64__)
     h->remote_stack -= 8;
 #endif
@@ -411,19 +418,26 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
         printf("INJECTOR sample: k=%lu u=%lu\n", k.dwLowDateTime, u.dwLowDateTime);
     }
     const CONTEXT after = found;
-    /* The stack goes in our section (under several free pages): a thread's own stack top is close to
-     * a guard page, and the loader deep down needs far more than those few bytes. */
+    /* The stack is our own allocation in the target (several free pages): a thread's own stack top
+     * is close to a guard page, and the loader deep down needs far more than those few bytes. */
 #if defined(_M_X64) || defined(__x86_64__)
     start.Rsp = (DWORD64)(ULONG_PTR)h->remote_stack;
     start.Rip = (DWORD64)(ULONG_PTR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
     start.Rcx = (DWORD64)(ULONG_PTR)(h->remote + h->path_off);
     start.Rdx = 0;
     start.R8 = 0;
-    *(ULONG_PTR *)(h->own + (h->remote_stack - h->remote)) = (ULONG_PTR)h->remote; /* [rsp]: the stub */
+    const ULONG_PTR ret_slot = (ULONG_PTR)h->remote; /* [rsp]: the stub */
 #elif defined(_M_IX86) || defined(__i386__)
     start.Esp = (DWORD)(ULONG_PTR)h->remote_stack;
     start.Eip = (DWORD)(ULONG_PTR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
-    *(DWORD *)(h->own + (h->remote_stack - h->remote)) = (DWORD)(ULONG_PTR)h->remote; /* [esp]: the stub */
+    const DWORD ret_slot = (DWORD)(ULONG_PTR)h->remote; /* [esp]: the stub */
+#endif
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+    if (!WriteProcessMemory(h->proc, h->remote_stack, &ret_slot, sizeof(ret_slot), NULL)) {
+        ResumeToRun(t);
+        CloseHandle(t);
+        return 0;
+    }
 #else
     start.Sp = (DWORD64)(ULONG_PTR)h->remote_stack;
     start.Pc = (DWORD64)(ULONG_PTR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
@@ -463,7 +477,7 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
         memset(&now, 0, sizeof(now));
         now.ContextFlags = CTX_FLAGS;
         const ULONG_PTR sp = GetThreadContext(t, &now) ? ctx_sp(&now) : 0;
-        if (sp >= (ULONG_PTR)h->remote && sp < (ULONG_PTR)h->remote + h->total) {
+        if (sp >= (ULONG_PTR)h->stack_base && sp < (ULONG_PTR)h->stack_base + h->stack_size) {
             ResumeThread(t);
             const DWORD long_end = GetTickCount() + 25000;
             while (*flag && target_alive(h->proc) && GetTickCount() < long_end) Sleep(20);
