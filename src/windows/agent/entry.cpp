@@ -139,6 +139,8 @@ void jvm_vm_death() {
     game_window::report_input(true);
     const std::string t = timing::summary();
     if (!t.empty()) std::fprintf(stderr, "[Mebet] guard time: %s\n", t.c_str());
+    const std::string tasks = timing::tasks_summary();
+    if (!tasks.empty()) std::fprintf(stderr, "[Mebet] guard tasks: %s\n", tasks.c_str());
     report::Event ev;
     ev.type = "report.session_timing";
     ev.level = report::Level::info;
