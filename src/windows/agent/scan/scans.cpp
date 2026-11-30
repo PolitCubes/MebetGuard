@@ -557,7 +557,7 @@ void sweep_memory(SweepMode mode) {
         if (!config::enabled(config::Module::foreign_exec_memory)) continue;
         if (exec::covers(base, next)) continue;
         if (mode == SweepMode::startup && preexisting_region_ok(base, next)) {
-            exec::allow(base, next, exec::Owner{trust::Trust::os, 0, exec::Source::preexisting});
+            exec::allow(base, next, exec::Owner{trust::Trust::preexisting, 0, exec::Source::preexisting});
             continue;
         }
         if (periodic && !still_there([&] {
@@ -610,7 +610,9 @@ bool allowed_code(std::uintptr_t address) {
     // Memory the JVM asked for (the code cache: JIT, interpreter, FFM stubs) runs as the JVM's, but is
     // no origin: it is RWX on Windows, and a mod writes into it from Java with FFM or Unsafe. The JVM
     // never starts a thread there, never binds a native method there, and no overlay jumps there.
-    if (exec::find(address, &o)) return o.trust != trust::Trust::unknown && o.trust != trust::Trust::java;
+    // Memory found at start-up is let be, not trusted: its jumps were judged, not the rest of its bytes.
+    if (exec::find(address, &o))
+        return o.trust != trust::Trust::unknown && o.trust != trust::Trust::java && o.trust != trust::Trust::preexisting;
     return false;
 }
 

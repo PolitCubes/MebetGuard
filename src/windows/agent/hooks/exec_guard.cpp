@@ -262,7 +262,8 @@ Requester find_requester() {
 #else
         r.from_jvm_code = owner.trust == trust::Trust::java;
 #endif
-        r.allowed = owner.trust != trust::Trust::unknown && !r.from_jvm_code;
+        // Found at start-up (preexisting): its jumps were judged, not the rest of its bytes — no requester.
+        r.allowed = owner.trust != trust::Trust::unknown && owner.trust != trust::Trust::preexisting && !r.from_jvm_code;
     }
     return r;
 }

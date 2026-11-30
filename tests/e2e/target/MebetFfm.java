@@ -85,6 +85,7 @@ public final class MebetFfm {
             case "ffm-quick-limited-handle": return quickLimitedHandle();
             case "ffm-resource-read": return resourceRead(arg);
             case "ffm-jit-thread": return jitThread();
+            case "ffm-preexisting-thread": return preexistingThread();
             case "ffm-bridge-alloc": return bridgeAlloc();
             case "ffm-window": return gameWindow(arg);
             case "ffm-jit-native": return jitNative();
@@ -688,6 +689,43 @@ public final class MebetFfm {
         int c = (int) Win.CloseHandle.invokeExact(h);
         if (!jitRan) throw new IllegalStateException("the thread never ran its start (wait " + w + ")");
         return "TARGET did ffm-jit-thread (a thread started in code the JVM generated)";
+    }
+
+    // A thread started in executable memory that was there before the guard (a test build's wrapper left
+    // it, shaped as an antivirus's trampoline: a jump to kernel32!Sleep; its address in the environment).
+    // Without the guard there is no such memory: the same trampoline is made here.
+    private static String preexistingThread() throws Throwable {
+        String at = System.getenv("MEBET_TEST_PREEXISTING_AT");
+        MemorySegment code;
+        if (at != null && !at.isEmpty()) {
+            code = MemorySegment.ofAddress(Long.parseUnsignedLong(at, 16));
+            System.out.println("TARGET preexisting memory at 0x" + at);
+        } else {
+            code = ((MemorySegment) Win.VirtualAlloc.invokeExact(MemorySegment.NULL, 4096L,
+                    MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)).reinterpret(4096);
+            long sleep = Win.K32.find("Sleep").orElseThrow().address();
+            if (ARM64) {
+                code.set(JAVA_INT_UNALIGNED, 0, 0x58000050);
+                code.set(JAVA_INT_UNALIGNED, 4, 0xD61F0200);
+                code.set(JAVA_LONG_UNALIGNED, 8, sleep);
+            } else {
+                code.set(JAVA_BYTE, 0, (byte) 0xFF);
+                code.set(JAVA_BYTE, 1, (byte) 0x25);
+                code.set(JAVA_INT_UNALIGNED, 2, 0);
+                code.set(JAVA_LONG_UNALIGNED, 6, sleep);
+            }
+            flush(code.reinterpret(16));
+            System.out.println("TARGET trampoline made at 0x" + Long.toHexString(code.address()));
+        }
+        System.out.flush();
+        MemorySegment h = (MemorySegment) Win.CreateThread.invokeExact(MemorySegment.NULL, 0L, code,
+                MemorySegment.NULL, 0, MemorySegment.NULL);
+        if (h.address() == 0) throw new IllegalStateException("CreateThread was refused");
+        int w = (int) Win.WaitForSingleObject.invokeExact(h, 5000);
+        if (w != 0) throw new IllegalStateException("the thread did not end (wait " + w + ")");
+        int c = (int) Win.CloseHandle.invokeExact(h);
+        Thread.sleep(2000);  // a close on its way gets its time
+        return "TARGET did ffm-preexisting-thread (a thread started in memory from before the guard)";
     }
 
     // JNI from FFM: the JavaVM of jvm.dll, this thread's JNIEnv, RegisterNatives through its table.
