@@ -405,9 +405,14 @@ bool record_holds(std::uintptr_t alloc, const modules::Record& rec) {
                 stale = true;  // a different file is mapped here
                 return true;
             }
-            // The same name. An overwrite in place keeps the name, so confirm by id when it can be read.
+            // The same name. Another file under that name (the first renamed away, a new one put there, mapped
+            // at this base by a direct syscall) keeps the name: confirmed by id — an open and a query of the
+            // file every sweep. Only where its user can rename files: in Windows and Program Files that takes
+            // an administrator, and the kernel's name is enough (a hundred opens a sweep saved).
             trust::FileIdentity now{};
-            if (rec.id_known && mapped_file_id(alloc, now)) stale = !same_file(now, rec.id);
+            if (rec.id_known && !win::admin_only_dir(rec.path) &&
+                mapped_file_id(alloc, now))
+                stale = !same_file(now, rec.id);
             return true;
         }
         trust::FileIdentity now{};
