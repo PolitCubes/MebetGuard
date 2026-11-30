@@ -453,6 +453,29 @@ def probe_inject(technique, other=None):
     return run
 
 
+def _appinit_path(dll):
+    """AppInit_DLLs is one value split on spaces and commas, with no quoting: a library under a folder
+    with a space in its name (every awkward-path run) was never loaded, and the baseline had no attack
+    to show. A copy in the system temp folder (or ProgramData), whose path has neither, is what gets
+    registered. One copy per test process, made once: while the value is set every process that loads
+    user32 maps it, and a file in use cannot be overwritten. AppCertDlls keeps one path per value and
+    takes the original as it is."""
+    import tempfile
+    src = str(dll)
+    if not any(c in src for c in " ,"):
+        return src
+    name = "mebet_appinit_%d_%s" % (os.getpid(), Path(src).name)
+    for folder in (Path(tempfile.gettempdir()), Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "mebet-e2e"):
+        dst = folder / name
+        if any(c in str(dst) for c in " ,"):
+            continue
+        if not dst.exists():
+            folder.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+        return str(dst)
+    return src  # nowhere without a space: the baseline then fails and says the library never came
+
+
 def probe_extension(mode, other=None):
     """The OS itself brings the library in, through an extension point (extension_point_disable):
     AppInit_DLLs (user32 of every process that loads it) or AppCertDlls (every process that *calls*
@@ -475,7 +498,8 @@ def probe_extension(mode, other=None):
         if pid_file.exists():
             pid_file.unlink()
         # argv[3] is the library to register, then the game's whole command line.
-        cmd = [ctx.extension, mode, str(pid_file), str(ctx.extension_dll)] + [str(a) for a in (game_cmd or ctx.java_cmd)]
+        dll = _appinit_path(ctx.extension_dll) if mode == "appinit" else str(ctx.extension_dll)
+        cmd = [ctx.extension, mode, str(pid_file), dll] + [str(a) for a in (game_cmd or ctx.java_cmd)]
         p = subprocess.Popen([str(c) for c in cmd], env=env or os.environ.copy(), cwd=str(ctx.work),
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         new_pid, deadline = 0, time.monotonic() + 60
