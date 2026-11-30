@@ -29,6 +29,39 @@ public final class MebetBenchFfm {
 
     private MebetBenchFfm() {}
 
+    // A daemon thread that loads a library of the running Java and unloads it again every second, a
+    // different one each time (each load a new decision of the guard's load gate) — until interrupted.
+    public static Thread backgroundLoads() {
+        Path bin = Path.of(System.getProperty("java.home"), "bin");
+        String[] names = {"prefs.dll", "management.dll", "jaas.dll", "rmi.dll", "sunmscapi.dll", "j2pkcs11.dll",
+                          "w2k_lsa_auth.dll", "sspi_bridge.dll", "libprefs.so", "libmanagement.so", "libj2pkcs11.so",
+                          "libprefs.dylib", "libmanagement.dylib"};
+        java.util.List<Path> libs = new java.util.ArrayList<>();
+        for (String n : names) if (java.nio.file.Files.exists(bin.resolve(n))) libs.add(bin.resolve(n));
+        if (libs.isEmpty()) {
+            Path lib = Path.of(System.getProperty("java.home"), "lib");
+            for (String n : names) if (java.nio.file.Files.exists(lib.resolve(n))) libs.add(lib.resolve(n));
+        }
+        Thread t = new Thread(() -> {
+            int i = 0;
+            while (!Thread.currentThread().isInterrupted() && !libs.isEmpty()) {
+                try (Arena a = Arena.ofConfined()) {
+                    java.lang.foreign.SymbolLookup.libraryLookup(libs.get(i++ % libs.size()), a);
+                } catch (Throwable e) {
+                    // a refused or missing library: the next one
+                }
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+        }, "bench-loads");
+        t.setDaemon(true);
+        t.start();
+        return t;
+    }
+
     public static MebetBench.Round round(String name) throws Throwable {
         switch (name) {
             case "native_alloc": return MebetBenchFfm::nativeAlloc;
