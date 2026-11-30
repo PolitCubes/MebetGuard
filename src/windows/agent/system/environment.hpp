@@ -14,6 +14,7 @@ void check_dev_mode();
 
 // ТЗ §8 «Виртуальная машина»: classify and close / report before the start.
 void check_virtual_machine();
+bool vm_test_requested();  // test builds: MEBET_TEST_HYPERVISOR set
 std::string vm_class();  // tag for every event
 
 // Tags only (ТЗ §12 «Метки»): Secure Boot and HVCI are reported, never required.

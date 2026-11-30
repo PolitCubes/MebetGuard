@@ -51,6 +51,15 @@ std::string regs_to_vendor(std::uint32_t b, std::uint32_t c, std::uint32_t d) {
 
 Hv read_hypervisor() {
     Hv hv;
+    // Test builds: MEBET_TEST_HYPERVISOR=<vendor> stands for CPUID (e2e unknown_hypervisor).
+    if (config::kTestBuild) {
+        const std::wstring v = win::env(L"MEBET_TEST_HYPERVISOR");
+        if (!v.empty()) {
+            hv.present = true;
+            hv.vendor = to_utf8(v);
+            return hv;
+        }
+    }
 #if defined(_M_IX86) || defined(_M_X64)
     int r[4];
     __cpuid(r, 1);
@@ -142,6 +151,60 @@ bool smbios_says_vm(const Smbios& s) {
     for (const char* m : kMarks)
         if (all.find(m) != std::string::npos) return true;
     return false;
+}
+
+// ---- ACPI tables (their OEM fields only): a virtual machine's firmware says what it is there too.
+std::vector<std::string> acpi_vm_signs() {
+    std::vector<std::string> out;
+    const DWORD acpi = 'ACPI';
+    const UINT n = EnumSystemFirmwareTables(acpi, nullptr, 0);
+    if (!n || n > 4096 || n % 4) return out;
+    std::vector<DWORD> ids(n / 4);
+    if (EnumSystemFirmwareTables(acpi, ids.data(), n) != n) return out;
+    static const char* const kOem[] = {"VBOX", "BOCHS", "BXPC", "QEMU", "VMWARE", "XEN", "PRLS", "PARALLELS",
+                                       "VRTUAL", "MSFTVM", "AMAZON", "GOOGLE", "KVM", "BHYVE"};
+    std::vector<unsigned char> buf;
+    for (DWORD id : ids) {
+        // The whole table must be asked for (a smaller buffer gets nothing); only its header is read.
+        const UINT size = GetSystemFirmwareTable(acpi, id, nullptr, 0);
+        if (size < 36 || size > (4u << 20)) continue;
+        buf.resize(size);
+        if (GetSystemFirmwareTable(acpi, id, buf.data(), size) != size) continue;
+        const std::string oem(reinterpret_cast<const char*>(buf.data() + 10), 6);
+        const std::string fields = oem + "|" + std::string(reinterpret_cast<const char*>(buf.data() + 16), 8) + "|" +
+                                   std::string(reinterpret_cast<const char*>(buf.data() + 28), 4);
+        std::string up;
+        for (char c : fields) up.push_back(c >= 'a' && c <= 'z' ? static_cast<char>(c - 32) : c);
+        for (const char* k : kOem) {
+            if (up.find(k) == std::string::npos) continue;
+            std::string sign = std::string(reinterpret_cast<const char*>(&id), 4) + ":" + oem;
+            for (char& c : sign)
+                if (c < 32 || c > 126) c = '?';
+            out.push_back(sign);
+            break;
+        }
+    }
+    return out;
+}
+
+// ---- PCI devices of virtual hardware, by vendor (Enum\PCI: devices the system has seen on its buses).
+std::vector<std::string> pci_vm_signs() {
+    std::vector<std::string> out;
+    static const wchar_t* const kVendors[] = {L"VEN_15AD", L"VEN_80EE", L"VEN_1AF4", L"VEN_5853", L"VEN_1AB8"};
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Enum\\PCI", 0, KEY_ENUMERATE_SUB_KEYS, &k) !=
+        ERROR_SUCCESS)
+        return out;
+    wchar_t name[256];
+    for (DWORD i = 0; i < 4096 && out.size() < 16; ++i) {
+        DWORD len = 256;
+        if (RegEnumKeyExW(k, i, name, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        const std::wstring n(name, len);
+        for (const wchar_t* v : kVendors)
+            if (n.size() >= 8 && iequals_ascii(std::wstring_view(n).substr(0, 8), v)) out.push_back(to_utf8(n.substr(0, 17)));
+    }
+    RegCloseKey(k);
+    return out;
 }
 
 // ---- Loaded kernel modules.
@@ -267,20 +330,27 @@ void check_dev_mode() {
 
 std::string vm_class() { return g_vm_class; }
 
+// Test builds run on CI's virtual machines, so the module is off there; MEBET_TEST_HYPERVISOR (a vendor
+// standing in for CPUID) turns the check on, at the close level, for that one run (e2e *_hypervisor).
+bool vm_test_requested() { return config::kTestBuild && !win::env(L"MEBET_TEST_HYPERVISOR").empty(); }
+
 void check_virtual_machine() {
     const Hv hv = read_hypervisor();
     const Smbios bios = read_smbios();
     const bool bios_vm = smbios_says_vm(bios);
+    const std::vector<std::string> acpi = acpi_vm_signs();
+    const std::vector<std::string> pci = pci_vm_signs();
     std::vector<std::string> guests;
     std::string cls;
     bool close = false;
 
     if (!hv.present) {
-        cls = bios_vm ? "physical_vm_hardware" : "physical";
-        if (bios_vm) {
-            guests = guest_drivers();
-            close = !guests.empty();  // hypervisor bit hidden, but SMBIOS and guest drivers agree
-        }
+        // The hypervisor bit hidden: two signs of a different nature must agree (firmware, devices,
+        // drivers) — one alone (an SMBIOS string a vendor left in, a PCI id the system once saw) is no VM.
+        guests = guest_drivers();
+        const int signs = (bios_vm ? 1 : 0) + (acpi.empty() ? 0 : 1) + (pci.empty() ? 0 : 1) + (guests.empty() ? 0 : 1);
+        cls = signs ? "physical_vm_hardware" : "physical";
+        close = signs >= 2;
     } else if (known_vm_vendor(hv.vendor) || known_vm_vendor(hv.vendor_100)) {
         cls = "known_vm";
         close = true;  // a host never calls itself that (ТЗ §8)
@@ -288,7 +358,7 @@ void check_virtual_machine() {
         const bool root = hv.features_known && (hv.features_ebx & 1u) && (hv.features_ebx & (1u << 12));
         guests = guest_drivers();
         guests.erase(std::remove(guests.begin(), guests.end(), std::string(kHostAlsoLoads)), guests.end());
-        const bool second_sign = bios_vm || !guests.empty();
+        const bool second_sign = bios_vm || !guests.empty() || !acpi.empty() || !pci.empty();
         if (root) {
             cls = second_sign ? "root_with_vm_hardware" : "host_hypervisor";
             close = second_sign;
@@ -297,7 +367,11 @@ void check_virtual_machine() {
             close = config::opt::vm_close_hyperv_guest && second_sign;
         }
     } else {
+        // Not Microsoft's and on no list: a VM that renamed itself, or a hypervisor under Windows that
+        // reads and changes the game's memory where Windows sees nothing. The vendor goes into the
+        // report and the launcher log; vm_close_unknown_hypervisor turns this back into a report.
         cls = "unknown_hypervisor";
+        close = config::opt::vm_close_unknown_hypervisor;
     }
     g_vm_class = cls;
     report::Reporter::instance().set_tag("vm", cls);
@@ -322,10 +396,16 @@ void check_virtual_machine() {
     w.key("guest_drivers").begin_array();
     for (const auto& g : guests) w.value(g);
     w.end_array();
+    w.key("acpi").begin_array();
+    for (const auto& a : acpi) w.value(a);
+    w.end_array();
+    w.key("pci").begin_array();
+    for (const auto& p : pci) w.value(p);
+    w.end_array();
     w.end_object();
     ev.extra_json = w.take();
     ev.fingerprint = {ev.type, cls, hv.vendor};
-    if (close && config::closes(config::Module::virtual_machine)) {
+    if (close && (config::closes(config::Module::virtual_machine) || vm_test_requested())) {
         // The signs go into the launcher log line too: without a report channel it is the only
         // trace of why a PC was taken for a virtual machine.
         std::string why = cls + ": hypervisor '" + (hv.present ? hv.vendor : std::string("none")) + "'";
@@ -334,6 +414,14 @@ void check_virtual_machine() {
         if (!guests.empty()) {
             why += ", guest drivers:";
             for (const auto& g : guests) why += " " + g;
+        }
+        if (!acpi.empty()) {
+            why += ", ACPI:";
+            for (const auto& a : acpi) why += " " + a;
+        }
+        if (!pci.empty()) {
+            why += ", PCI:";
+            for (const auto& p : pci) why += " " + p;
         }
         guard::close_now(config::Reason::virtual_machine, win::wide(why), std::move(ev));
     }
