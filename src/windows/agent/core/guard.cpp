@@ -32,6 +32,7 @@ struct Periodic {
     Task task;
     config::Module module;
     std::uint64_t next_ms;
+    timing::Counter* counter;  // this task's own time (two tasks of one module told apart)
 };
 
 // Read by every hook, also on a thread that has no TLS block (see nt_hooks.cpp): a plain
@@ -263,7 +264,7 @@ DWORD WINAPI worker_main(void*) {
         for (Periodic& p : c.periodic) {
             if (now < p.next_ms) continue;
             {
-                timing::Scope scope(p.module);
+                timing::Scope scope(p.module, p.counter);
                 p.task();
             }
             p.next_ms = win::now_ms() + p.interval_ms;
@@ -375,7 +376,7 @@ void signal(config::Module m, config::Reason reason, const std::wstring& detail,
 }
 
 void add_periodic(const char* name, unsigned interval_ms, Task task, config::Module m) {
-    core().periodic.push_back(Periodic{name, interval_ms, task, m, win::now_ms() + interval_ms});
+    core().periodic.push_back(Periodic{name, interval_ms, task, m, win::now_ms() + interval_ms, timing::task_counter(name)});
 }
 
 void start_worker() {
