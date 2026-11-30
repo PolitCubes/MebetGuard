@@ -12,6 +12,7 @@
 #include "core/timing.hpp"
 #include "core/watchdog.hpp"
 #include "core/win_util.hpp"
+#include "scan/image_integrity.hpp"
 #include "trust/file_identity.hpp"
 #include "json_writer.hpp"
 #include "mebet_trust_data.hpp"
@@ -389,7 +390,7 @@ bool confirm_section(HANDLE file) {
 
 void on_section_created(HANDLE section) { t_gate.last_section = section; }
 
-bool on_image_view(HANDLE section, void* base, SIZE_T size) {
+bool on_image_view(HANDLE section, void* base, SIZE_T size, NTSTATUS status) {
     const auto b = reinterpret_cast<std::uintptr_t>(base);
     if (t_own_read > 0) {
         // Resource view opened by the guard itself: registered (so the sweep does not call
@@ -398,8 +399,26 @@ bool on_image_view(HANDLE section, void* base, SIZE_T size) {
         return true;
     }
     if (section && section == t_gate.last_section) {
-        modules::add(b, size, t_gate.last_trust, t_gate.last_path ? *t_gate.last_path : std::wstring(), t_gate.last_id);
+        const std::wstring path = t_gate.last_path ? *t_gate.last_path : std::wstring();
+        const trust::Trust t = t_gate.last_trust;
+        const trust::FileIdentity id = t_gate.last_id ? *t_gate.last_id : trust::FileIdentity{};
+        const bool id_known = t_gate.last_id != nullptr;
+        modules::add(b, size, t, path, t_gate.last_id);
         clear_last();
+        // Placed by the kernel at the base its relocated pages were made for (STATUS_SUCCESS): what is
+        // mapped is final, compared with the file before the loader runs any of it. Anywhere else the
+        // loader relocates it itself, page by page made private — what the periodic comparison sees.
+        if (status == 0 && t != trust::Trust::unknown) {
+            bool keep;
+            {
+                timing::Scope scope(config::Module::image_integrity);
+                keep = integrity::check_first_map(b, size, path, id_known ? &id : nullptr);
+            }
+            if (!keep) {
+                modules::remove(b);
+                return false;
+            }
+        }
         return true;
     }
     // KnownDLLs: sections created by the system at boot from System32.

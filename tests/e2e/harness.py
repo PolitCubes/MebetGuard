@@ -1232,6 +1232,16 @@ def _low_label_dll(ctx):
     return dict(action="load-native " + str(dst), java_home=java)
 
 
+def _tamper_view_dll(ctx):
+    """A signed library of the game's Java (its copy in the work folder, a place its user writes into),
+    under a name the test build's MEBET_TEST_TAMPER_VIEW changes a byte of right after its map."""
+    java = _java_copy(ctx)
+    dst = java / "bin" / "tamper-view.dll"
+    if not dst.exists():
+        shutil.copyfile(java / "bin" / "sunmscapi.dll", dst)
+    return dict(action="load-native " + str(dst), java_home=java, extra_env={"MEBET_TEST_TAMPER_VIEW": "tamper-view.dll"})
+
+
 def _system32():
     return Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 
@@ -1503,6 +1513,13 @@ SCENARIOS = [
     _sc(id="image_low_label", kind="attack", module="module_trust", os=WIN, ingame=True, guard="neutralize",
         marker="TARGET did load-native", title="DLL с низкой меткой целостности (её записал процесс из песочницы)",
         build=lambda ctx, native, jar: _low_label_dll(ctx)),
+    # The first map of a trusted image from a folder its user writes into is compared with its file before
+    # any of its code runs. Other bytes than the file's cannot be made from user mode: the test build
+    # changes one right after the map (MEBET_TEST_TAMPER_VIEW) — the comparison must see it.
+    _sc(id="image_view_not_file", kind="attack", module="image_integrity", os=WIN, ingame=True,
+        guard="close:image_patched", marker="TARGET did load-native",
+        title="Отображённый образ доверенной DLL не совпадает с файлом (тестовая сборка меняет байт)",
+        build=lambda ctx, native, jar: _tamper_view_dll(ctx)),
     # Our Java's publisher outside our Java: a BellSoft DLL copied next to the game is no part of the runtime.
     _sc(id="module_trust_java_elsewhere", kind="attack", module="module_trust", os=WIN, ingame=True,
         guard="close:untrusted_module", marker="TARGET did load-native",
