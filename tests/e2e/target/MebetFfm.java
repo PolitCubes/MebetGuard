@@ -999,6 +999,8 @@ public final class MebetFfm {
                 return m.address() + (hdr.get(JAVA_INT_UNALIGNED, s + 12) & 0xFFFFFFFFL) + 0x40;
         }
         throw new IllegalStateException("no data section");
+    }
+
     // Legit: a system library whose exports are forwarder thunks (secur32: fothk), loaded and kept while the
     // image comparison runs. The loader rewrites those thunks to stubs Windows 11 keeps behind ntdll's image.
     private static String systemForwarders() throws Throwable {
