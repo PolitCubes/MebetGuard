@@ -32,6 +32,13 @@ constexpr std::uint64_t kWorkerSilentMax = 30000 * kMs;
 // on a slow disk — see SlowWork): silence gets this long. A big file being hashed beats per
 // chunk and does not need it.
 constexpr std::uint64_t kWorkerSlowMax = 180000 * kMs;
+// The worker this long inside one such call is cancelled (CancelSynchronousIo): a file open that waits
+// on an oplock break its holder never acknowledges waits for ever, and a program of the player's own user
+// can take a batch oplock on any module file the sweep opens — every check of the guard stood still for
+// the three minutes of kWorkerSlowMax, then again after the next sweep. Cancelled, the open fails like an
+// unreadable file, which the sweep goes past. A second time in kIoCancelWindow is no slow disk: closed.
+constexpr std::uint64_t kWorkerIoCancelAfter = 30000 * kMs;
+constexpr std::uint64_t kIoCancelWindow = 600000 * kMs;
 // A guard thread that was created but never made its first beat (see Witness::unstarted).
 constexpr std::uint64_t kStartMax = 60000 * kMs;
 // A guard thread seen suspended, its beat standing still, on consecutive looks for this long is
@@ -382,6 +389,18 @@ DWORD WINAPI last_words_main(void*) {
     kill_process(code);
 }
 
+// One line to the launcher log from the watchdog thread: no allocation, no CRT stream.
+void say(const char* text) {
+    char line[256];
+    std::size_t n = 0;
+    for (const char* p = "[Mebet] "; *p && n + 1 < sizeof(line); ++p) line[n++] = *p;
+    for (const char* p = text; *p && n + 1 < sizeof(line); ++p) line[n++] = *p;
+    line[n++] = '\n';
+    DWORD written = 0;
+    const HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    if (err && err != INVALID_HANDLE_VALUE) WriteFile(err, line, static_cast<DWORD>(n), &written, nullptr);
+}
+
 void on_stall(const char* what, bool try_report) {
     if (config::closes(config::Module::guard_watchdog)) {
         end_process(config::reason(config::Reason::guard_stalled).id, what,
@@ -407,7 +426,7 @@ void on_stall(const char* what, bool try_report) {
 HANDLE query_copy(HANDLE t) {
     HANDLE out = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), t, GetCurrentProcess(), &out,
-                         SYNCHRONIZE | THREAD_QUERY_INFORMATION, FALSE, 0))
+                         SYNCHRONIZE | THREAD_QUERY_INFORMATION | THREAD_TERMINATE /* CancelSynchronousIo */, FALSE, 0))
         out = nullptr;
     return out;
 }
@@ -415,6 +434,8 @@ HANDLE query_copy(HANDLE t) {
 DWORD WINAPI watchdog_main(void*) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     Witness worker;
+    bool io_cancelled = false;          // the worker's current silence was cancelled once already
+    std::uint64_t last_io_cancel = 0;   // witnessed time of the last cancel, 0 = none
     std::uint64_t previous = now_100ns();
     std::uint64_t running_for = 0;  // witnessed time since the close itself started
     g_witnessed.store(1, std::memory_order_relaxed);
@@ -456,6 +477,17 @@ DWORD WINAPI watchdog_main(void*) {
         } else {
             // Before the close starts the worker beats as always — while it finishes its task.
             const bool slow = g_worker_slow.load(std::memory_order_relaxed) > 0;
+            if (!slow || worker.silent < kWorkerIoCancelAfter) {
+                io_cancelled = false;
+            } else if (!io_cancelled && w) {
+                io_cancelled = true;
+                const std::uint64_t at = g_witnessed.load(std::memory_order_relaxed);
+                const bool again = last_io_cancel && at - last_io_cancel < kIoCancelWindow;
+                last_io_cancel = at;
+                CancelSynchronousIo(w);
+                say("watchdog: the worker's file access cancelled after 30 s (a wait nobody ends: an oplock?)");
+                if (again) on_stall("the worker's file access held twice in 10 minutes", true);
+            }
             const bool too_silent = worker.silent > (slow ? kWorkerSlowMax : kWorkerSilentMax);
             if (too_silent && closing) end_pending_close("worker thread silent before the close");
             if (too_silent) on_stall("worker thread silent", true);

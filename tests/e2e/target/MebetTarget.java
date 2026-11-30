@@ -115,6 +115,23 @@ public class MebetTarget {
             } else if (action.startsWith("jit-hot ")) {
                 long ms = Long.parseLong(action.substring("jit-hot ".length()).trim());
                 System.out.println("TARGET did jit-hot " + jitHot(ms));
+            } else if (action.startsWith("oplock-wait ")) {
+                // A library of the game's Java loaded (a copy in its bin), named for a program outside to
+                // take an oplock on; then, once the guard's sweep has met that oplock, a file dropped in
+                // that only its checks would see, and a long wait for them to.
+                String[] p = action.substring("oplock-wait ".length()).trim().split("[|]", 3);
+                java.nio.file.Path bin = Paths.get(System.getProperty("java.home"), "bin");
+                java.nio.file.Path dll = bin.resolve("oplock-" + ProcessHandle.current().pid() + ".dll");
+                Files.copy(bin.resolve(p[0]), dll, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                System.load(dll.toString());
+                System.out.println("TARGET loaded " + dll);
+                System.out.flush();
+                Thread.sleep(12000);
+                Files.copy(Paths.get(p[1]), Paths.get(p[2]), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                System.out.println("TARGET dropped " + Paths.get(p[2]).getFileName());
+                System.out.flush();
+                Thread.sleep(120000);
+                System.out.println("TARGET did oplock-wait");
             } else if (action.startsWith("drop-file ")) {
                 // A file put in place while the game runs (a pack dropped into its folder), then time for
                 // the guard's rescan to see it.
