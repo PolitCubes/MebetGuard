@@ -192,7 +192,7 @@ std::vector<std::string> pci_vm_signs() {
     std::vector<std::string> out;
     static const wchar_t* const kVendors[] = {L"VEN_15AD", L"VEN_80EE", L"VEN_1AF4", L"VEN_5853", L"VEN_1AB8"};
     HKEY k;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\CurrentControlSet\Enum\PCI", 0, KEY_ENUMERATE_SUB_KEYS, &k) !=
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Enum\\PCI", 0, KEY_ENUMERATE_SUB_KEYS, &k) !=
         ERROR_SUCCESS)
         return out;
     wchar_t name[256];
