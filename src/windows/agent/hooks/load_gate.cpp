@@ -84,6 +84,47 @@ bool started_at_loadlibrary(std::uintptr_t start) {
     return false;
 }
 
+// The load is a COM activation: CoCreateInstance / CoGetClassObject loading an in-process server — a
+// shell extension of the player's (7-Zip's context menu, unsigned, on a right click in a mod's file
+// dialog), a class the user registered. combase or ole32 on the stack.
+bool com_activation_on_stack() {
+    void* frames[48];
+    const USHORT n = RtlCaptureStackBackTrace(0, 48, frames, nullptr);
+    for (USHORT i = 0; i < n; ++i) {
+        std::uintptr_t base = 0;
+        modules::Record r;
+        if (!modules::find(reinterpret_cast<std::uintptr_t>(frames[i]), nullptr, &base) || !modules::record_at(base, &r))
+            continue;
+        const std::wstring name = lower_ascii(win::file_name_of(r.path.empty() ? r.kernel_name : r.path));
+        if (name == L"combase.dll" || name == L"ole32.dll") return true;
+    }
+    return false;
+}
+
+// A COM server not on the list is refused its load — and only that: no code of it runs, the dialog or
+// the class works without it, the game goes on. Closing the game for 7-Zip on a right click protected
+// nothing the refusal does not. Reported, once per file.
+void report_com_refusal(const trust::Decision& d) {
+    const std::wstring name = win::file_name_of(d.facts.path);
+    if (config::kTestBuild) {
+        std::fprintf(stderr, "[Mebet] refused a COM server (game goes on): %s (%s)\n", to_utf8(name).c_str(),
+                     d.verdict.rule.c_str());
+        std::fflush(stderr);
+    }
+    trust::Decision copy = d;
+    guard::defer([copy, name]() {
+        report::Event ev;
+        ev.type = "report.com_server_refused";
+        ev.level = report::Level::warning;
+        ev.title = "Report: a COM server not on the list was refused its load: " + to_utf8(name);
+        ev.fingerprint = {"report.com_server_refused", to_utf8(lower_ascii(name))};
+        ev.dedupe_key = "com_refused:" + to_utf8(lower_ascii(name));
+        if (!report::Reporter::instance().wanted(ev)) return;
+        ev.extra_json = "{\"file\":" + cards::file_card_json(copy) + ",\"rule\":\"" + copy.verdict.rule + "\"}";
+        report::Reporter::instance().submit(std::move(ev));
+    });
+}
+
 std::uintptr_t load_requester() {
     void* frames[24];
     const USHORT n = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
@@ -348,6 +389,12 @@ bool on_image_section(HANDLE file) {
         d = trust::decide(file, std::wstring());
     }
     t_gate.busy = false;
+    // A module simply not on the list, loaded by a COM activation: refused, the game goes on (above).
+    // Denylisted ones, our Java's agents and script or .NET hosts are judged as always.
+    if (!d.verdict.allowed && d.verdict.reason == config::Reason::untrusted_module && com_activation_on_stack()) {
+        report_com_refusal(d);
+        return false;
+    }
     const bool allow = decide_and_apply(d, jvm_started() ? "game" : "prestart");
     if (allow) set_last(nullptr, d.verdict.allowed ? d.verdict.trust : trust::Trust::unknown, d.facts.path,
                         d.facts.identity_known ? &d.facts.identity : nullptr);

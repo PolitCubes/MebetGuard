@@ -1825,6 +1825,19 @@ SCENARIOS = [
         timeout=90, marker="TARGET did ffm-system-forwarders",
         title="Системная DLL с переходниками перенаправленных экспортов (secur32) загружена и держится",
         build=lambda ctx, native, jar: dict(action="ffm-system-forwarders")),
+    # The system's Open dialog in the game: the shell extensions the player installed load into it (an
+    # unsigned one too: 7-Zip's) — a mod's file chooser must not close the game for them.
+    _sc(id="file_dialog_open", kind="legit", module="module_trust", os=WIN, needs_ffm=True, guard="allow",
+        timeout=90, marker="TARGET did ffm-file-dialog",
+        title="Системный диалог «Открыть» в игре: расширения оболочки игрока",
+        build=lambda ctx, native, jar: dict(action="ffm-file-dialog")),
+    # An unsigned in-process COM server (a shell extension like 7-Zip's), loaded by CoCreateInstance: refused,
+    # and the game goes on — no code of it ran, closing protected nothing more.
+    _sc(id="com_server_unsigned", kind="attack", module="module_trust", os=WIN, needs_ffm=True, needs_native=True,
+        ingame=True, guard="neutralize", marker="TARGET com server loaded",
+        proof=[r"TARGET registered a COM class for the user", r"TARGET CoCreateInstance returned 0x"],
+        title="Неподписанный COM-сервер (расширение оболочки) через CoCreateInstance: отказ без закрытия",
+        build=lambda ctx, native, jar: dict(action="ffm-com-server " + str(native))),
     _sc(id="image_hook_honest_rip", kind="legit", module="image_integrity", os=WIN, needs_ffm=True, guard="allow",
         timeout=90, marker="TARGET did ffm-image-hook (start-rip)",
         title="Хук как у MinHook: jmp [rip+0] с адресом сразу за ним, в начале функции доверенной DLL",
