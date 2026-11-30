@@ -298,10 +298,18 @@ bool in_exec_section(const modules::Record& r, std::uintptr_t target) {
     const Layout* l = layout_of(r);
     if (!l || !l->usable) return executable_now(target);  // a layout this comparison does not read
     const std::uint64_t rva = target - r.base;
-    for (const Section& s : l->sections)
-        if (rva >= s.va && rva < std::uint64_t{s.va} + align_up(s.vsize ? s.vsize : s.raw_size, kPage))
-            return (s.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
-    return false;
+    std::uint64_t image_end = 0;
+    for (const Section& s : l->sections) {
+        const std::uint64_t end = std::uint64_t{s.va} + align_up(s.vsize ? s.vsize : s.raw_size, kPage);
+        if (rva >= s.va && rva < end) return (s.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
+        if (end > image_end) image_end = end;
+    }
+    // Past the file's last section: Windows 11 maps one executable page of its own behind every system
+    // image, and the loader sends export forwarder thunks (a DLL's fothk section) through stubs there —
+    // secur32's go to a `jmp rax` behind ntdll's image. A system module's, executable now: where its own
+    // code leads. Without this every load of a DLL with forwarder thunks was a "patch" (228).
+    return rva >= image_end && (r.trust == trust::Trust::os || r.trust == trust::Trust::known_dll) &&
+           executable_now(target);
 }
 
 // The publisher group (config/publishers.json) of a module trusted by publisher, nullptr for any other.
