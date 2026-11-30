@@ -219,7 +219,7 @@ NTSTATUS map_view(const char* operation, HANDLE section, HANDLE process, PVOID* 
     if (k == View::code_image) {
         // A trusted view is recorded as a module; a handle we cannot prove is the game's own may not
         // plant one, so an image on such a handle is taken back rather than recorded.
-        if (!confirmed || !gate::on_image_view(section, lbase, lsize)) {
+        if (!confirmed || !gate::on_image_view(section, lbase, lsize, s)) {
             real_NtUnmapViewOfSection(process, lbase);
             lbase = nullptr;
             exec::op_end(op);

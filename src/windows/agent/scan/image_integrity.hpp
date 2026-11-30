@@ -17,9 +17,22 @@
 // a function body rewritten — is reported (and in the test build closes).
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#include "trust/file_identity.hpp"
+
 namespace mebet::integrity {
 
 // Periodic (worker).
 void sweep();
+
+// The first map of a trusted image from a folder its user can write into (not Windows, not Program
+// Files), right after the kernel placed it, before any of its code runs: every code page is compared
+// with its file, relocations applied. The periodic sweep compares only pages written to since; the
+// shared ones it takes for the file's own — this is where that is proven, once per image. false = the
+// close has been requested (the caller unmaps the view). Any thread (the map hook).
+bool check_first_map(std::uintptr_t base, std::size_t size, const std::wstring& path, const trust::FileIdentity* id);
 
 }  // namespace mebet::integrity

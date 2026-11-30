@@ -25,7 +25,8 @@ void on_section_created(HANDLE section);
 void on_section_call_done();
 
 // NtMapViewOfSection of an image into our process succeeded. false = unmap and deny.
-bool on_image_view(HANDLE section, void* base, SIZE_T size);
+// `status`: what the real map returned (STATUS_SUCCESS — placed where its relocated pages were made for).
+bool on_image_view(HANDLE section, void* base, SIZE_T size, NTSTATUS status);
 void on_view_unmapped(void* base);
 
 // LdrRegisterDllNotification: accounting and report, no veto (ТЗ §5).

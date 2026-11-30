@@ -61,6 +61,7 @@ struct Layout {
     std::vector<unsigned char> relocs;  // the base relocation directory, read when first needed
     std::uint32_t iat_rva = 0, iat_size = 0;      // the import address table: where the loader writes pointers
     std::uint32_t pdata_rva = 0, pdata_size = 0;  // the function table (x64, ARM64)
+    std::uint32_t lc_rva = 0, lc_size = 0;        // the load configuration (dynamic relocations)
     bool pdata_loaded = false;
     std::vector<unsigned char> pdata;  // read when a change is first judged
 };
@@ -185,7 +186,7 @@ Layout read_layout(HANDLE f) {
     const std::uint64_t opt_off = nt_off + 4 + sizeof(fh);
     WORD magic = 0;
     if (!read_at(f, opt_off, &magic, sizeof(magic))) return l;
-    IMAGE_DATA_DIRECTORY reloc{}, iat{}, pdata{};
+    IMAGE_DATA_DIRECTORY reloc{}, iat{}, pdata{}, lc{};
     if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
         IMAGE_OPTIONAL_HEADER64 oh{};
         if (fh.SizeOfOptionalHeader < offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory) ||
@@ -197,6 +198,7 @@ Layout read_layout(HANDLE f) {
         if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) reloc = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
         if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IAT) iat = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
         if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) pdata = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+        if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) lc = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
     } else if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
         IMAGE_OPTIONAL_HEADER32 oh{};
         if (fh.SizeOfOptionalHeader < offsetof(IMAGE_OPTIONAL_HEADER32, DataDirectory) ||
@@ -208,6 +210,7 @@ Layout read_layout(HANDLE f) {
         if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) reloc = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
         if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IAT) iat = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
         if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) pdata = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+        if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) lc = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
     } else {
         return l;
     }
@@ -225,6 +228,8 @@ Layout read_layout(HANDLE f) {
     l.iat_size = iat.Size;
     l.pdata_rva = pdata.VirtualAddress;
     l.pdata_size = pdata.Size;
+    l.lc_rva = lc.VirtualAddress;
+    l.lc_size = lc.Size;
     l.usable = true;
     return l;
 }
@@ -1012,6 +1017,133 @@ void sweep() {
         j[key] = Judged{page_hash(mem.data()), {}};  // report mode: once per change
         if (config::closes(config::Module::image_integrity)) return;
     }
+}
+
+namespace {
+
+// Folders only an administrator writes into: Windows, Program Files. Anything else (the game's folder,
+// the client's Java in the profile, natives unpacked to %TEMP%) its user can.
+bool admin_only_place(const std::wstring& path) {
+    static const std::vector<std::wstring> dirs = [] {
+        std::vector<std::wstring> v{win::windows_dir()};
+        const wchar_t* key = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
+        for (const wchar_t* name : {L"ProgramFilesDir", L"ProgramFilesDir (x86)", L"ProgramW6432Dir"}) {
+            const std::wstring d = win::reg_string(HKEY_LOCAL_MACHINE, key, name, KEY_WOW64_64KEY);
+            if (!d.empty()) v.push_back(d);
+        }
+        return v;
+    }();
+    for (const auto& d : dirs)
+        if (!d.empty() && win::path_under(path, d)) return true;
+    return false;
+}
+
+// The image's load configuration names a dynamic value relocation table: the kernel itself rewrites
+// code at the map (import call optimization, retpolines, ARM64X) — its view is not the file's bytes.
+bool kernel_rewrites_code(HANDLE f, const Layout& l) {
+    if (!l.lc_rva || l.lc_size < 8) return false;
+    unsigned char lc[0x100] = {};
+    const std::uint32_t n = l.lc_size < sizeof(lc) ? l.lc_size : static_cast<std::uint32_t>(sizeof(lc));
+    if (!file_view(f, l, l.lc_rva, n, lc)) return true;  // unread: no claim on it
+    std::uint32_t size = 0;
+    std::memcpy(&size, lc, 4);
+    if (size > n) size = n;
+#if defined(_M_X64) || defined(_M_ARM64)
+    constexpr std::uint32_t kTable = 0xC0, kOffset = 0xE0;  // DynamicValueRelocTable, …TableOffset
+    std::uint64_t table = 0;
+#else
+    constexpr std::uint32_t kTable = 0x78, kOffset = 0x88;
+    std::uint32_t table = 0;
+#endif
+    std::uint32_t offset = 0;
+    if (size >= kTable + sizeof(table)) std::memcpy(&table, lc + kTable, sizeof(table));
+    if (size >= kOffset + 4) std::memcpy(&offset, lc + kOffset, 4);
+    return table != 0 || offset != 0;
+}
+
+// Test builds: MEBET_TEST_TAMPER_VIEW=<file name> changes a byte of that image's first code page right
+// after its map, before the comparison — what a kernel-cached image other than its file would be
+// (e2e image_view_not_file). A real one is not to be made from user mode.
+void test_tamper(std::uintptr_t base, const std::wstring& path, const Layout& l) {
+    if (!config::kTestBuild) return;
+    static const std::wstring name = win::env(L"MEBET_TEST_TAMPER_VIEW");
+    if (name.empty() || !iequals_ascii(win::file_name_of(path), name)) return;
+    for (const Section& s : l.sections) {
+        if (!(s.characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        auto* p = reinterpret_cast<unsigned char*>(base + s.va + 0x10);
+        DWORD old = 0;
+        if (VirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &old)) {
+            *p ^= 0xFF;
+            VirtualProtect(p, 1, old, &old);
+        }
+        return;
+    }
+}
+
+}  // namespace
+
+bool check_first_map(std::uintptr_t base, std::size_t size, const std::wstring& path, const trust::FileIdentity* id) {
+    if (!config::enabled(config::Module::image_integrity) || path.empty() || admin_only_place(path)) return true;
+    const HANDLE f = trust::open_read(path);
+    if (f == INVALID_HANDLE_VALUE) return true;  // the periodic comparison is what is left
+    trust::FileIdentity now{};
+    if (id && (!trust::identity_of(f, now) || now.volume != id->volume ||
+               std::memcmp(now.file_id, id->file_id, sizeof(now.file_id)) != 0)) {
+        CloseHandle(f);  // another file under that name by now: nothing to compare with
+        return true;
+    }
+    Layout l = read_layout(f);
+    if (!l.usable || size < l.size_of_image || kernel_rewrites_code(f, l) || !load_relocs(f, l)) {
+        CloseHandle(f);
+        return true;
+    }
+    test_tamper(base, path, l);
+    // In chunks of 16 pages, each read from the file with 8 bytes more on either side: a relocated
+    // pointer that crosses a chunk's edge is rebuilt whole.
+    constexpr std::uint32_t kChunk = 16 * kPage, kMargin = 8;
+    std::vector<unsigned char> mem(kChunk), file(kChunk + 2 * kMargin);
+    for (const Section& s : l.sections) {
+        if (!(s.characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        const std::uint32_t end = s.va + (s.raw_size < s.vsize || !s.vsize ? s.raw_size : s.vsize);
+        for (std::uint32_t at = s.va; at < end && at < size; at += kChunk) {
+            const std::uint32_t n = end - at < kChunk ? end - at : kChunk;
+            const std::uint32_t from = at >= kMargin ? at - kMargin : 0;
+            const std::uint32_t lead = at - from;
+            if (!file_view(f, l, from, n + lead + kMargin, file.data()) ||
+                !relocate(l, base, from, n + lead + kMargin, file.data()) || !read_self(base + at, mem.data(), n))
+                continue;
+            if (std::memcmp(mem.data(), file.data() + lead, n) == 0) continue;
+            std::uint32_t i = 0;
+            while (mem[i] == file[lead + i]) ++i;
+            const std::uint32_t show = n - i < 16 ? n - i : 16;
+            report::Event ev;
+            ev.type = "close.image_patched";
+            ev.level = report::Level::error;
+            const std::wstring name = win::file_name_of(path);
+            ev.title = "Closed: an image mapped with other bytes than its file: " + to_utf8(name);
+            JsonWriter w;
+            w.begin_object();
+            w.key("module").raw(cards::file_card_json(path));
+            w.field("rva", hex32(at + i));
+            w.field("kind", "image_not_file");
+            w.field("memory_bytes", hex_bytes(mem.data() + i, show));
+            w.field("file_bytes", hex_bytes(file.data() + lead + i, show));
+            w.end_object();
+            ev.extra_json = w.take();
+            ev.fingerprint = {"close.image_patched", to_utf8(lower_ascii(name)), "image_not_file"};
+            if (config::kTestBuild) {
+                std::fprintf(stderr, "[Mebet] integrity: %s+0x%x image_not_file mem %s file %s\n", to_utf8(name).c_str(),
+                             static_cast<unsigned>(at + i), hex_bytes(mem.data() + i, show).c_str(),
+                             hex_bytes(file.data() + lead + i, show).c_str());
+                std::fflush(stderr);
+            }
+            CloseHandle(f);
+            guard::signal(config::Module::image_integrity, config::Reason::image_patched, name, std::move(ev));
+            return !config::closes(config::Module::image_integrity);
+        }
+    }
+    CloseHandle(f);
+    return true;
 }
 
 }  // namespace mebet::integrity
