@@ -648,7 +648,20 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
     while (*flag && GetTickCount() < end) Sleep(5);
     int reached = *flag == 0;
     SuspendThread(t);
-    if (!reached && h->stack_base) {
+    /* Not one instruction of the block run: the pc is exactly the entry that was written. The thread
+     * still stands in its wait with the written context pending (a 32-bit thread on WOW64, and an
+     * arm64 thread, keep it and take it when the wait ends) — it is not "in the loader" although its
+     * sp is on our stack already, and waiting for it is pointless: it may wake only when the game
+     * ends. On arm64 that wait marked it in flight; it then ran the block at the JVM's shutdown, the
+     * library loaded after "TARGET exit" and the game ended with 1 (CI). */
+    int pending = 0;
+    if (!reached) {
+        CONTEXT now;
+        memset(&now, 0, sizeof(now));
+        now.ContextFlags = CTX_FLAGS;
+        pending = GetThreadContext(t, &now) && (ULONG_PTR)CTX_PC(now) == (ULONG_PTR)(h->remote + h->block_off);
+    }
+    if (!reached && !pending && h->stack_base) {
         /* Its stack pointer still on our stack: the thread took the call and is inside the loader,
          * which is slow when the guard checks the library. Rewinding it there leaves the loader lock
          * held and unmapping the section takes its code away; waited for until the call comes back or
@@ -692,7 +705,7 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
         live.ContextFlags = CTX_SET_FLAGS;
         restored = GetThreadContext(t, &live) != 0;
         const ULONG_PTR live_pc = restored ? (ULONG_PTR)CTX_PC(live) : 0;
-        if (restored && live_pc >= (ULONG_PTR)h->remote && live_pc < (ULONG_PTR)h->remote + h->total) {
+        if (restored && (pending || (live_pc >= (ULONG_PTR)h->remote && live_pc < (ULONG_PTR)h->remote + h->total))) {
             /* The written context is still there, waiting: a 32-bit thread on WOW64 keeps a context
              * set while it stands in a wait and takes it when the wait ends — nothing was thrown
              * away, and the thread has not run one instruction since it was found. The found file
