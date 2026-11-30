@@ -302,14 +302,20 @@ static ULONG_PTR loader(void) {
  *       A cdecl call in the thread's own frame: esp is cut to 16 only for the loader and put back
  *       from edi (callee-saved) after it, the cleanup is the caller's `ret`. x86 entry is the one
  *       where the stack has to be right even with no frame above: the JVM sets it up, not us.
- * arm64: mov x1, xzr ; mov x2, xzr ; ldr x16, #8 ; b .+12 ; .quad load ; blr x16 ; b stub
- *       The literal is at 16 bytes in, an odd word would be rounded down and nothing loaded; the
- *       block always starts 16-aligned. lr comes from the current sp, pressed by the block's own
- *       `bl` — no register must survive the loader.
+ * arm64: ldr x16, =x0_slot ; str x0, [x16] ; ldr x0, =path ; ldr x16, =load ;
+ *       mov x1, xzr ; mov x2, xzr ; blr x16 ; b stub ; .quad path, x0_slot, load
+ *       The path is a literal, not taken from x0: on arm64 a context written to a thread standing
+ *       in a syscall does stick, but the syscall's return puts its status into x0 on top of it (a
+ *       JVM thread in Thread.sleep came in with 0x102, STATUS_TIMEOUT, and the loader faulted
+ *       reading it as the path). That incoming x0 is kept in the slot first: it is the value the
+ *       thread's own code expects when it is put back — the syscall's status if it was caught in
+ *       the kernel, its own x0 otherwise. The literals sit 8-aligned (the block starts 16-aligned)
+ *       after the code. lr is set by the block's `blr`, so the loader returns into `b stub`.
  * The jump to the stub is always the block's last instruction, so no byte is added between working
  * out a distance and writing it. */
 static void redirect_block(BYTE *s, size_t *n, ULONG_PTR load, ULONG_PTR path, ULONG_PTR remote_stub,
-                           ULONG_PTR block_remote, ULONG_PTR result) {
+                           ULONG_PTR block_remote, ULONG_PTR result, ULONG_PTR x0_slot) {
+    (void)x0_slot; /* arm64 only */
     /* Every distance is worked out from the block's own address (`at`), which is given as the
      * target's — the block runs in the target, not here. No new byte is added by the time of each
      * jump, so `*n` at that point is the block's length so far. */
@@ -387,9 +393,21 @@ static void redirect_block(BYTE *s, size_t *n, ULONG_PTR load, ULONG_PTR path, U
     s[(*n)++] = 0xEB;
     s[(*n)++] = (BYTE)rel;
 #else
-    unsigned insns[] = {0xAA1F03E1u, 0xAA1F03E2u, 0x58000050u, 0x14000003u, (unsigned)load,
-                        (unsigned)(load >> 32), 0xD63F0200u, 0x14000000u};
-    /* `b stub` is the word after `blr`: its offset counts words from that address. */
+    (void)result;
+    unsigned insns[] = {
+        0x58000150u, /*  0: ldr x16, #40  (x0_slot) */
+        0xF9000200u, /*  4: str x0, [x16] */
+        0x580000C0u, /*  8: ldr x0, #24   (path) */
+        0x58000130u, /* 12: ldr x16, #36  (load) */
+        0xAA1F03E1u, /* 16: mov x1, xzr */
+        0xAA1F03E2u, /* 20: mov x2, xzr */
+        0xD63F0200u, /* 24: blr x16 */
+        0x14000000u, /* 28: b stub — the offset is filled in below */
+        (unsigned)path,    (unsigned)(path >> 32),    /* 32 */
+        (unsigned)x0_slot, (unsigned)(x0_slot >> 32), /* 40 */
+        (unsigned)load,    (unsigned)(load >> 32),    /* 48 */
+    };
+    /* `b stub` is word 7: its offset counts words from that address. */
     const long words = (long)(remote_stub - (at + 4 * 7)) / 4;
     insns[7] = 0x14000000u | ((unsigned)words & 0x03FFFFFFu);
     memcpy(s + *n, insns, sizeof(insns));
@@ -422,8 +440,9 @@ static void shape_context(CONTEXT *c, ULONG_PTR remote_stack, void *block, void 
     c->Eip = (DWORD)(ULONG_PTR)block;
     (void)remote_stack;
 #else
+    /* x0 stays the thread's own: the block takes the path from its literal and keeps the x0 it comes
+     * in with for the restore (see redirect_block). */
     c->Pc = (DWORD64)(ULONG_PTR)block;
-    c->X0 = (DWORD64)(ULONG_PTR)path;
     c->Sp = (DWORD64)remote_stack;
 #endif
 }
@@ -434,6 +453,7 @@ typedef struct HijackCtx {
     HANDLE proc, section;
     BYTE *own, *remote, *remote_stack;
     SIZE_T block_off, path_off, flag_off, stack_size, result_off;
+    SIZE_T x0_off; /* arm64: the x0 the thread entered the block with, given back at the restore */
     int pass; /* which pass of hijack() is running: try_thread is looser once the early ones are done */
     BYTE *stack_base;  /* arm64: the call's own stack in the target, never freed (see hijack_setup) */
     SIZE_T stack_alloc;
@@ -449,7 +469,8 @@ static int hijack_setup(HijackCtx *h, HANDLE proc, const wchar_t *dll) {
     h->path_off = h->block_off + 0x40;
     h->flag_off = h->path_off + path_bytes;
     h->result_off = (h->flag_off + 16 + 0xF) & ~(SIZE_T)0xF;
-    const SIZE_T pages = (h->result_off + 32 + 0xFFF) & ~(SIZE_T)0xFFF;
+    h->x0_off = h->result_off + 16;
+    const SIZE_T pages = (h->x0_off + 16 + 0xFFF) & ~(SIZE_T)0xFFF;
     /* The stack for the call goes at the end of the section: the call itself may push below it, so
      * several pages are kept free under the entry point. */
     h->stack_size = 0x4000;
@@ -478,7 +499,7 @@ static int hijack_setup(HijackCtx *h, HANDLE proc, const wchar_t *dll) {
     const ULONG_PTR load = loader();
     redirect_block(h->own + h->block_off, &bn, load, (ULONG_PTR)(h->remote + h->path_off),
                    (ULONG_PTR)h->remote /* the stub */, (ULONG_PTR)(h->remote + h->block_off),
-                   (ULONG_PTR)(h->remote + h->result_off));
+                   (ULONG_PTR)(h->remote + h->result_off), (ULONG_PTR)(h->remote + h->x0_off));
     if (bn > h->path_off - h->block_off) return fail("the block overran its room");
     /* The entry stack: near the end of the last page and 16-aligned; shape_context takes what each
      * architecture's entry needs off it. */
@@ -599,7 +620,7 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
         GetThreadTimes(t, &c, &e, &k, &u);
         printf("INJECTOR sample: k=%lu u=%lu\n", k.dwLowDateTime, u.dwLowDateTime);
     }
-    const CONTEXT after = found;
+    CONTEXT after = found;
     NtSetContextThreadFn nt_set = (NtSetContextThreadFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
                                                                                "NtSetContextThread");
     start.ContextFlags = CTX_SET_FLAGS;
@@ -656,6 +677,11 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
      * going down (the guard's close of a game) cost the attempt its restore otherwise. */
     BOOL restored = 0;
     if (reached) {
+#if defined(_M_ARM64) || defined(__aarch64__)
+        /* x0 as the block found it: for a thread caught in a syscall that is the syscall's status,
+         * which the found file (read while it was still in the kernel) does not hold. */
+        after.X0 = *(volatile DWORD64 *)(h->own + h->x0_off);
+#endif
         restored = SetThreadContext(t, &after) != 0;
     } else {
         CONTEXT live;
