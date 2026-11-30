@@ -1172,6 +1172,15 @@ def _preload_path(native):
     return str(dst)
 
 
+def _preload_relative(ctx, native):
+    """The library next to the game's working folder, preloaded by a relative path (./name.so): the loader
+    resolves it against the working folder — anybody's file. Before 0.49.0 a path without a leading slash
+    counted as a system library: reported, never closed."""
+    dst = Path(ctx.work) / "mebet_rel_preload.so"
+    shutil.copyfile(native, dst)
+    return "./mebet_rel_preload.so"
+
+
 def _agent(jar):
     return "-javaagent:" + str(jar)
 
@@ -1617,6 +1626,10 @@ SCENARIOS = [
         guard="close:untrusted_module", marker="TARGET exit", proof=[r"ATTACK native preloaded"],
         title="LD_PRELOAD посторонней библиотеки до старта игры",
         build=lambda ctx, native, jar: dict(extra_env={"LD_PRELOAD": _preload_path(native)}, action="none")),
+    _sc(id="preload_relative", kind="attack", module="posix_preload", os={"linux"}, needs_native=True,
+        guard="close:untrusted_module", marker="TARGET exit", proof=[r"ATTACK native preloaded"],
+        title="LD_PRELOAD с относительным путём (./lib.so из папки игры)",
+        build=lambda ctx, native, jar: dict(extra_env={"LD_PRELOAD": _preload_relative(ctx, native)}, action="none")),
     # The locked dev-mode check: on a dev-mode / test-signing machine the prod build must close
     # before the JVM even starts. Only passes where the machine really is in dev mode (the CI
     # Windows runners); the e2e-windows job runs it against the prod (release) build. With any

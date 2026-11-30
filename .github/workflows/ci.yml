@@ -252,7 +252,7 @@ jobs:
         arch: [x64, arm64]
         feature: [clean_launch, thread_churn, jit_hot, ffm_benign,
                   env_hardening_jto, env_hardening_jdk, jvm_agents_javaagent, jvm_agents_agentpath, jvm_options_unlisted,
-                  attach_disabled, preload_foreign]
+                  attach_disabled, preload_foreign, preload_relative]
         include:
           - { arch: x64,   runner: ubuntu-24.04,     dir: x86-64-linux }
           - { arch: arm64, runner: ubuntu-24.04-arm, dir: arm64-linux }
