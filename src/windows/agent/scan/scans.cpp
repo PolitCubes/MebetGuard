@@ -181,10 +181,11 @@ bool wow64_layer_image(std::uintptr_t base) {
     return true;
 }
 
+// Executable memory with PAGE_GUARD on it is still executable: the first touch clears the guard and the
+// code runs. Skipped, a cheat region marked so (and re-marked after each run) was never looked at.
 bool committed_exec(std::uintptr_t a) {
     MEMORY_BASIC_INFORMATION m{};
-    return VirtualQuery(reinterpret_cast<void*>(a), &m, sizeof(m)) && m.State == MEM_COMMIT && (m.Protect & 0xF0) &&
-           !(m.Protect & PAGE_GUARD);
+    return VirtualQuery(reinterpret_cast<void*>(a), &m, sizeof(m)) && m.State == MEM_COMMIT && (m.Protect & 0xF0);
 }
 
 bool readable(std::uintptr_t a, std::size_t n) {
@@ -464,7 +465,7 @@ void sweep_memory(SweepMode mode) {
         if (next <= addr) break;
         addr = next;
         watchdog::worker_beat();  // a walk over a big process is work, not silence
-        if (mbi.State != MEM_COMMIT || !(mbi.Protect & 0xF0) || (mbi.Protect & PAGE_GUARD)) continue;
+        if (mbi.State != MEM_COMMIT || !(mbi.Protect & 0xF0)) continue;  // PAGE_GUARD too (committed_exec)
         if (mbi.Type == MEM_IMAGE) {
             const auto alloc = reinterpret_cast<std::uintptr_t>(mbi.AllocationBase);
             if (alloc == last_image_base) continue;
@@ -704,7 +705,7 @@ void quick_memory_look() {
         const std::uintptr_t next = base + m.RegionSize;
         if (next <= addr) break;
         addr = next;
-        if (m.State != MEM_COMMIT || !(m.Protect & 0xF0) || (m.Protect & PAGE_GUARD)) continue;
+        if (m.State != MEM_COMMIT || !(m.Protect & 0xF0)) continue;  // PAGE_GUARD too (committed_exec)
         if (m.Type == MEM_IMAGE) {
             const auto alloc = reinterpret_cast<std::uintptr_t>(m.AllocationBase);
             if (alloc == last_image) continue;

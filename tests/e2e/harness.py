@@ -357,6 +357,37 @@ def probe_remote_code(pid, proc):
     return winpriv.as_other("admin", write)
 
 
+def probe_remote_code_guard(pid, proc):
+    """An administrator's program writes executable code into the game past every hook and marks it
+    PAGE_GUARD: the sweeps skipped guard pages, and the first touch would clear the guard and run it."""
+    import ctypes
+    k32 = _k32()
+    k32.VirtualAllocEx.restype = ctypes.c_void_p
+    k32.VirtualAllocEx.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32]
+    k32.VirtualProtectEx.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32,
+                                     ctypes.POINTER(ctypes.c_uint32)]
+    k32.WriteProcessMemory.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
+                                       ctypes.POINTER(ctypes.c_size_t)]
+
+    def write():
+        h = k32.OpenProcess(0x0008 | 0x0020, 0, pid)  # PROCESS_VM_OPERATION | PROCESS_VM_WRITE
+        if not h:
+            return "PROBE remote-code-guard: open denied (error %d)" % ctypes.get_last_error()
+        try:
+            addr = k32.VirtualAllocEx(h, None, 4096, 0x3000, 0x04)  # MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE
+            if not addr:
+                return "PROBE remote-code-guard: VirtualAllocEx failed (error %d)" % ctypes.get_last_error()
+            done = ctypes.c_size_t(0)
+            k32.WriteProcessMemory(h, addr, b"\xc3", 1, ctypes.byref(done))  # ret
+            old = ctypes.c_uint32(0)
+            if not k32.VirtualProtectEx(h, addr, 4096, 0x20 | 0x100, ctypes.byref(old)):  # EXECUTE_READ | GUARD
+                return "PROBE remote-code-guard: VirtualProtectEx failed (error %d)" % ctypes.get_last_error()
+            return "PROBE remote-code-guard written at 0x%x" % addr
+        finally:
+            k32.CloseHandle(h)
+    return winpriv.as_other("admin", write)
+
+
 def _k32():
     import ctypes
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -805,6 +836,7 @@ def probe_image_patch(pid, proc):
 
 
 PROBES = {"open_process": probe_open_process, "hold_process": probe_hold_process, "remote_code": probe_remote_code,
+          "remote_code_guard": probe_remote_code_guard,
           "hold_all_but_spinner": probe_hold_all_but_spinner, "remote_code_moving": probe_remote_code_moving,
           "hold_handle": probe_hold_handle, "image_patch": probe_image_patch, "parent_read": probe_parent_read, "early:main_thread": probe_early_main_thread,
           "post_input": probe_post_input,
@@ -1609,6 +1641,12 @@ SCENARIOS = [
         proof=[r"TARGET first load allowed"],
         title="FFM: подписанная DLL выгружена и перезаписана на месте неподписанной того же размера",
         build=lambda ctx, native, jar: dict(action="ffm-quick-overwrite " + str(native), java_home=_java_copy(ctx))),
+    # Code written from outside and marked PAGE_GUARD (probe remote_code_guard): still executable, still found.
+    _sc(id="foreign_exec_guard_page", kind="attack", module="foreign_exec_memory", os=WIN, ingame=True, needs_admin=True,
+        guard="close:foreign_code", timeout=60, probe="remote_code_guard", marker="TARGET exit",
+        proof=[r"PROBE remote-code-guard written at 0x[0-9a-f]+"],
+        title="Чужая программа пишет исполняемый код в игру и помечает его PAGE_GUARD — обход его видит",
+        build=lambda ctx, native, jar: dict(action="none", iters=30)),
     # Code written from outside and kept moving (probe remote_code_moving): found once, closed.
     _sc(id="foreign_exec_moving", kind="attack", module="foreign_exec_memory", os=WIN, ingame=True, needs_admin=True,
         guard="close:foreign_code", timeout=60, probe="remote_code_moving", marker="TARGET exit",
