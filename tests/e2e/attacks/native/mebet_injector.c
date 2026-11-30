@@ -1121,9 +1121,14 @@ static void run_everything_thunk(BYTE *b, size_t *n, ULONG_PTR load, DWORD rva, 
      * at the end (0 on such a thread). ebx holds the TEB all along, so it is never the slot. esi the
      * path and edi the slot, both callee-saved so no loader disturbs them.
      *
-     * A thread's argument is not in a register here: eip was set straight and [esp] is the address
-     * a `CreateRemoteThread` pressed in, so the args block sits at [esp+4] and the two pushes move
-     * it to [esp+12]. */
+     * Every call here is __stdcall: the arguments go on the stack and the callee takes them back off
+     * (LoadLibraryExW `ret 12`, Sleep and the export `ret 4`). Sleep's 300 once went in ecx, and
+     * Sleep then slept for whatever was on the stack — the return address, days — so the export
+     * never ran while the injector had the base and said "done".
+     *
+     * eip was set straight (no RtlUserThreadStart under it): [esp] is the `jmp $` at the block's end,
+     * [esp+4] the args block. There is nothing to return to, so the thread ends itself — ExitThread
+     * with the base as its exit code, which load_and_start reads when the slot is gone. */
     b[(*n)++] = 0x64; /* mov ebx, fs:[0x18] — the TEB */
     b[(*n)++] = 0x8B;
     b[(*n)++] = 0x1D;
@@ -1149,10 +1154,10 @@ static void run_everything_thunk(BYTE *b, size_t *n, ULONG_PTR load, DWORD rva, 
     b[(*n)++] = 0xD0;
     b[(*n)++] = 0x89; /* mov [edi], eax — the base */
     b[(*n)++] = 0x07;
-    b[(*n)++] = 0xB9; /* mov ecx, 300 */
+    b[(*n)++] = 0x68; /* push 300 — Sleep's argument, on the stack (its `ret 4` takes it) */
     memcpy(b + *n, &three_hundred, 4);
     *n += 4;
-    b[(*n)++] = 0xB8; /* mov eax, sleep; call eax */
+    b[(*n)++] = 0xB8; /* mov eax, sleep */
     const DWORD sleep32 = (DWORD)sleep_fn;
     memcpy(b + *n, &sleep32, 4);
     *n += 4;
@@ -1162,26 +1167,26 @@ static void run_everything_thunk(BYTE *b, size_t *n, ULONG_PTR load, DWORD rva, 
     b[(*n)++] = 0x07;
     b[(*n)++] = 0x85; /* test eax, eax */
     b[(*n)++] = 0xC0;
-    b[(*n)++] = 0x74; /* je */
+    b[(*n)++] = 0x74; /* je — nothing loaded, no export */
     const size_t skip32 = *n;
     b[(*n)++] = 0;
-    b[(*n)++] = 0x50; /* push eax — the export's argument */
+    b[(*n)++] = 0x50; /* push eax — the export's argument (its `ret 4` takes it) */
     b[(*n)++] = 0x05; /* add eax, rva */
     memcpy(b + *n, &rva, 4);
     *n += 4;
     b[(*n)++] = 0xFF; /* call eax */
     b[(*n)++] = 0xD0;
-    b[(*n)++] = 0x58; /* pop eax — the argument */
-    b[(*n)++] = 0x89; b[(*n)++] = 0x07; /* mov [edi], eax — the export result out */
     b[skip32] = (BYTE)(*n - skip32 - 1);
-    b[(*n)++] = 0x5F; /* pop edi */
-    b[(*n)++] = 0x5E; /* pop esi */
-    b[(*n)++] = 0x5B; /* pop ebx — the TEB */
-    b[(*n)++] = 0x64; /* mov fs:[0], ebx — the thread's own value back */
-    b[(*n)++] = 0x89;
-    b[(*n)++] = 0x1D;
-    b[(*n)++] = 0; b[(*n)++] = 0; b[(*n)++] = 0; b[(*n)++] = 0;
-    b[(*n)++] = 0xC3;
+    b[(*n)++] = 0xFF; /* push dword [edi] — the base, the thread's exit code */
+    b[(*n)++] = 0x37;
+    b[(*n)++] = 0xB8; /* mov eax, ExitThread ; call eax — never comes back */
+    const DWORD exit32 = (DWORD)(ULONG_PTR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ExitThread");
+    memcpy(b + *n, &exit32, 4);
+    *n += 4;
+    b[(*n)++] = 0xFF;
+    b[(*n)++] = 0xD0;
+    b[(*n)++] = 0xEB; /* jmp $ — where [esp] points (load_and_start); never reached */
+    b[(*n)++] = 0xFE;
 #else
     /* arm64, the thread's argument in x0 (the args block: [path, slot]). x19/x20 are callee-saved, so
      * the args block and the base survive both calls; lr is saved, so `ret` goes back to the thread's
