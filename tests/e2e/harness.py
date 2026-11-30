@@ -1728,6 +1728,19 @@ SCENARIOS = [
         proof=[r"TARGET first load allowed"],
         title="FFM: подписанная DLL выгружена и перезаписана на месте неподписанной того же размера",
         build=lambda ctx, native, jar: dict(action="ffm-quick-overwrite " + str(native), java_home=_java_copy(ctx))),
+    # The cached verdict outlives the file it was about: a few bytes changed in the middle (away from the
+    # sampled fingerprint), the mtime set back — or written through a mapped view, which reaches the file
+    # only when the image is made of it. The file's USN moves either way.
+    _sc(id="cached_dll_patched_inplace", kind="attack", module="module_trust", os=WIN, needs_ffm=True,
+        ingame=True, guard="close:untrusted_module", marker="TARGET did ffm-quick-patch-cached",
+        proof=[r"TARGET first load allowed", r"TARGET patched 16 bytes at 0x[0-9a-f]+ \(inplace, mtime kept\)"],
+        title="FFM: подписанная DLL выгружена, 16 байт в середине переписаны, mtime возвращён",
+        build=lambda ctx, native, jar: dict(action="ffm-quick-patch-cached inplace", java_home=_java_copy(ctx))),
+    _sc(id="cached_dll_patched_mapped", kind="attack", module="module_trust", os=WIN, needs_ffm=True,
+        ingame=True, guard="close:untrusted_module", marker="TARGET did ffm-quick-patch-cached",
+        proof=[r"TARGET first load allowed", r"TARGET patched 16 bytes at 0x[0-9a-f]+ \(mapped, mtime kept\)"],
+        title="FFM: подписанная DLL выгружена, 16 байт в середине записаны через отображение, хэндлов не осталось",
+        build=lambda ctx, native, jar: dict(action="ffm-quick-patch-cached mapped", java_home=_java_copy(ctx))),
     # Code written from outside and marked PAGE_GUARD (probe remote_code_guard): still executable, still found.
     _sc(id="foreign_exec_guard_page", kind="attack", module="foreign_exec_memory", os=WIN, ingame=True, needs_admin=True,
         guard="close:foreign_code", timeout=60, probe="remote_code_guard", marker="TARGET exit",

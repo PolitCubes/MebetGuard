@@ -15,6 +15,10 @@ namespace mebet::gate {
 // NtCreateSection(SEC_IMAGE) slow path. false = deny with STATUS_ACCESS_DENIED (the
 // close has been requested already).
 bool on_image_section(HANDLE file);
+// The real NtCreateSection(SEC_IMAGE) succeeded, before on_section_created: the file the image was made
+// of has not changed since it was judged (its USN), or was judged again by what it holds now. false =
+// close the section and deny with STATUS_ACCESS_DENIED (the close has been requested already).
+bool confirm_section(HANDLE file);
 // NtCreateSection succeeded: the next map of this handle on this thread is pre-approved.
 void on_section_created(HANDLE section);
 // The real NtCreateSection has returned (whatever it returned): the file may be written again.

@@ -30,8 +30,11 @@ struct ThreadState {
     std::wstring* last_path;     // owned
     trust::FileIdentity* last_id;  // owned; the judged file
     HANDLE no_writers;           // the file reopened denying writes, from the check until the section exists
+    bool judged_usn_known;       // the USN the allowed file had when judged, to be looked at again
+    std::uint64_t judged_journal;  // once the section has been made of it (confirm_section)
+    std::int64_t judged_usn;
 };
-thread_local ThreadState t_gate = {false, nullptr, trust::Trust::unknown, nullptr, nullptr, nullptr};
+thread_local ThreadState t_gate = {false, nullptr, trust::Trust::unknown, nullptr, nullptr, nullptr, false, 0, 0};
 thread_local int t_own_read = 0;
 
 std::atomic<bool> g_jvm_started{false};
@@ -332,6 +335,7 @@ bool on_image_section(HANDLE file) {
         deny_module(d, config::Reason::untrusted_module, "nested");
         return !config::closes(config::Module::module_trust);
     }
+    t_gate.judged_usn_known = false;
     t_gate.busy = true;
     trust::Decision d;
     {
@@ -342,6 +346,44 @@ bool on_image_section(HANDLE file) {
     const bool allow = decide_and_apply(d, jvm_started() ? "game" : "prestart");
     if (allow) set_last(nullptr, d.verdict.allowed ? d.verdict.trust : trust::Trust::unknown, d.facts.path,
                         d.facts.identity_known ? &d.facts.identity : nullptr);
+    if (allow && d.verdict.allowed && d.facts.usn_known) {
+        t_gate.judged_usn_known = true;
+        t_gate.judged_journal = d.facts.usn.journal;
+        t_gate.judged_usn = d.facts.usn.usn;
+    }
+    return allow;
+}
+
+// Bytes written through a mapped view (no handle left open, so nothing denies the check's reopen) reach
+// the file only when its pages are flushed — and the image section made of the file flushes them, inside
+// the real call, after the check: the check read the old bytes (or took the cached verdict, the USN not
+// moved yet), the image got the new ones. That flush is a write and moves the USN: a moved USN means
+// the image may be of other bytes than were judged, so the file is judged again — never from the cache —
+// by what it holds now, the image's bytes. An antivirus tagging the file (an extended attribute) moves
+// it too: judged again, allowed again.
+bool confirm_section(HANDLE file) {
+    if (!t_gate.judged_usn_known) return true;
+    t_gate.judged_usn_known = false;
+    trust::FileFacts judged;
+    judged.usn_known = true;
+    judged.usn.journal = t_gate.judged_journal;
+    judged.usn.usn = t_gate.judged_usn;
+    if (!trust::changed_since(file, judged)) return true;
+    t_gate.busy = true;
+    trust::Decision d;
+    {
+        timing::Scope scope(config::Module::module_trust);
+        d = trust::decide_fresh(file);
+    }
+    t_gate.busy = false;
+    if (d.verdict.allowed) d.verdict.rule += "+rejudged";
+    const bool allow = decide_and_apply(d, jvm_started() ? "game" : "prestart");
+    if (allow) {
+        set_last(nullptr, d.verdict.allowed ? d.verdict.trust : trust::Trust::unknown, d.facts.path,
+                 d.facts.identity_known ? &d.facts.identity : nullptr);
+    } else {
+        clear_last();
+    }
     return allow;
 }
 

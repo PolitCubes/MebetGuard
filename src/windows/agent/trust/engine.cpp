@@ -543,7 +543,21 @@ void report_slow_allowed(const Decision& d, double ms) {
     guard::defer_event(std::move(ev));
 }
 
-Decision decide(HANDLE file, const std::wstring& path_hint) {
+namespace {
+
+// The cached verdict still holds for the file as it is now. The sampled fingerprint (content_edge) saw
+// only five 4 KB windows of the file: an unload, a few bytes of cheat code written between them, the
+// mtime set back with SetFileTime — same id, size, mtime and fingerprint, and the cached "allowed" let
+// the cheat in. So the file's USN must not have moved either: any write moves it, and nothing sets it
+// back. Without a journal (FAT, exFAT) the whole file must still hash the same.
+bool still_holds(HANDLE file, const FileFacts& now, const FileFacts& cached) {
+    if (now.usn_known || cached.usn_known) return now.usn_known && cached.usn_known && now.usn == cached.usn;
+    if (!cached.hashed_whole) return false;
+    Sha256Digest whole{};
+    return sha256_of(file, whole, 512ull << 20) && whole == cached.sha256;
+}
+
+Decision judge(HANDLE file, const std::wstring& path_hint, bool use_cache) {
     watchdog::SlowWork slow;  // a signature or catalog check shows nothing while it runs
     State& st = state();
     Decision d;
@@ -552,20 +566,22 @@ Decision decide(HANDLE file, const std::wstring& path_hint) {
     if (f.path.empty()) f.path = path_hint;
     f.identity_known = identity_of(file, f.identity);
     f.content_edge = content_edge(file, f.identity_known ? f.identity.size : 0);
+    f.usn_known = usn_of(file, f.usn);
 
     if (f.identity_known) {
-        AcquireSRWLockShared(&st.lock);
-        auto it = st.cache.find(f.identity);
-        // A cached verdict is reused only when the sampled fingerprint still matches: an unload and an
-        // in-place overwrite with cheat code of the same size (its mtime restorable with SetFileTime)
-        // keeps the id, but not this fingerprint, so it is verified again rather than let in. A 0
-        // fingerprint (nothing read) never matches — an unreadable file is re-judged, not waved through.
-        if (it != st.cache.end() && f.content_edge != 0 && it->second.facts.content_edge == f.content_edge) {
-            Decision cached = it->second;
+        bool hit = false;
+        Decision cached;
+        if (use_cache) {
+            AcquireSRWLockShared(&st.lock);
+            auto it = st.cache.find(f.identity);
+            // A 0 fingerprint (nothing read) never matches — an unreadable file is re-judged, not waved through.
+            if (it != st.cache.end() && f.content_edge != 0 && it->second.facts.content_edge == f.content_edge) {
+                cached = it->second;
+                hit = true;
+            }
             ReleaseSRWLockShared(&st.lock);
-            return cached;
         }
-        ReleaseSRWLockShared(&st.lock);
+        if (hit && still_holds(file, f, cached.facts)) return cached;
         if (st.self_known && f.identity == st.self_id) {
             d.verdict.allowed = true;
             d.verdict.trust = Trust::self;
@@ -673,11 +689,26 @@ Decision decide(HANDLE file, const std::wstring& path_hint) {
     }
 
     if (f.identity_known && v.reason != config::Reason::verify_timeout) {
+        // No journal on this volume: the cached verdict will hold only while the whole file hashes the same.
+        if (!f.usn_known && !f.hashed) f.hashed = sha256_of(file, f.sha256, 512ull << 20);
+        f.hashed_whole = f.hashed;
         AcquireSRWLockExclusive(&st.lock);
-        st.cache.emplace(f.identity, d);
+        st.cache.insert_or_assign(f.identity, d);  // the latest verdict, for the file as it is now
         ReleaseSRWLockExclusive(&st.lock);
     }
     return d;
+}
+
+}  // namespace
+
+Decision decide(HANDLE file, const std::wstring& path_hint) { return judge(file, path_hint, true); }
+
+Decision decide_fresh(HANDLE file) { return judge(file, std::wstring(), false); }
+
+bool changed_since(HANDLE file, const FileFacts& facts) {
+    if (!facts.usn_known) return false;
+    UsnStamp now{};
+    return !usn_of(file, now) || now != facts.usn;
 }
 
 Decision decide_path(const std::wstring& path) {
