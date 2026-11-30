@@ -1,5 +1,5 @@
 {
-  "$comment": "Доверенные издатели (ТЗ §6). Матч: CN + O листового сертификата (без регистра и пунктуации, только по явному списку вариантов) + класс корня из roots.json. Поля c / st / l подписанта (страна, регион, город листа), когда заданы, тоже сверяются: организация — по стране, частное лицо — ещё по региону и городу; значения сняты с настоящих сертификатов. Отпечаток и серийник в матч не входят: cert_observations — история, новый серийник уходит в отчёт; только у издателя с pin_serials: true серийник не из списка — не этот издатель. Для Certum Open Source поле O общее («Open Source Developer»), поэтому там сверяется полный CN и выпускающий CA (issuer_cn). Компоненты Windows и рантаймы Microsoft — правило в коде (trust/microsoft_rule), а не записи этого файла. Данные CN/O/корней сняты с реальных файлов (research_notes/Доверенные вендоры и подпись Windows/allowlist-2026-11-24). Чеклист [скан] из ТЗ §6 закрывается снятием подписей с установленного ПО; до этого релиз не выпускается.",
+  "$comment": "Доверенные издатели (ТЗ §6). Матч: CN + O листового сертификата (без регистра и пунктуации, только по явному списку вариантов) + класс корня из roots.json. Поля c / st / l подписанта (страна, регион, город листа), когда заданы, тоже сверяются: организация — по стране, частное лицо — ещё по региону и городу; значения сняты с настоящих сертификатов. Отпечаток и серийник в матч не входят: cert_observations — история, новый серийник уходит в отчёт; только у издателя с pin_serials: true серийник не из списка — не этот издатель. files (имена файлов, * — любые символы), когда заданы: доверие издателя только этим файлам; covers — описание для людей. Для Certum Open Source поле O общее («Open Source Developer»), поэтому там сверяется полный CN и выпускающий CA (issuer_cn). Компоненты Windows и рантаймы Microsoft — правило в коде (trust/microsoft_rule), а не записи этого файла. Данные CN/O/корней сняты с реальных файлов (research_notes/Доверенные вендоры и подпись Windows/allowlist-2026-11-24). Чеклист [скан] из ТЗ §6 закрывается снятием подписей с установленного ПО; до этого релиз не выпускается.",
   "publishers": [
     { "id": "bellsoft", "name": "BellSoft (Liberica JDK — наша Java)", "group": "java",
       "signers": [ { "cn": "BELLSOFT", "o": "BELLSOFT", "c": "US" } ], "roots": ["sectigo_cs_r46"],
@@ -28,12 +28,15 @@
     { "id": "obs", "name": "OBS Project", "group": "overlay",
       "signers": [ { "cn": "OBS Project, LLC", "o": "OBS Project, LLC", "c": "US" } ], "roots": ["digicert_trusted_g4", "digicert_cs_ecc_p384_g5"],
       "covers": "graphics-hook64/32 — две подписи (RSA и ECC), Vulkan-слой VK_LAYER_OBS_HOOK",
+      "files": ["graphics-hook*.dll", "obs-virtualcam-module*.dll"],
       "cert_observations": ["09346831", "03FD473B"], "added": "2026-11-24", "review_by": "2027-05-24" },
     { "id": "valve", "name": "Valve (оверлей Steam)", "group": "overlay",
       "signers": [ { "cn": "Valve Corp.", "o": "Valve Corp.", "c": "US" } ], "roots": ["digicert_trusted_g4"],
+      "files": ["gameoverlayrenderer*.dll", "steamoverlayvulkanlayer*.dll", "steam_api*.dll", "steamclient*.dll", "openvr_api*.dll", "tier0_s*.dll", "vstdlib_s*.dll"],
       "cert_observations": ["06FB83D0"], "added": "2026-11-24", "review_by": "2027-05-24" },
     { "id": "discord", "name": "Discord (legacy-оверлей, Go Live)", "group": "overlay",
       "signers": [ { "cn": "Discord Inc.", "o": "Discord Inc.", "c": "US" } ], "roots": ["digicert_trusted_g4"],
+      "files": ["discordhook*.dll", "discord_overlay_sdk_*.dll", "discord_game_sdk*.dll"],
       "cert_observations": ["0DE9CF2E"], "added": "2026-11-24", "review_by": "2027-05-24" },
     { "id": "rockstar", "name": "Rockstar Games (Social Club)", "group": "overlay",
       "signers": [ { "cn": "Rockstar Games, Inc.", "o": "Rockstar Games, Inc.", "c": "US" } ], "roots": ["digicert_trusted_g4"],
