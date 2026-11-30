@@ -971,13 +971,18 @@ def _handle_expect(game, other):
     return {}
 
 
-def _inject_expect(done, reason):
+def _inject_expect(done, reason, caught_early=None):
     """Injection from another program: the guard's DACL keeps out a program of the same user (or an
     elevated one without SeDebugPrivilege) — it cannot even open the game. An administrator with
-    SeDebugPrivilege gets past any DACL; then the layers inside the game must catch what it brings in."""
+    SeDebugPrivilege gets past any DACL; then the layers inside the game must catch what it brings in.
+
+    caught_early: the injector's own line for "the game was closed under it before the technique was
+    through" — the guard caught an earlier stage of the very same attack (its code already placed in
+    the game). Proof of the attempt as much as `done`; the close code is checked either way."""
     def expect(game, other):
         if other == "admin":
-            return dict(guard="close:" + reason, proof=[done])
+            return dict(guard="close:" + reason, proof=[done if not caught_early else
+                                                         r"(?:%s|%s)" % (done, caught_early)])
         return dict(guard="neutralize", proof=[r"PROBE INJECTOR failed: OpenProcess"])
     return expect
 
@@ -1192,7 +1197,11 @@ SCENARIOS = [
     _sc(id="inject_thread_hijack", kind="attack", module="foreign_threads", os=WIN, ingame=True,
         guard="close:foreign_thread|foreign_code|foreign_handle", probe="inject:hijack", timeout=60,
         privs="game_other",
-        expect=_inject_expect(r"PROBE INJECTOR hijack done", "untrusted_module|foreign_thread|foreign_code|foreign_handle"),
+        # The admin's injector maps its section of code into the game first and then waits for a thread
+        # to come out into user code: the guard's sweep can find that code (215) before any thread is
+        # taken, and the injector then has no game left ("no thread of the game took the call").
+        expect=_inject_expect(r"PROBE INJECTOR hijack done", "untrusted_module|foreign_thread|foreign_code|foreign_handle",
+                              caught_early=r"PROBE INJECTOR failed: no thread of the game took the call"),
         marker="ATTACK injected library loaded", proof=[r"PROBE INJECTOR hijack done"],
         title="Перехват потока: контекст работающего потока игры уведён на загрузчик и возвращён",
         # The injector waits for a thread to come out into user code, which on a slow runner took
