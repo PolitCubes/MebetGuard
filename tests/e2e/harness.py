@@ -1319,6 +1319,7 @@ def _sc(**kw):
     kw.setdefault("needs_admin", False)    # the test itself must run as an administrator (its probe)
     kw.setdefault("corrupts_jvm", False)   # the attack breaks the JVM (TerminateThread): no clean exit
     kw.setdefault("needs_client_java", False)  # runs only with --client-java (java_files)
+    kw.setdefault("needs_arch", None)      # x86 / x64 / arm64: the technique exists on that one only
     return kw
 
 
@@ -1793,6 +1794,15 @@ SCENARIOS = [
         title="Короткий переход в начале функции доверенной DLL — через 32 байта её же кода",
         build=lambda ctx, native, jar: dict(action="ffm-image-hook short", java_home=_java_copy(ctx),
                                             extra_env={"MEBET_TEST_UNJUDGED_IMAGE_PROTECT": "1"})),
+    # An honest hook whose target sits in a slot elsewhere (jmp [rip+disp] → the library's writable data):
+    # judged honest and cached, then only the slot rewritten — to the library's own code. x64: the form
+    # has no ARM64 counterpart there.
+    _sc(id="image_hook_slot_swap", kind="attack", module="image_integrity", os=WIN, needs_ffm=True, ingame=True,
+        needs_arch="x64", guard="close:image_patched", timeout=90, marker="TARGET did ffm-image-hook (slot)",
+        proof=[r"TARGET swapped the slot of an honest hook"],
+        title="Честный jmp [rip+disp] со слотом в .data библиотеки; после проверки слот переписан",
+        build=lambda ctx, native, jar: dict(action="ffm-image-hook slot", java_home=_java_copy(ctx),
+                                            extra_env={"MEBET_TEST_UNJUDGED_IMAGE_PROTECT": "1"})),
     # A patch kept from the comparison's eyes: its page trimmed out of the working set all the time, or made
     # PAGE_NOACCESS; or no patch of code at all — a data page of a trusted library made executable.
     _sc(id="image_patch_trimmed", kind="attack", module="image_integrity", os=WIN, needs_ffm=True, ingame=True,
@@ -2051,6 +2061,8 @@ def applies(sc, ctx, variant=(None, None)):
         return "нет компилятора для неподписанного натива (передайте --untrusted-native)"
     if sc["needs_ffm"] and not ctx.ffm:
         return "нужна Java 22+ с FFM (здесь Java %d)" % ctx.java_feature
+    if sc["needs_arch"] and java_arch(ctx.java_home) != sc["needs_arch"]:
+        return "только для %s (здесь Java %s)" % (sc["needs_arch"], java_arch(ctx.java_home) or "?")
     if sc["needs_admin"] and not ctx.admin:
         # HKLM values (the extension points) and threads of another process are the administrator's.
         return "сценарию нужен прогон от администратора (на раннерах CI так и есть)"

@@ -75,16 +75,74 @@ std::map<std::uintptr_t, Known>& layouts() {
     static auto* m = new std::map<std::uintptr_t, Known>();
     return *m;
 }
-// (module base, page rva) → hash of the content last judged honest: not compared again until it changes.
-std::map<std::pair<std::uintptr_t, std::uint32_t>, std::uint64_t>& judged() {
-    static auto* m = new std::map<std::pair<std::uintptr_t, std::uint32_t>, std::uint64_t>();
+// What a page's honest verdict rested on outside the page: a jump's slot (jmp [rip+disp] reads its
+// target from memory elsewhere, often the module's writable data), the bytes a short jump lands on.
+using Dep = std::pair<std::uintptr_t, std::uint64_t>;
+struct Judged {
+    std::uint64_t hash = 0;  // keyed hash of the page as judged
+    std::vector<Dep> deps;   // and what else had to stay as it was
+};
+// (module base, page rva) → the content last judged honest: not compared again while it and what the
+// verdict rested on stay the same (and not past a full round, every 12 sweeps).
+std::map<std::pair<std::uintptr_t, std::uint32_t>, Judged>& judged() {
+    static auto* m = new std::map<std::pair<std::uintptr_t, std::uint32_t>, Judged>();
     return *m;
 }
 
-std::uint64_t fnv(const unsigned char* p, std::size_t n) {
-    std::uint64_t h = 1469598103934665603ull;
-    for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
-    return h;
+// SipHash-2-4 under a key drawn once per run: whoever writes into a page cannot shape the change so its
+// hash stays the one the cache holds (FNV without a key could be aimed at).
+struct HashKey {
+    std::uint64_t k0, k1;
+};
+const HashKey& hash_key() {
+    static const HashKey k = [] {
+        HashKey out{};
+        using Gen = BOOLEAN(WINAPI*)(PVOID, ULONG);  // RtlGenRandom
+        HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+        const auto gen = adv ? reinterpret_cast<Gen>(reinterpret_cast<void*>(GetProcAddress(adv, "SystemFunction036")))
+                             : nullptr;
+        if (!gen || !gen(&out, sizeof(out))) {
+            LARGE_INTEGER q{};
+            QueryPerformanceCounter(&q);
+            out.k0 = static_cast<std::uint64_t>(q.QuadPart) * 0x9E3779B97F4A7C15ull ^ reinterpret_cast<std::uintptr_t>(&out);
+            out.k1 = GetTickCount64() * 0xC2B2AE3D27D4EB4Full ^ GetCurrentProcessId();
+        }
+        return out;
+    }();
+    return k;
+}
+
+std::uint64_t rotl(std::uint64_t x, int b) { return (x << b) | (x >> (64 - b)); }
+
+std::uint64_t page_hash(const unsigned char* p) {
+    const HashKey& k = hash_key();
+    std::uint64_t v0 = 0x736f6d6570736575ull ^ k.k0, v1 = 0x646f72616e646f6dull ^ k.k1;
+    std::uint64_t v2 = 0x6c7967656e657261ull ^ k.k0, v3 = 0x7465646279746573ull ^ k.k1;
+    auto round = [&] {
+        v0 += v1; v1 = rotl(v1, 13); v1 ^= v0; v0 = rotl(v0, 32);
+        v2 += v3; v3 = rotl(v3, 16); v3 ^= v2;
+        v0 += v3; v3 = rotl(v3, 21); v3 ^= v0;
+        v2 += v1; v1 = rotl(v1, 17); v1 ^= v2; v2 = rotl(v2, 32);
+    };
+    for (std::uint32_t i = 0; i < kPage; i += 8) {  // a whole page: no tail
+        std::uint64_t m;
+        std::memcpy(&m, p + i, 8);
+        v3 ^= m;
+        round();
+        round();
+        v0 ^= m;
+    }
+    const std::uint64_t b = std::uint64_t{kPage} << 56;
+    v3 ^= b;
+    round();
+    round();
+    v0 ^= b;
+    v2 ^= 0xff;
+    round();
+    round();
+    round();
+    round();
+    return v0 ^ v1 ^ v2 ^ v3;
 }
 
 bool read_at(HANDLE f, std::uint64_t offset, void* out, DWORD n) {
@@ -375,6 +433,7 @@ struct Judge {
     Layout* layout;
     HANDLE file;
     std::uint32_t page_rva;
+    std::vector<Dep>* deps;  // what an honest verdict read outside the page
 };
 
 std::uint32_t u32(const unsigned char* p) {
@@ -429,8 +488,9 @@ bool hook_site(const Judge& jg, std::uint32_t rva) {
 // The jump encoded at `b` (at address `addr`, `room` bytes readable): its target, its length, and
 // whether it is a short one (jmp rel8). 0 for anything else.
 std::uintptr_t decode_jump(const unsigned char* b, std::uint32_t room, std::uintptr_t addr, std::uint32_t* len,
-                           bool* short_jump) {
+                           bool* short_jump, std::uintptr_t* slot_read = nullptr) {
     *short_jump = false;
+    if (slot_read) *slot_read = 0;
 #if defined(_M_ARM64)
     if (room < 4 || addr % 4) return 0;
     const std::uint32_t op = u32(b);
@@ -480,7 +540,9 @@ std::uintptr_t decode_jump(const unsigned char* b, std::uint32_t room, std::uint
             return t;
         }
         *len = 6;
-        return read_self(slot, &t, sizeof(t)) ? t : 0;
+        if (!read_self(slot, &t, sizeof(t))) return 0;
+        if (slot_read) *slot_read = slot;  // the target came from memory there
+        return t;
     }
     if (room >= 6 && b[0] == 0x68 && b[5] == 0xC3) {  // push imm32; ret
         *len = 6;
@@ -563,16 +625,30 @@ bool honest_jump(const Judge& jg, const unsigned char* mem, std::uint32_t at, st
                  std::uintptr_t page) {
     std::uint32_t len = 0;
     bool short_jump = false;
-    const std::uintptr_t target = decode_jump(mem + at, kPage - at, page + at, &len, &short_jump);
+    std::uintptr_t slot = 0;
+    const std::uintptr_t target = decode_jump(mem + at, kPage - at, page + at, &len, &short_jump, &slot);
     if (!target || !hook_site(jg, jg.page_rva + at)) return false;
+    // What the verdict reads outside the page is remembered with it: a slot rewritten later (the page
+    // itself unchanged) gets the page judged again.
+    auto rest_on = [&](std::uintptr_t addr, std::uint64_t value) {
+        if (addr && (addr < page || addr >= page + kPage) && jg.deps) jg.deps->push_back({addr, value});
+    };
     if (short_jump) {
         if (at + len < run_end) return false;
         unsigned char next[16];
         std::uint32_t len2 = 0;
         bool short2 = false;
+        std::uintptr_t slot2 = 0;
         if (!read_self(target, next, sizeof(next))) return false;
-        const std::uintptr_t t2 = decode_jump(next, sizeof(next), target, &len2, &short2);
-        return t2 && !short2 && hook_destination(t2);
+        const std::uintptr_t t2 = decode_jump(next, sizeof(next), target, &len2, &short2, &slot2);
+        if (!t2 || short2 || !hook_destination(t2)) return false;
+        std::uint64_t a, b;
+        std::memcpy(&a, next, 8);
+        std::memcpy(&b, next + 8, 8);
+        rest_on(target, a);
+        rest_on(target + 8, b);
+        rest_on(slot2, t2);
+        return true;
     }
     if (at + len < run_end) {
         // the hot patch's pair: this long jump, then right behind it a jmp rel8 back to it
@@ -581,7 +657,9 @@ bool honest_jump(const Judge& jg, const unsigned char* mem, std::uint32_t at, st
             page + k + 2 + static_cast<std::int8_t>(mem[k + 1]) != page + at || !hook_site(jg, jg.page_rva + k))
             return false;
     }
-    return hook_destination(target);
+    if (!hook_destination(target)) return false;
+    rest_on(slot, target);
+    return true;
 }
 
 bool padding_in_file(const unsigned char* p, std::uint32_t n) {
@@ -791,10 +869,23 @@ bool executable_outside_code(const modules::Record& r, const Layout& l, std::uin
     return false;
 }
 
+// Every dependency of a cached verdict still reads as it did.
+bool deps_hold(const std::vector<Dep>& deps) {
+    for (const Dep& d : deps) {
+        std::uint64_t v = 0;
+        if (!read_self(d.first, &v, sizeof(v)) || v != d.second) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 void sweep() {
     if (!config::enabled(config::Module::image_integrity)) return;
+    // Every 12th sweep (about a minute) every changed page is judged again, cache or not: what the
+    // cache cannot see (a destination module gone, another image now at its address) has a bound.
+    static unsigned rounds = 0;
+    const bool full_round = ++rounds % 12 == 0;
     const std::vector<modules::Record> recs = modules::all();
     auto& known = layouts();
 
@@ -888,10 +979,10 @@ void sweep() {
             continue;
         }
         unreadable().erase(key);
-        const std::uint64_t h = fnv(mem.data(), kPage);
+        const std::uint64_t h = page_hash(mem.data());
         auto& j = judged();
         const auto seen = j.find(key);
-        if (seen != j.end() && seen->second == h) continue;
+        if (!full_round && seen != j.end() && seen->second.hash == h && deps_hold(seen->second.deps)) continue;
 
         Layout& l = known[r.base].layout;
         const HANDLE f = open_module_file(r);
@@ -906,15 +997,16 @@ void sweep() {
         }
         if (!relocate(l, r.base, rva, kPage, file.data())) {
             CloseHandle(f);
-            j[key] = h;  // cannot be rebuilt (an unknown relocation kind): not judged, not retried
+            j[key] = Judged{h, {}};  // cannot be rebuilt (an unknown relocation kind): not judged, not retried
             continue;
         }
         load_pdata(f, l);
-        const Judge jg{&r, &l, f, rva};
+        std::vector<Dep> deps;
+        const Judge jg{&r, &l, f, rva, &deps};
         Finding found;
         if (!foreign_change(jg, mem.data(), file.data(), page, &found)) {
             CloseHandle(f);
-            j[key] = h;
+            j[key] = Judged{h, std::move(deps)};
             continue;
         }
         // A change seen once: looked at again a moment later, on an image proven still mapped — a
@@ -935,7 +1027,7 @@ void sweep() {
             std::fflush(stderr);
         }
         close_patched(r, rva, found, mem.data(), file.data());
-        j[key] = fnv(mem.data(), kPage);  // report mode: once per change
+        j[key] = Judged{page_hash(mem.data()), {}};  // report mode: once per change
         if (config::closes(config::Module::image_integrity)) return;
     }
 }

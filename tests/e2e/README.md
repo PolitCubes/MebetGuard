@@ -205,6 +205,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `image_integrity` | патч функции доверенной DLL, страница всё время выгружена из рабочего набора | закрыть | 228 | ✅ (Windows x64/arm64) |
 | `image_integrity` | патч функции доверенной DLL на странице `PAGE_NOACCESS` | закрыть | 228 | ✅ (Windows x64/arm64) |
 | `image_integrity` | страница данных доверенной DLL сделана исполняемой | закрыть | 228 | ✅ (Windows x64/arm64) |
+| `image_integrity` | честный `jmp [rip+disp]` со слотом в `.data`; после проверки переписан только слот | закрыть | 228 | ✅ (Windows x64) |
 | `image_integrity` | байты в модуле игры записаны снаружи (админ) | закрыть | 228 | ✅ (Windows, админ) |
 | `foreign_exec_memory` | FFM + JNI: `RegisterNatives` перепривязывает `Runtime.gc` к коду в кэше кода JVM | отказ в привязке, закрыть | 215 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | FFM из Java: `VirtualAlloc(RW)` → `VirtualProtect(RX)` + шелл-код | закрыть | 215 | ✅ (Windows x64/arm64) |
