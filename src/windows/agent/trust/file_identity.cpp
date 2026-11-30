@@ -112,6 +112,30 @@ bool identity_of(HANDLE file, FileIdentity& out) {
     return have;
 }
 
+bool usn_of(HANDLE file, UsnStamp& out) {
+    out = UsnStamp{};
+    // FSCTL_QUERY_USN_JOURNAL and FSCTL_READ_FILE_USN_DATA: FILE_ANY_ACCESS, so any handle does (the
+    // loader's too), and the journal query answers through a file handle as well — no volume handle,
+    // which a standard user could not open. Both are answered from memory: a few microseconds.
+    constexpr DWORD kQueryUsnJournal = 0x000900F4;
+    constexpr DWORD kReadFileUsnData = 0x000900EB;
+    alignas(8) unsigned char journal[64] = {};  // USN_JOURNAL_DATA: UsnJournalID first
+    DWORD got = 0;
+    if (!DeviceIoControl(file, kQueryUsnJournal, nullptr, 0, journal, sizeof(journal), &got, nullptr) || got < 8)
+        return false;  // ERROR_JOURNAL_NOT_ACTIVE, or no journal on this file system at all
+    // USN_RECORD_V2 (NTFS) or V3 (ReFS, 128-bit ids): the version says where the Usn field is.
+    alignas(8) unsigned char rec[sizeof(DWORD) * 2 + 32 + 8 + 512] = {};
+    got = 0;
+    if (!DeviceIoControl(file, kReadFileUsnData, nullptr, 0, rec, sizeof(rec), &got, nullptr) || got < 8) return false;
+    std::uint16_t major = 0;
+    std::memcpy(&major, rec + 4, 2);
+    const std::size_t at = major == 2 ? 24 : major == 3 ? 40 : 0;
+    if (!at || got < at + 8) return false;
+    std::memcpy(&out.journal, journal, 8);
+    std::memcpy(&out.usn, rec + at, 8);
+    return true;
+}
+
 std::wstring final_path(HANDLE file) {
     wchar_t small[MAX_PATH + 8];
     DWORD n = GetFinalPathNameByHandleW(file, small, MAX_PATH + 8, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);

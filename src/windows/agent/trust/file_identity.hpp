@@ -32,6 +32,18 @@ struct FileIdentity {
 // FileIdInfo (128-bit id, Windows 8+) or the 64-bit index of GetFileInformationByHandle.
 bool identity_of(HANDLE file, FileIdentity& out);
 
+// Where the file stands in its volume's change journal: the journal's id and the USN of the file's last
+// record. Every change of the file — a write, a time set back with SetFileTime, a rename, an attribute —
+// moves the USN, and no program can set it back. False when the volume keeps no journal (FAT, exFAT, a
+// journal switched off): then the file's changes leave no such mark.
+struct UsnStamp {
+    std::uint64_t journal = 0;
+    std::int64_t usn = 0;
+    bool operator==(const UsnStamp& o) const { return journal == o.journal && usn == o.usn; }
+    bool operator!=(const UsnStamp& o) const { return !(*this == o); }
+};
+bool usn_of(HANDLE file, UsnStamp& out);
+
 // DOS path of an open file, from the kernel (GetFinalPathNameByHandleW), without "\\?\".
 std::wstring final_path(HANDLE file);
 

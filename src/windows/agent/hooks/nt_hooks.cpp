@@ -114,7 +114,14 @@ NTSTATUS create_section(PHANDLE section, ULONG allocation, HANDLE file, Real rea
         return kAccessDenied;
     }
     const NTSTATUS s = real();
+    // Looked at while the file is still held against writers: a second judging reads what the image has.
+    const bool kept = !nt::ok(s) || !section || gate::confirm_section(file);
     gate::on_section_call_done();
+    if (!kept) {
+        CloseHandle(*section);
+        *section = nullptr;
+        return kAccessDenied;
+    }
     if (nt::ok(s) && section) gate::on_section_created(*section);
     return s;
 }
