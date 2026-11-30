@@ -153,6 +153,17 @@ void Reporter::set_tag(const std::string& key, const std::string& value) {
 
 std::uint64_t Reporter::uptime_s() const { return (platform_unix_ms() - start_ms_) / 1000; }
 
+bool Reporter::wanted(const Event& ev) const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    const bool enabled = ev.channel == Channel::errors ? (impl_->errors_enabled && impl_->errors_dsn.valid)
+                                                       : (impl_->reports_enabled && impl_->reports_dsn.valid);
+    if (!enabled) return false;
+    if (!ev.dedupe_key.empty() && impl_->dedupe.count(ev.dedupe_key)) return false;
+    if (impl_->events >= config::kLimit_events_per_session) return false;
+    if (ev.inventory && impl_->inventory >= config::kLimit_inventory_per_session) return false;
+    return true;
+}
+
 bool Reporter::admit(const Event& ev) {
     const bool enabled = ev.channel == Channel::errors ? (impl_->errors_enabled && impl_->errors_dsn.valid)
                                                        : (impl_->reports_enabled && impl_->reports_dsn.valid);
