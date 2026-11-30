@@ -232,6 +232,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `virtual_machine` | гипервизор Microsoft без признаков ВМ (Hyper-V, Целостность памяти) | пропустить | — | ✅ (Windows) |
 | `module_trust` | режим совместимости Windows 7 у обёртки (`__COMPAT_LAYER=WIN7RTM`) | правила настоящей версии, отчёт | — | ✅ (Windows) |
 | `guard_watchdog` | oplock на файле модуля держит обход стража, затем подброшен посторонний ресурспак | открытие отменено через 30 с, закрыть | 225 / 230 | ✅ (Windows) |
+| `input_drivers` | драйвер Interception на классе клавиатуры (тестовая сборка) | закрыть | 232 | ✅ (Windows) |
 | `input_source` | синтетический ввод `SendInput` | отбросить + отчёт | — | ⬜ (Windows) |
 | `input_source` | `PostMessage` клавиши и клика в окно игры (фоновый кликер), без реального нажатия | отбросить (и парный `WM_CHAR`) + отчёт | — | ✅ (Windows x64/arm64) |
 | `process_dacl` | чужая программа: `OpenProcess` на запись памяти и создание потоков | DACL не пускает | — | ✅ (Windows) |

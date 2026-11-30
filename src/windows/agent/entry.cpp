@@ -246,6 +246,7 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     report_cleared_environment(*boot);
     report_hardening(*boot);
     env::report_extension_points();
+    env::check_input_drivers();
     env::report_wine();
     if (dacl::prepare()) {
         dacl::protect_process();

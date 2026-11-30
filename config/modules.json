@@ -22,6 +22,7 @@
     { "id": "kernel_state",            "title": "Secure Boot, HVCI",                     "section": "8",  "release": "report", "test": "report" },
     { "id": "driver_names",            "title": "Имена драйверов",                       "section": "7",  "release": "report", "test": "report" },
     { "id": "wine",                    "title": "Wine/Proton",                           "section": "7",  "release": "close",  "test": "close" },
+    { "id": "input_drivers",           "title": "Драйверы перехвата ввода (Interception)", "section": "9", "release": "close",  "test": "close" },
     { "id": "input_source",            "title": "Источник ввода (отбрасывание + отчёт)", "section": "9",  "release": "on",     "test": "on" },
     { "id": "debugger",                "title": "Отладчик пользовательского режима",     "section": "7",  "release": "close",  "test": "close" },
     { "id": "time_check",              "title": "Сверка времени",                        "section": "7",  "release": "report", "test": "report" },

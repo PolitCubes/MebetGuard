@@ -1498,6 +1498,12 @@ SCENARIOS = [
             "COR_ENABLE_PROFILING": "1", "COR_PROFILER": "{11111111-2222-3333-4444-555555555555}",
             "COR_PROFILER_PATH": "C:\\cheat\\profiler.dll", "DOTNET_STARTUP_HOOKS": "C:\\cheat\\hook.dll",
             "COMPlus_ETWEnabled": "0"})),
+    # Interception's keyboard filter on the keyboard class — what any program then sends is a device's. It
+    # cannot be installed here (an administrator and a reboot): the test build takes MEBET_TEST_INPUT_FILTER
+    # for a filter on the class.
+    _sc(id="input_interception", kind="attack", module="input_drivers", os=WIN, guard="close:input_driver",
+        marker="TARGET exit", title="Драйвер Interception (фильтр keyboard на классе клавиатуры, тестовая сборка)",
+        build=lambda ctx, native, jar: dict(action="none", extra_env={"MEBET_TEST_INPUT_FILTER": "keyboard"})),
     _sc(id="jvm_agents_javaagent", kind="attack", module="jvm_agents", guard="close:foreign_agent_arg",
         title="Чужой -javaagent (Java-агент)", marker="ATTACK agent premain ran",
         build=lambda ctx, native, jar: dict(jvm_args=[_agent(jar)])),
