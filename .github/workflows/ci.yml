@@ -43,6 +43,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # The JDK of the arch, for jni.h and jvmti.h. Liberica, not the image's default 64-bit JDK:
+      # the build job must not depend on which JDKs the image happens to preinstall (it did, once
+      # the x86 build started to need a 32-bit one), and Liberica is the only distribution with a
+      # 32-bit Windows Java at all. setup-java puts it in JAVA_HOME and JAVA_HOME_<version>_<ARCH>,
+      # both of which build-win.ps1 looks at.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: liberica
+          java-version: ${{ matrix.arch == 'x86' && '21' || '17' }}
+          architecture: ${{ matrix.arch }}
       - name: build
         shell: pwsh
         run: ./tools/ci/build-win.ps1 -Platform ${{ matrix.platform }} -Kind ${{ matrix.kind }} -Dir ${{ matrix.dir }}
@@ -183,8 +193,19 @@ jobs:
     uses: ./.github/workflows/e2e-windows.yml
     with:
       features: >-
-        ["process_dacl_open", "process_dacl_read", "inject_remote_thread", "inject_apc", "inject_exec_thread",
-         "foreign_handle_hold"]
+        ["process_dacl_open", "process_dacl_read", "inject_remote_thread", "inject_apc", "inject_apc_queue",
+         "inject_apc_queue_all", "inject_apc_special", "inject_apc_special_all", "inject_exec_thread",
+         "inject_thread_hijack", "inject_manual_map", "inject_manual_run", "foreign_handle_hold"]
+
+  # The OS's own extension points: the library is in the process before any of the game's code, so
+  # only the wrapper's mitigation policy can stop it. HKLM-wide, so administrator only.
+  e2e-win-extension:
+    needs: build-windows-binaries
+    name: "windows · точки расширения ОС"
+    uses: ./.github/workflows/e2e-windows.yml
+    with:
+      features: >-
+        ["appcert_dll", "appinit_dll"]
 
   e2e-win-guard:
     needs: build-windows-binaries
@@ -388,8 +409,8 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [e2e-win-legit, e2e-win-start, e2e-win-modules, e2e-win-code, e2e-win-outside, e2e-win-guard,
-            e2e-win-paths, e2e-linux, e2e-macos]
+    needs: [e2e-win-legit, e2e-win-start, e2e-win-modules, e2e-win-code, e2e-win-outside, e2e-win-extension,
+            e2e-win-guard, e2e-win-paths, e2e-linux, e2e-macos]
     runs-on: ubuntu-24.04
     permissions:
       actions: read

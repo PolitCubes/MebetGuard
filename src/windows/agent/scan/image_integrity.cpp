@@ -313,15 +313,29 @@ bool honest_jump(const unsigned char* mem, std::uint32_t at, std::uint32_t run_e
 }
 
 // One run of changed bytes [s, e) of the page: honest, or not.
-bool honest_run(const unsigned char* mem, std::uint32_t s, std::uint32_t e, std::uintptr_t page) {
+bool honest_run(const unsigned char* mem, const unsigned char* file, std::uint32_t s, std::uint32_t e,
+                std::uintptr_t page, std::uintptr_t base) {
     if (hooks::in_own_patch(page + s, page + e)) return true;
-    // A pointer (an import table inside a code section, a hook's slot) into allowed code.
-    const std::uint32_t slot = s & ~static_cast<std::uint32_t>(sizeof(void*) - 1);
-    if (e <= slot + sizeof(void*) && slot + sizeof(void*) <= kPage) {
-        std::uintptr_t v;
+    // The whole run is a table of pointers (an import table inside a code section, a hook's slot) and
+    // every slot it touches is honest: into allowed code, or a system RVA of the file turned into a
+    // pointer of its own at load (user32's service tables: no relocation entry, an RVA in the file, at
+    // init the loader writes the address of its own private bookkeeping — a heap address, not even
+    // inside the image; then the file must hold an RVA into the image there, the memory a pointer far
+    // above the image's RVAs). A slot the run only half covers counts with the bytes it has.
+    const std::uint32_t step = sizeof(void*);
+    const std::uint32_t first = s & ~(step - 1);
+    const std::uint32_t last = (e + step - 1) & ~(step - 1);
+    bool all = first < last;
+    for (std::uint32_t slot = first; all && slot < last && slot + step <= kPage; slot += step) {
+        if (std::memcmp(mem + slot, file + slot, step) == 0) continue;  // untouched here
+        std::uintptr_t v, fv;
         std::memcpy(&v, mem + slot, sizeof(v));
-        if (leads_to_allowed(v)) return true;
+        if (leads_to_allowed(v)) continue;
+        std::memcpy(&fv, file + slot, sizeof(fv));
+        modules::Record rec;
+        all = fv >= 0x1000 && fv < (modules::record_at(base, &rec) ? rec.size : 0) && v >= 0x10000 && v != fv;
     }
+    if (all) return true;
     if (e - s > 24) return false;  // longer than any hook: code laid in, a body rewritten
     for (std::uint32_t back = 0; back <= 8 && back <= s; ++back)
         if (honest_jump(mem, s - back, e, page)) return true;
@@ -333,7 +347,8 @@ struct Finding {
 };
 
 // The first dishonest run of changed bytes in the page, if any.
-bool foreign_change(const unsigned char* mem, const unsigned char* file, std::uintptr_t page, Finding* out) {
+bool foreign_change(const unsigned char* mem, const unsigned char* file, std::uintptr_t page, std::uintptr_t base,
+                    Finding* out) {
     std::uint32_t i = 0;
     while (i < kPage) {
         if (mem[i] == file[i]) {
@@ -344,7 +359,7 @@ bool foreign_change(const unsigned char* mem, const unsigned char* file, std::ui
         // Runs a few equal bytes apart are one change (a jump whose displacement keeps a byte).
         for (std::uint32_t j = e; j < kPage && j < e + 8; ++j)
             if (mem[j] != file[j]) e = j + 1;
-        if (!honest_run(mem, i, e, page)) {
+        if (!honest_run(mem, file, i, e, page, base)) {
             out->at = i;
             out->len = e - i;
             return true;
@@ -486,7 +501,7 @@ void sweep() {
             continue;
         }
         Finding found;
-        if (!foreign_change(mem.data(), file.data(), page, &found)) {
+        if (!foreign_change(mem.data(), file.data(), page, r.base, &found)) {
             j[key] = h;
             continue;
         }
@@ -495,7 +510,16 @@ void sweep() {
         // at its base are no patch of it.
         Sleep(20);
         if (!still_mapped(r) || !read_self(page, mem.data(), kPage)) continue;
-        if (!foreign_change(mem.data(), file.data(), page, &found)) continue;
+        if (!foreign_change(mem.data(), file.data(), page, r.base, &found)) continue;
+        if (config::kTestBuild) {
+            // Which bytes and at which RVA: the report has them, the launcher log is what a failed
+            // e2e run shows.
+            std::fprintf(stderr, "[Mebet] integrity: %s+0x%x mem %s file %s\n",
+                         to_utf8(win::file_name_of(r.path)).c_str(), static_cast<unsigned>(rva + found.at),
+                         hex_bytes(mem.data() + found.at, found.len < 32 ? found.len : 32).c_str(),
+                         hex_bytes(file.data() + found.at, found.len < 32 ? found.len : 32).c_str());
+            std::fflush(stderr);
+        }
         close_patched(r, rva, found, mem.data(), file.data());
         j[key] = fnv(mem.data(), kPage);  // report mode: once per change
         if (config::closes(config::Module::image_integrity)) return;

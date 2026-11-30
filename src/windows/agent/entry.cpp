@@ -154,9 +154,15 @@ void jvm_signal(config::Module m, config::Reason r, const std::string& detail, r
 
 }  // namespace
 
-MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot) {
+MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     static std::atomic<bool> entered{false};
-    if (!boot || boot->size < sizeof(BootInfo) || boot->version != kBootInfoVersion || entered.exchange(true)) return 200;
+    if (!boot_arg || boot_arg->size < sizeof(BootInfo) || boot_arg->version != kBootInfoVersion || entered.exchange(true))
+        return 200;
+    // A copy of its own: a stack frame broken below (a JLI call with another number of argument bytes
+    // on a 32-bit build) then loses only the copy's address, not the wrapper's block.
+    static BootInfo boot_copy;
+    boot_copy = *boot_arg;
+    const BootInfo* boot = &boot_copy;
     guard::init(boot);
     // Pinned: FreeLibrary on the agent (a mod calling it through the Foreign Function API, say)
     // no longer unloads the guard and leaves the hooks jumping into freed memory.
