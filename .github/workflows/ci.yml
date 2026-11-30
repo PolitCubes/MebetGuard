@@ -191,7 +191,8 @@ jobs:
         ["foreign_exec_alloc", "foreign_exec_protect", "ex_exec_alloc", "stale_unmap_exec", "limited_handle_exec",
          "image_page_protect", "foreign_exec_moving", "image_patch_outside", "jit_thread_start",
          "jit_register_natives", "bridge_exec_alloc", "second_ntdll", "writable_image_section",
-         "jvmti_env_from_java", "jvmti_env_original", "jvmti_redefine_class", "jvmti_jni_table"]
+         "jvmti_env_from_java", "jvmti_env_original", "jvmti_redefine_class", "jvmti_jni_table",
+         "hook_page_protect"]
 
   e2e-win-outside:
     needs: build-windows-binaries

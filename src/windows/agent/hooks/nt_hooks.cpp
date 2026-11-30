@@ -6,6 +6,7 @@
 
 #include <detours.h>
 
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -15,6 +16,8 @@
 #include "core/watchdog.hpp"
 #include "hooks/exec_guard.hpp"
 #include "hooks/load_gate.hpp"
+#include "json_writer.hpp"
+#include "report/cards.hpp"
 #include "strings.hpp"
 
 // The CRT's index of this module's implicit TLS block (tlssup).
@@ -322,6 +325,40 @@ NTSTATUS NTAPI hook_NtAllocateVirtualMemoryEx(HANDLE process, PVOID* base, PSIZE
 
 // ---------------------------------------------------------------------------------------
 // 5. NtProtectVirtualMemory — fast path: the new protection is not executable.
+
+// A protection change on a page that holds one of the guard's own patches (its ntdll hooks): any new
+// protection — a page made only writable is where the original bytes go back in, before it is made
+// executable again. Allowed code passes: antivirus hook engines that are allowed patch neighbouring
+// stubs on the same pages. Code that is not, Java through FFM and its bridges included, does not.
+bool on_hook_page(std::uintptr_t addr, std::size_t size) {
+    const std::uintptr_t page = 0x1000;
+    const std::uintptr_t b = addr & ~(page - 1), e = (addr + (size ? size : 1) + page - 1) & ~(page - 1);
+    return hooks::in_own_patch_pages(b, e);
+}
+
+bool refuse_hook_page_protect(std::uintptr_t addr, std::size_t size, ULONG protect) {
+    const execguard::Requester req = execguard::find_requester();
+    if (req.allowed && !req.from_jvm_code) return false;
+    report::Event ev;
+    ev.type = "close.hook_page_protect";
+    ev.level = report::Level::error;
+    ev.title = "Closed: protection change on a page of the guard's hooks";
+    char p[16];
+    std::snprintf(p, sizeof(p), "0x%lX", static_cast<unsigned long>(protect));
+    JsonWriter w;
+    w.begin_object();
+    w.field("address", cards::address_hex(addr));
+    w.field("size", static_cast<std::uint64_t>(size));
+    w.field("protect", p);
+    w.key("requester").raw(cards::address_json(req.address));
+    if (req.from_jvm_code) w.field("requester_kind", req.via_bridge ? "jvm_generated_code_via_bridge" : "jvm_generated_code");
+    w.end_object();
+    ev.extra_json = w.take();
+    ev.fingerprint = {ev.type};
+    guard::signal(config::Module::hook_self_check, config::Reason::hook_tampered, std::wstring(), std::move(ev));
+    return config::closes(config::Module::hook_self_check);
+}
+
 NTSTATUS NTAPI hook_NtProtectVirtualMemory(HANDLE process, PVOID* base, PSIZE_T size, ULONG protect, PULONG old) {
     if (is_token(base, 4)) return canary(4);
     if (!tls_ready()) {
@@ -329,6 +366,11 @@ NTSTATUS NTAPI hook_NtProtectVirtualMemory(HANDLE process, PVOID* base, PSIZE_T 
         return real_NtProtectVirtualMemory(process, base, size, protect, old);
     }
     watchdog::check_from_hook();
+    if (base && *base && size && !guard::shutting_down() && config::enabled(config::Module::hook_self_check) &&
+        on_hook_page(reinterpret_cast<std::uintptr_t>(*base), *size) && execguard::is_current_process(process) &&
+        refuse_hook_page_protect(reinterpret_cast<std::uintptr_t>(*base), *size, protect)) {
+        return kAccessDenied;
+    }
     if (!execguard::executable(protect) || guard::shutting_down() || !base || !size ||
         !execguard::is_current_process(process)) {
         return real_NtProtectVirtualMemory(process, base, size, protect, old);
@@ -635,6 +677,15 @@ bool in_own_patch(std::uintptr_t begin, std::uintptr_t end) {
     for (int i = 0; i < kHookCount; ++i) {
         const auto e = reinterpret_cast<std::uintptr_t>(g_targets[i].entry);
         if (e && begin >= e && end <= e + sizeof(g_targets[i].expected)) return true;
+    }
+    return false;
+}
+
+bool in_own_patch_pages(std::uintptr_t begin, std::uintptr_t end) {
+    if (!(g_installed)) return false;
+    for (int i = 0; i < kHookCount; ++i) {
+        const auto e = reinterpret_cast<std::uintptr_t>(g_targets[i].entry);
+        if (e && (g_installed & (1u << i)) && e < end && e + sizeof(g_targets[i].expected) > begin) return true;
     }
     return false;
 }

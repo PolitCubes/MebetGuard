@@ -1471,6 +1471,12 @@ SCENARIOS = [
         guard="close:foreign_code", marker="TARGET did ffm-quick-alloc2",
         title="FFM: VirtualAlloc2(RWX) (NtAllocateVirtualMemoryEx) + шелл-код, выход до обхода",
         build=lambda ctx, native, jar: dict(action="ffm-quick-alloc2")),
+    # A page of the guard's ntdll hooks made writable from Java: the first step of putting the original
+    # bytes back. Refused (any new protection there, from code that is not allowed).
+    _sc(id="hook_page_protect", kind="attack", module="hook_self_check", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:hook_tampered", marker="TARGET did ffm-quick-hook-page",
+        title="FFM: страница ntdll с хуками стража сделана записываемой (PAGE_READWRITE)",
+        build=lambda ctx, native, jar: dict(action="ffm-quick-hook-page")),
     # A JVMTI environment from Java (FFM): with it any loaded class is rewritten in memory. GetEnv gives
     # none — through the JavaVM's table or the original one found in jvm.dll (its code is hooked too).
     # The layers behind it, with GetEnv let through as by one who got past it (test builds only): a
