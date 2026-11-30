@@ -7,7 +7,8 @@
  *
  *   mebet_injector remote-thread <pid> <dll>   VirtualAllocEx + WriteProcessMemory + CreateRemoteThread(LoadLibraryW)
  *   mebet_injector hijack <pid> <dll>          a sleeping thread's context redirected to LoadLibraryExW
- *   mebet_injector apc <pid> <dll>             QueueUserAPC(LoadLibraryExW) to the first thread (classic APC)
+ *   mebet_injector apc <pid> <dll> [tid]       QueueUserAPC(LoadLibraryW) to one thread (classic APC):
+ *                                              the given one, else the first that takes it
  *   mebet_injector apc-all <pid> <dll>         the same, to every thread
  *   mebet_injector apc-special <pid> <dll>     NtQueueApcThreadEx(SEM_SPECIAL_USER_APC) — runs at any wait
  *   mebet_injector apc-special-all <pid> <dll> the same, to every thread
@@ -453,6 +454,7 @@ typedef struct HijackCtx {
     HANDLE proc, section;
     BYTE *own, *remote, *remote_stack;
     SIZE_T block_off, path_off, flag_off, stack_size, result_off;
+    SIZE_T total; /* the view's size in the target: a pc inside [remote, remote + total) is ours */
     SIZE_T x0_off; /* arm64: the x0 the thread entered the block with, given back at the restore */
     int pass; /* which pass of hijack() is running: try_thread is looser once the early ones are done */
     BYTE *stack_base;  /* arm64: the call's own stack in the target, never freed (see hijack_setup) */
@@ -475,6 +477,7 @@ static int hijack_setup(HijackCtx *h, HANDLE proc, const wchar_t *dll) {
      * several pages are kept free under the entry point. */
     h->stack_size = 0x4000;
     const SIZE_T total = pages + h->stack_size;
+    h->total = total;
     NtCreateSectionFn create =
         (NtCreateSectionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateSection");
     NtMapViewOfSectionFn map =
@@ -645,7 +648,20 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
     while (*flag && GetTickCount() < end) Sleep(5);
     int reached = *flag == 0;
     SuspendThread(t);
-    if (!reached && h->stack_base) {
+    /* Not one instruction of the block run: the pc is exactly the entry that was written. The thread
+     * still stands in its wait with the written context pending (a 32-bit thread on WOW64, and an
+     * arm64 thread, keep it and take it when the wait ends) — it is not "in the loader" although its
+     * sp is on our stack already, and waiting for it is pointless: it may wake only when the game
+     * ends. On arm64 that wait marked it in flight; it then ran the block at the JVM's shutdown, the
+     * library loaded after "TARGET exit" and the game ended with 1 (CI). */
+    int pending = 0;
+    if (!reached) {
+        CONTEXT now;
+        memset(&now, 0, sizeof(now));
+        now.ContextFlags = CTX_FLAGS;
+        pending = GetThreadContext(t, &now) && (ULONG_PTR)CTX_PC(now) == (ULONG_PTR)(h->remote + h->block_off);
+    }
+    if (!reached && !pending && h->stack_base) {
         /* Its stack pointer still on our stack: the thread took the call and is inside the loader,
          * which is slow when the guard checks the library. Rewinding it there leaves the loader lock
          * held and unmapping the section takes its code away; waited for until the call comes back or
@@ -688,7 +704,17 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
         memset(&live, 0, sizeof(live));
         live.ContextFlags = CTX_SET_FLAGS;
         restored = GetThreadContext(t, &live) != 0;
-        if (restored) {
+        const ULONG_PTR live_pc = restored ? (ULONG_PTR)CTX_PC(live) : 0;
+        if (restored && (pending || (live_pc >= (ULONG_PTR)h->remote && live_pc < (ULONG_PTR)h->remote + h->total))) {
+            /* The written context is still there, waiting: a 32-bit thread on WOW64 keeps a context
+             * set while it stands in a wait and takes it when the wait ends — nothing was thrown
+             * away, and the thread has not run one instruction since it was found. The found file
+             * goes back whole. Left pointing into the section, such a thread woke at the JVM's
+             * shutdown into a view already unmapped, and the game died with 0xC0000005 after
+             * "TARGET exit" (x86, the admin injector that tried many threads). */
+            found.ContextFlags = CTX_SET_FLAGS;
+            restored = SetThreadContext(t, &found) != 0;
+        } else if (restored) {
             /* It stayed in its syscall and ran on past the found point: the found file would rewind
              * live work, so only rsp goes back — its own frame is still where it was, untouched. */
 #if defined(_M_X64) || defined(__x86_64__)
@@ -840,7 +866,9 @@ static void kick_alertable(HANDLE proc, DWORD tid) {
     CloseHandle(t);
 }
 
-static int apc(DWORD pid, const wchar_t *dll, int special, int all) {
+/* only_tid: queue to that thread alone (the game's alertable one, which the game names itself);
+ * 0 for the first thread that takes it, or every thread with `all`. */
+static int apc(DWORD pid, const wchar_t *dll, int special, int all, DWORD only_tid) {
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE |
                                   PROCESS_SUSPEND_RESUME,
                               FALSE, pid);
@@ -861,6 +889,7 @@ static int apc(DWORD pid, const wchar_t *dll, int special, int all) {
     LONG last = 0;
     for (BOOL ok = Thread32First(snap, &te); ok && (all || !queued); ok = Thread32Next(snap, &te)) {
         if (te.th32OwnerProcessID != pid) continue;
+        if (only_tid && te.th32ThreadID != only_tid) continue;
         HANDLE t = OpenThread(THREAD_SET_CONTEXT, FALSE, te.th32ThreadID);
         if (!t) continue;
         const LONG st = special
@@ -1117,9 +1146,14 @@ static void run_everything_thunk(BYTE *b, size_t *n, ULONG_PTR load, DWORD rva, 
      * at the end (0 on such a thread). ebx holds the TEB all along, so it is never the slot. esi the
      * path and edi the slot, both callee-saved so no loader disturbs them.
      *
-     * A thread's argument is not in a register here: eip was set straight and [esp] is the address
-     * a `CreateRemoteThread` pressed in, so the args block sits at [esp+4] and the two pushes move
-     * it to [esp+12]. */
+     * Every call here is __stdcall: the arguments go on the stack and the callee takes them back off
+     * (LoadLibraryExW `ret 12`, Sleep and the export `ret 4`). Sleep's 300 once went in ecx, and
+     * Sleep then slept for whatever was on the stack — the return address, days — so the export
+     * never ran while the injector had the base and said "done".
+     *
+     * eip was set straight (no RtlUserThreadStart under it): [esp] is the `jmp $` at the block's end,
+     * [esp+4] the args block. There is nothing to return to, so the thread ends itself — ExitThread
+     * with the base as its exit code, which load_and_start reads when the slot is gone. */
     b[(*n)++] = 0x64; /* mov ebx, fs:[0x18] — the TEB */
     b[(*n)++] = 0x8B;
     b[(*n)++] = 0x1D;
@@ -1145,10 +1179,10 @@ static void run_everything_thunk(BYTE *b, size_t *n, ULONG_PTR load, DWORD rva, 
     b[(*n)++] = 0xD0;
     b[(*n)++] = 0x89; /* mov [edi], eax — the base */
     b[(*n)++] = 0x07;
-    b[(*n)++] = 0xB9; /* mov ecx, 300 */
+    b[(*n)++] = 0x68; /* push 300 — Sleep's argument, on the stack (its `ret 4` takes it) */
     memcpy(b + *n, &three_hundred, 4);
     *n += 4;
-    b[(*n)++] = 0xB8; /* mov eax, sleep; call eax */
+    b[(*n)++] = 0xB8; /* mov eax, sleep */
     const DWORD sleep32 = (DWORD)sleep_fn;
     memcpy(b + *n, &sleep32, 4);
     *n += 4;
@@ -1158,26 +1192,26 @@ static void run_everything_thunk(BYTE *b, size_t *n, ULONG_PTR load, DWORD rva, 
     b[(*n)++] = 0x07;
     b[(*n)++] = 0x85; /* test eax, eax */
     b[(*n)++] = 0xC0;
-    b[(*n)++] = 0x74; /* je */
+    b[(*n)++] = 0x74; /* je — nothing loaded, no export */
     const size_t skip32 = *n;
     b[(*n)++] = 0;
-    b[(*n)++] = 0x50; /* push eax — the export's argument */
+    b[(*n)++] = 0x50; /* push eax — the export's argument (its `ret 4` takes it) */
     b[(*n)++] = 0x05; /* add eax, rva */
     memcpy(b + *n, &rva, 4);
     *n += 4;
     b[(*n)++] = 0xFF; /* call eax */
     b[(*n)++] = 0xD0;
-    b[(*n)++] = 0x58; /* pop eax — the argument */
-    b[(*n)++] = 0x89; b[(*n)++] = 0x07; /* mov [edi], eax — the export result out */
     b[skip32] = (BYTE)(*n - skip32 - 1);
-    b[(*n)++] = 0x5F; /* pop edi */
-    b[(*n)++] = 0x5E; /* pop esi */
-    b[(*n)++] = 0x5B; /* pop ebx — the TEB */
-    b[(*n)++] = 0x64; /* mov fs:[0], ebx — the thread's own value back */
-    b[(*n)++] = 0x89;
-    b[(*n)++] = 0x1D;
-    b[(*n)++] = 0; b[(*n)++] = 0; b[(*n)++] = 0; b[(*n)++] = 0;
-    b[(*n)++] = 0xC3;
+    b[(*n)++] = 0xFF; /* push dword [edi] — the base, the thread's exit code */
+    b[(*n)++] = 0x37;
+    b[(*n)++] = 0xB8; /* mov eax, ExitThread ; call eax — never comes back */
+    const DWORD exit32 = (DWORD)(ULONG_PTR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ExitThread");
+    memcpy(b + *n, &exit32, 4);
+    *n += 4;
+    b[(*n)++] = 0xFF;
+    b[(*n)++] = 0xD0;
+    b[(*n)++] = 0xEB; /* jmp $ — where [esp] points (load_and_start); never reached */
+    b[(*n)++] = 0xFE;
 #else
     /* arm64, the thread's argument in x0 (the args block: [path, slot]). x19/x20 are callee-saved, so
      * the args block and the base survive both calls; lr is saved, so `ret` goes back to the thread's
@@ -1484,13 +1518,14 @@ int wmain(int argc, wchar_t **argv) {
         return 2;
     }
     const wchar_t *dll = argv[3];
+    const DWORD tid_arg = argc > 4 ? (DWORD)wcstoul(argv[4], NULL, 10) : 0; /* hijack-one, apc */
     if (wcscmp(argv[1], L"remote-thread") == 0) return remote_thread(pid, dll);
     if (wcscmp(argv[1], L"hijack") == 0) return hijack(pid, dll);
-    if (wcscmp(argv[1], L"hijack-one") == 0) return hijack_one(pid, dll, (DWORD)wcstoul(argv[4], NULL, 10));
-    if (wcscmp(argv[1], L"apc") == 0) return apc(pid, dll, 0, 0);
-    if (wcscmp(argv[1], L"apc-all") == 0) return apc(pid, dll, 0, 1);
-    if (wcscmp(argv[1], L"apc-special") == 0) return apc(pid, dll, 1, 0);
-    if (wcscmp(argv[1], L"apc-special-all") == 0) return apc(pid, dll, 1, 1);
+    if (wcscmp(argv[1], L"hijack-one") == 0) return hijack_one(pid, dll, tid_arg);
+    if (wcscmp(argv[1], L"apc") == 0) return apc(pid, dll, 0, 0, tid_arg);
+    if (wcscmp(argv[1], L"apc-all") == 0) return apc(pid, dll, 0, 1, 0);
+    if (wcscmp(argv[1], L"apc-special") == 0) return apc(pid, dll, 1, 0, 0);
+    if (wcscmp(argv[1], L"apc-special-all") == 0) return apc(pid, dll, 1, 1, 0);
     if (wcscmp(argv[1], L"exec-thread") == 0) return exec_thread(pid);
     if (wcscmp(argv[1], L"manual-map") == 0) return manual_map(pid, dll);
     if (wcscmp(argv[1], L"manual-run") == 0) return load_and_run(pid, dll);

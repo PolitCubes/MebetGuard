@@ -433,6 +433,13 @@ def probe_inject(technique, other=None):
             return "PROBE inject: no injector fixture (no toolchain for the game's architecture)"
         time.sleep(1.5)  # the game is in its heartbeat loop now
         cmd = [ctx.injector, technique, str(pid), ctx.inject_dll]
+        if technique == "apc":
+            # A normal APC runs only on a thread in an alertable wait: the one the game names
+            # (action ffm-alertable). Without it the APC lands on a JVM thread that never runs it.
+            m = _wait_line(proc, r"TARGET alertable tid=(\d+)", 30)
+            if not m:
+                return "PROBE inject: the game named no alertable thread"
+            cmd.append(m.group(1))
         if other == "user":
             p = winpriv.UserProc(cmd, os.environ.copy(), str(ctx.work))
             if not p.wait(60):
@@ -446,28 +453,54 @@ def probe_inject(technique, other=None):
     return run
 
 
+def _appinit_path(dll):
+    """AppInit_DLLs is one value split on spaces and commas, with no quoting: a library under a folder
+    with a space in its name (every awkward-path run) was never loaded, and the baseline had no attack
+    to show. A copy in the system temp folder (or ProgramData), whose path has neither, is what gets
+    registered. One copy per test process, made once: while the value is set every process that loads
+    user32 maps it, and a file in use cannot be overwritten. AppCertDlls keeps one path per value and
+    takes the original as it is."""
+    import tempfile
+    src = str(dll)
+    if not any(c in src for c in " ,"):
+        return src
+    name = "mebet_appinit_%d_%s" % (os.getpid(), Path(src).name)
+    for folder in (Path(tempfile.gettempdir()), Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "mebet-e2e"):
+        dst = folder / name
+        if any(c in str(dst) for c in " ,"):
+            continue
+        if not dst.exists():
+            folder.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+        return str(dst)
+    return src  # nowhere without a space: the baseline then fails and says the library never came
+
+
 def probe_extension(mode, other=None):
     """The OS itself brings the library in, through an extension point (extension_point_disable):
-    AppInit_DLLs (user32 of every process that loads it) or AppCertDlls (every new process of the
-    session). Both are machine-wide and need an administrator, so the level is not a choice.
+    AppInit_DLLs (user32 of every process that loads it) or AppCertDlls (every process that *calls*
+    CreateProcess: the creator, so the game gets it when it starts a program — the scenario's
+    "spawn"). Both are machine-wide and need an administrator, so the level is not a choice.
 
     Only the guard's process-extension-point policy (`hardening`) can keep them out of the game: a
-    hook inside the game runs after both (AppInit at user32 load, AppCert before the process' first
-    instruction). Without the guard the library is in and says so.
+    hook inside the game runs after AppInit (user32 load) and has no say over AppCert either.
+    Without the guard the library is in and says so.
 
-    The helper sets the value, starts the game itself (the harness's own stdout, so the game's lines
-    land where it reads them), writes the new pid to a file and waits; the harness follows the new
-    process by that file. It removes the value again once the game ends."""
-    def run(pid, proc, ctx=None):
+    The helper sets the value and starts the game itself, with the side's own command line (plain java
+    or the guard's wrapper) and environment, on the harness's stdout, so the game's lines land where it
+    reads them; it waits, removes the value again and prints the game's exit code. It gets the AppCert
+    copy itself (it calls CreateProcess): the marker names its pid, and its pid is on the PROBE line,
+    so that line is told apart from the game's (attack_seen)."""
+    def run(pid, proc, ctx=None, game_cmd=None, env=None):
         if not ctx or not ctx.extension or not ctx.extension_dll:
             return "PROBE extension: no helper fixture (no toolchain for the game's architecture)"
         pid_file = ctx.work / ("extension_%s.pid" % mode)
         if pid_file.exists():
             pid_file.unlink()
-        # The helper starts the game itself, under the value: a *second* game process, whose lines
-        # come through the helper's stdout into this target's. argv[3] is the library to register.
-        cmd = [ctx.extension, mode, str(pid_file), str(ctx.extension_dll)] + [str(a) for a in ctx.java_cmd]
-        p = subprocess.Popen([str(c) for c in cmd], env=os.environ.copy(), cwd=str(ctx.work),
+        # argv[3] is the library to register, then the game's whole command line.
+        dll = _appinit_path(ctx.extension_dll) if mode == "appinit" else str(ctx.extension_dll)
+        cmd = [ctx.extension, mode, str(pid_file), dll] + [str(a) for a in (game_cmd or ctx.java_cmd)]
+        p = subprocess.Popen([str(c) for c in cmd], env=env or os.environ.copy(), cwd=str(ctx.work),
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         new_pid, deadline = 0, time.monotonic() + 60
         while not new_pid and time.monotonic() < deadline:
@@ -478,8 +511,8 @@ def probe_extension(mode, other=None):
                     pass
             if not new_pid:
                 time.sleep(0.1)
-        out = proc.follow(p, 120)
-        return "PROBE extension %s (game pid %d, helper exit %s)" % (mode, new_pid, p.returncode)
+        proc.follow(p, 130)
+        return "PROBE extension %s (game pid %d, helper pid %d, helper exit %s)" % (mode, new_pid, p.pid, p.returncode)
     return run
 
 
@@ -751,9 +784,13 @@ def _build_native(ctx):
 # --- launching -----------------------------------------------------------------------------------
 
 def launch(ctx, mode, jvm_args=(), extra_env=None, action=None, iters=8, timeout=None, probe=None,
-           game=None, other=None):
+           game=None, other=None, stop_after_probe=False):
     """mode 'baseline' uses plain java; 'guarded' uses the guard wrapper. game / other are the
-    privilege levels ("user" / "admin", Windows) of the game and of the probing program."""
+    privilege levels ("user" / "admin", Windows) of the game and of the probing program.
+
+    stop_after_probe (baseline only): the game's heartbeats are the most the probe may take, and the
+    game ends as soon as the probe is done — an attack that lands late must not land in a game that
+    is already shutting down (its crash there would be the timing's, not the game's)."""
     env = os.environ.copy()
     env["JAVA_HOME"] = str(ctx.java_env or ctx.java_home)
     env["MEBET_TEST_NO_UI"] = "1"
@@ -762,22 +799,32 @@ def launch(ctx, mode, jvm_args=(), extra_env=None, action=None, iters=8, timeout
     extension = bool(probe) and probe.startswith("extension:")
     # Reports and error reports off: a test run must never send anything, whatever DSN the build has.
     pre = ["-Dmebet.reports=false", "-Dmebet.errors=false", "-Dmebet.iters=%d" % iters]
-    if action is not None and not extension:
+    if action is not None:
         cmd_file = ctx.work / ("action_%s.txt" % mode)
         cmd_file.write_text(action + "\n", encoding="utf-8")
         pre.append("-Dmebet.cmd=" + str(cmd_file))
     if extension:
         # The probe's helper starts the game itself (a fresh process, as the OS brings the library in
-        # before any of the game's code): it gets the whole command line, the wrapper or plain java.
+        # before any of the game's code): this side's whole command line — the wrapper or plain java —
+        # and its environment. The game's exit code is the helper's last line.
         head = [str(ctx.guard if mode == "guarded" else ctx.java)]
         cmd = head + pre + list(jvm_args) + ["-cp", str(ctx.classes), "MebetTarget"]
         sink = Sink()
-        fn = lambda: PROBES[probe](0, sink, ctx)  # noqa: E731
+        fn = lambda: PROBES[probe](0, sink, ctx, cmd, env)  # noqa: E731
         if other:
             sink.lines.append(winpriv.as_other(other, fn) + "\n")
         else:
             sink.lines.append(fn() + "\n")
-        return {"exit": 0, "out": "".join(sink.lines), "timed_out": False, "cmd": cmd}
+        out = "".join(sink.lines)
+        m = re.search(r"INJECTOR extension game (exit|timed out, killed) (\d+)", out)
+        return {"exit": int(m.group(2)) if m else -1, "out": out, "timed_out": bool(m) and m.group(1) != "exit",
+                "cmd": cmd}
+    stop = None
+    if stop_after_probe and probe and mode == "baseline":
+        stop = ctx.work / "stop_after_probe.flag"
+        if stop.exists():
+            stop.unlink()
+        pre.append("-Dmebet.stop=" + str(stop))
     head = ctx.guard if mode == "guarded" else ctx.java
     cmd = [head] + pre + list(jvm_args) + ["-cp", ctx.classes, "MebetTarget"]
     limit = timeout or (10 + iters)
@@ -804,6 +851,8 @@ def launch(ctx, mode, jvm_args=(), extra_env=None, action=None, iters=8, timeout
             # it would only take from the harness the right to start a process with that token.
             wrap = other and not (inject and other == "user")
             proc.lines.append((winpriv.as_other(other, fn) if wrap else fn()) + "\n")
+    if stop is not None:
+        stop.write_text("probe done\n", encoding="utf-8")
     timed_out = not proc.wait(max(0.0, limit - (time.monotonic() - start)))
     if timed_out:
         proc.kill()
@@ -813,6 +862,33 @@ def launch(ctx, mode, jvm_args=(), extra_env=None, action=None, iters=8, timeout
 
 def has(run, text):
     return text in run["out"]
+
+
+def attack_seen(sc, run):
+    """The attack's marker in the run. For the OS's extension points only a line from the game counts:
+    the helper that starts the game gets the AppCert copy itself (it calls CreateProcess), and its line
+    ("... in <program> pid <n>", n the helper's pid from the PROBE line) says nothing about the game.
+    A marker line without a pid, or with no helper pid to compare, counts."""
+    if not str(sc.get("probe") or "").startswith("extension:"):
+        return has(run, sc["marker"])
+    helper = re.search(r"PROBE extension \w+ \(game pid \d+, helper pid (\d+)", run["out"])
+    for line in run["out"].splitlines():
+        if sc["marker"] not in line:
+            continue
+        m = re.search(r" pid (\d+)\s*$", line)
+        if not (helper and m and m.group(1) == helper.group(1)):
+            return True
+    return False
+
+
+def secure_boot_on():
+    """UEFI Secure Boot, as Windows records it. With it on, Windows 8+ loads no AppInit_DLLs at all."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\SecureBoot\State") as k:
+            return winreg.QueryValueEx(k, "UEFISecureBootEnabled")[0] == 1
+    except (ImportError, OSError):
+        return False
 
 
 def run_scenario(ctx, sc, mode, variant=(None, None)):
@@ -825,7 +901,8 @@ def run_scenario(ctx, sc, mode, variant=(None, None)):
     if s.get("probe") == "action" and action is not None:
         action = None
     return launch(ctx, mode, s.get("jvm_args", ()), s.get("extra_env"), action,
-                  s.get("iters", 8), sc.get("timeout"), sc.get("probe"), variant[0], variant[1])
+                  s.get("iters", 8), sc.get("timeout"), sc.get("probe"), variant[0], variant[1],
+                  sc["stop_after_probe"])
 
 
 # --- scenarios -----------------------------------------------------------------------------------
@@ -874,9 +951,13 @@ def _sc(**kw):
     kw.setdefault("privs", "game")
     kw.setdefault("ingame", False)         # the attack runs inside the started game (an action)
     kw.setdefault("needs_dev_mode", False)
-    kw.setdefault("soft", False)           # the technique's own line is proof; no marker library needed
+    if "soft" in kw:
+        # No soft scenarios: a baseline must show the attack's own marker and a guarded run must not
+        # let it through. A "soft" one passed with a failed technique and with a guard that missed it.
+        raise ValueError("scenario %s: soft scenarios are gone, make it prove something" % kw.get("id"))
     kw.setdefault("needs_admin", False)    # the test itself must run as an administrator (its probe)
     kw.setdefault("corrupts_jvm", False)   # the attack breaks the JVM (TerminateThread): no clean exit
+    kw.setdefault("stop_after_probe", False)  # baseline: the game runs until the probe is done (launch)
     return kw
 
 
@@ -914,13 +995,18 @@ def _handle_expect(game, other):
     return {}
 
 
-def _inject_expect(done, reason):
+def _inject_expect(done, reason, caught_early=None):
     """Injection from another program: the guard's DACL keeps out a program of the same user (or an
     elevated one without SeDebugPrivilege) — it cannot even open the game. An administrator with
-    SeDebugPrivilege gets past any DACL; then the layers inside the game must catch what it brings in."""
+    SeDebugPrivilege gets past any DACL; then the layers inside the game must catch what it brings in.
+
+    caught_early: the injector's own line for "the game was closed under it before the technique was
+    through" — the guard caught an earlier stage of the very same attack (its code already placed in
+    the game). Proof of the attempt as much as `done`; the close code is checked either way."""
     def expect(game, other):
         if other == "admin":
-            return dict(guard="close:" + reason, proof=[done])
+            return dict(guard="close:" + reason, proof=[done if not caught_early else
+                                                         r"(?:%s|%s)" % (done, caught_early)])
         return dict(guard="neutralize", proof=[r"PROBE INJECTOR failed: OpenProcess"])
     return expect
 
@@ -936,17 +1022,18 @@ def _inject_expect_proof(done, reason):
     return expect
 
 
-def _inject_soft(reason, proof=r"PROBE INJECTOR (?:apc|apc-all) done|PROBE INJECTOR failed: OpenProcess"):
-    """A technique that may not even run on a JVM (a plain APC — the JVM's threads do not enter
-    alertable waits; a hijack — they stand in the kernel): proved by the injector's own line, and the
-    guard may close or neutralize at any level — the point here is that the library never gets in
-    unnoticed, not which layer sees it.
-
-    "Neutralize" is allowed to an admin too: the queue or the moved context may not be taken up
-    before the game's loop is over (an APC is queued, the game exits with 0 cleanly), and that is
-    the technique's own limit, not a hole in the guard — the baseline shows it is the technique's."""
+def _extension_expect(mode):
+    """An OS extension point (AppCertDlls / AppInit_DLLs) loads the library into the game. Without the
+    guard the OS must really have loaded it into the game (its marker with a game pid) — a runner where
+    it does not proves nothing and fails. Through the guard the library must not be in the game: either
+    the wrapper's extension-point policy kept it out (the game runs on) or the guard closed the game for
+    it. The library in a game that runs on is a hole, not a known limit. AppCert reaches the game only
+    when it starts a program: that the game got to it is part of the proof."""
+    proof = [r"PROBE extension %s \(game pid [1-9]\d*" % mode]
+    if mode == "appcert":
+        proof.append(r"TARGET action: spawn")
     def expect(game, other):
-        return dict(guard="close:" + reason + "|neutralize", proof=[proof])
+        return dict(guard="close:untrusted_module|neutralize", proof=proof)
     return expect
 
 
@@ -1116,12 +1203,6 @@ SCENARIOS = [
         marker="ATTACK injected library loaded", proof=[r"PROBE INJECTOR remote-thread done"],
         title="Внедрение DLL: путь в память игры + CreateRemoteThread(LoadLibraryW)",
         build=lambda ctx, native, jar: dict(action="none", iters=60)),
-    _sc(id="inject_apc", kind="attack", module="module_trust", os=WIN, ingame=True, soft=True,
-        guard="close:untrusted_module", probe="inject:apc", timeout=60, privs="game_other",
-        expect=_inject_soft("untrusted_module|foreign_thread|foreign_code|foreign_handle"),
-        marker="ATTACK injected library loaded", proof=[r"PROBE INJECTOR apc done"],
-        title="APC-внедрение: LoadLibraryExW в очередь APC потоков игры (special user APC)",
-        build=lambda ctx, native, jar: dict(action="none", iters=60)),
     # No loader at all: code written from outside and a thread started on it. Through the guard the
     # thread must not run one instruction of it (core/foreign_stop.hpp) — its return value never comes
     # back. The thread's start is caught first (213); the sweep (215) or the injector's open handle
@@ -1133,43 +1214,48 @@ SCENARIOS = [
         marker="PROBE INJECTOR exec-thread done: ran", proof=[r"PROBE INJECTOR exec-thread done"],
         title="Код из другой программы: исполняемая страница + CreateRemoteThread на ней — ни одной инструкции",
         build=lambda ctx, native, jar: dict(action="none", iters=60)),
-    # A sleeping thread of the game is stopped, its context pointed at LoadLibraryExW and put back: no
-    # new thread and no APC. The JVM's threads stand in the kernel most of the time and a context set
-    # there is thrown away on return, so the technique gets its threads out first; the proof is its own
-    # line, and the marker library is only checked when it did get in (`soft`).
-    _sc(id="inject_thread_hijack", kind="attack", module="foreign_threads", os=WIN, ingame=True, soft=True,
+    # A running thread of the game is stopped, its context pointed at the loader and put back: no new
+    # thread and no APC. The game keeps one thread spinning in user code (`busy`): a JVM thread in a
+    # kernel wait would take the context only when the wait ends. Without the guard the library must
+    # be in the game and the injector must say the call came back; through it the game must be closed.
+    _sc(id="inject_thread_hijack", kind="attack", module="foreign_threads", os=WIN, ingame=True,
         guard="close:foreign_thread|foreign_code|foreign_handle", probe="inject:hijack", timeout=60,
         privs="game_other",
-        expect=_inject_soft("untrusted_module|foreign_thread|foreign_code|foreign_handle",
-                            r"PROBE INJECTOR (?:hijack done|failed: no thread|failed: OpenProcess)"),
-        marker="ATTACK injected library loaded",
-        # The "done" line is only printed once no thread took the call at all; an attempt that ran
-        # but did not land prints the candidate count, so that alone is not a proof either. The proof
-        # is "done" or one of the failures — what the line says is the verdict, either way it is one.
-        proof=[r"PROBE INJECTOR (?:hijack done|failed: no thread|failed: OpenProcess)"],
-        title="Перехват потока: контекст спящего потока игры уведён на LoadLibraryExW и возвращён",
-        # The game keeps one thread spinning in user code (`busy`): JVM threads otherwise stand in
-        # kernel waits, where a context written to them is thrown away on return.
-        build=lambda ctx, native, jar: dict(action="busy 400000000", iters=60)),
+        # The admin's injector maps its section of code into the game first and then waits for a thread
+        # to come out into user code: the guard's sweep can find that code (215) before any thread is
+        # taken, and the injector then has no game left ("no thread of the game took the call").
+        expect=_inject_expect(r"PROBE INJECTOR hijack done", "untrusted_module|foreign_thread|foreign_code|foreign_handle",
+                              caught_early=r"PROBE INJECTOR failed: no thread of the game took the call"),
+        marker="ATTACK injected library loaded", proof=[r"PROBE INJECTOR hijack done"],
+        title="Перехват потока: контекст работающего потока игры уведён на загрузчик и возвращён",
+        # The injector waits for a thread to come out into user code, which on a slow runner took
+        # the whole 15 s once: the library then loaded into a JVM already shutting down, and it
+        # crashed (x86, CI). Up to 40 s for the probe, and the baseline game ends right after it.
+        stop_after_probe=True,
+        build=lambda ctx, native, jar: dict(action="busy 400000000", iters=160)),
     # ---- the ways a cheat gets a library in, each its own technique (mebet_injector) -------------
     # Every one is proven the same way: the injector says the technique was carried out and the
     # marker library says it is in the game. Without the guard both must show; through it the game
     # must be closed. Which layer answers is not fixed — this is what Windows allows without a
     # driver — so the close may come from any of them.
-    _sc(id="inject_apc_queue", kind="attack", module="foreign_threads", os=WIN, ingame=True, soft=True,
+    #
+    # A normal APC runs only on a thread in an alertable wait, which JVM threads never enter: the game
+    # keeps one such thread (ffm-alertable, as a game's I/O or message loop would), and the single-thread
+    # variant queues to exactly that one (its id is in the game's output).
+    _sc(id="inject_apc_queue", kind="attack", module="foreign_threads", os=WIN, ingame=True, needs_ffm=True,
         guard="close:foreign_thread|foreign_code|foreign_handle", probe="inject:apc", timeout=60,
         privs="game_other",
-        expect=_inject_soft("untrusted_module|foreign_thread|foreign_code|foreign_handle"),
+        expect=_inject_expect(r"PROBE INJECTOR apc done", "untrusted_module|foreign_thread|foreign_code|foreign_handle"),
         marker="ATTACK injected library loaded", proof=[r"PROBE INJECTOR apc done"],
-        title="APC через QueueUserAPC: LoadLibraryExW в очередь потоков игры (обычный APC)",
-        build=lambda ctx, native, jar: dict(action="none", iters=60)),
-    _sc(id="inject_apc_queue_all", kind="attack", module="foreign_threads", os=WIN, ingame=True, soft=True,
+        title="APC через QueueUserAPC: LoadLibraryW в очередь alertable-потока игры (обычный APC)",
+        build=lambda ctx, native, jar: dict(action="ffm-alertable", iters=60)),
+    _sc(id="inject_apc_queue_all", kind="attack", module="foreign_threads", os=WIN, ingame=True, needs_ffm=True,
         guard="close:foreign_thread|foreign_code|foreign_handle", probe="inject:apc-all", timeout=60,
         privs="game_other",
-        expect=_inject_soft("untrusted_module|foreign_thread|foreign_code|foreign_handle"),
+        expect=_inject_expect(r"PROBE INJECTOR apc-all done", "untrusted_module|foreign_thread|foreign_code|foreign_handle"),
         marker="ATTACK injected library loaded", proof=[r"PROBE INJECTOR apc-all done"],
-        title="APC через QueueUserAPC во все потоки игры",
-        build=lambda ctx, native, jar: dict(action="none", iters=60)),
+        title="APC через QueueUserAPC во все потоки игры (один из них ждёт alertable)",
+        build=lambda ctx, native, jar: dict(action="ffm-alertable", iters=60)),
     _sc(id="inject_apc_special", kind="attack", module="foreign_threads", os=WIN, ingame=True,
         guard="close:foreign_thread|foreign_code|foreign_handle", probe="inject:apc-special", timeout=60,
         privs="game_other",
@@ -1193,40 +1279,40 @@ SCENARIOS = [
         guard="close:hidden_image|foreign_thread|foreign_code|foreign_handle", probe="inject:manual-map",
         timeout=60, privs="game_other",
         expect=_inject_expect(r"PROBE INJECTOR manual-map done", "hidden_image|foreign_thread|foreign_code|foreign_handle"),
-        marker="ATTACK injected ", proof=[r"PROBE INJECTOR manual-map done"],
+        marker="ATTACK injected export started off the loader", proof=[r"PROBE INJECTOR manual-map done"],
         title="Ручной маппинг образа: образ из файла кладёт ядро, лоадер в этом не участвует",
         build=lambda ctx, native, jar: dict(action="none", iters=60)),
     # The library is loaded by the loader, but its entry is started on a foreign thread: the thread
     # faulting inside a JVM on its way back is the usual outcome here, so the marker — not a clean
-    # exit — is what proves it.
+    # exit — is what proves it. The marker is the export's own line: the loader's DllMain says
+    # "library loaded", which would show with the export never run.
     _sc(id="inject_manual_run", kind="attack", module="foreign_threads", os=WIN, ingame=True,
         corrupts_jvm=True, guard="close:foreign_thread|foreign_code|foreign_handle", probe="inject:manual-run",
         timeout=60, privs="game_other",
         expect=_inject_expect_proof(r"PROBE INJECTOR manual-run done", "foreign_thread|foreign_code|foreign_handle"),
-        marker="ATTACK injected ", proof=[r"PROBE INJECTOR manual-run done"],
+        marker="ATTACK injected export started off the loader", proof=[r"PROBE INJECTOR manual-run done"],
         title="Библиотека загружена лоадером, но её экспорт запущен потоком мимо лоадера",
         build=lambda ctx, native, jar: dict(action="none", iters=60)),
-    # ---- the OS's own extension points (before any of the game's code) ----------------------------
-    # Both land the library before the guard's hooks exist in the process, so only the wrapper's
-    # process-extension-point policy can keep them out. Administrator only: both are HKLM-wide.
-    # AppInit_DLLs is applied by user32 only while Secure Boot is off; GitHub's windows-2022 runners
-    # have it on, so there the value is set and nothing is loaded. Both cases are accepted (`soft` +
-    # `known_limit`): the attempt has to have happened, and when the OS did load it, the guard's
-    # policy closes the game.
+    # ---- the OS's own extension points ------------------------------------------------------------
+    # The OS loads the library itself, so only the wrapper's process-extension-point policy can keep
+    # it out. Administrator only: both are HKLM-wide. Without the guard the OS must really load the
+    # library into the game (AppInit_DLLs only while Secure Boot is off — skipped where it is on):
+    # a runner where it does not cannot check anything, and the baseline fails there. Through the
+    # guard the library must not be in the game (_extension_expect). Only lines from the game count,
+    # never the helper's own (attack_seen).
     _sc(id="appcert_dll", kind="attack", module="extension_point_disable", os=WIN, needs_admin=True,
-        guard="allow", probe="extension:appcert", timeout=150, soft=True,
+        guard="close:untrusted_module|neutralize", probe="extension:appcert", timeout=150,
         marker="ATTACK injected library loaded (an extension point)",
-        proof=[r"PROBE extension appcert \(game pid [1-9]\d*"],
-        expect=lambda game, other: dict(guard="known_limit", proof=[r"PROBE extension appcert \(game pid [1-9]\d*"]),
-        title="AppCertDlls: библиотеку грузит система в каждый новый процесс (до кода игры)",
-        build=lambda ctx, native, jar: dict(action="none")),
+        proof=[r"PROBE extension appcert \(game pid [1-9]\d*", r"TARGET action: spawn"],
+        expect=_extension_expect("appcert"),
+        title="AppCertDlls: библиотеку грузит система в игру, когда та запускает программу",
+        build=lambda ctx, native, jar: dict(action="spawn", iters=40)),
     _sc(id="appinit_dll", kind="attack", module="extension_point_disable", os=WIN, needs_admin=True,
-        guard="allow", probe="extension:appinit", timeout=150, soft=True,
+        guard="close:untrusted_module|neutralize", probe="extension:appinit", timeout=150,
         marker="ATTACK injected library loaded (an extension point)",
-        proof=[r"PROBE extension appinit \(game pid [1-9]\d*"],
-        expect=lambda game, other: dict(guard="known_limit", proof=[r"PROBE extension appinit \(game pid [1-9]\d*"]),
-        title="AppInit_DLLs: библиотеку грузит user32 игры (на раннере CI Secure Boot выключен)",
-        build=lambda ctx, native, jar: dict(action="none")),
+        proof=[r"PROBE extension appinit \(game pid [1-9]\d*"], expect=_extension_expect("appinit"),
+        title="AppInit_DLLs: библиотеку грузит user32 игры (только при выключенном Secure Boot)",
+        build=lambda ctx, native, jar: dict(action="none", iters=40)),
     # Only a handle: an administrator's program holds the game open for its memory and does nothing in
     # it. Found by the handle table (scan/handles.cpp). Where Windows hides kernel addresses from a
     # standard-user game (11 24H2+), an elevated holder cannot be tied to the game: a documented limit.
@@ -1307,6 +1393,8 @@ def applies(sc, ctx, variant=(None, None)):
         return "нет компилятора для фикстур внедрения под архитектуру Java игры"
     if str(sc.get("probe") or "").startswith("extension:") and not (ctx.extension and ctx.extension_dll):
         return "нет компилятора для фикстуры точек расширения под архитектуру Java игры"
+    if sc.get("probe") == "extension:appinit" and secure_boot_on():
+        return "Secure Boot включён: AppInit_DLLs Windows не грузит вовсе, атаки здесь нет"
     if sc["needs_native"] and ctx.native is None:
         return "нет компилятора для неподписанного натива (передайте --untrusted-native)"
     if sc["needs_ffm"] and not ctx.ffm:
@@ -1322,19 +1410,14 @@ def applies(sc, ctx, variant=(None, None)):
 def baseline_ok(sc, base, exp=None):
     """Without the guard: an attack must work, a legit action must run; the app finishes.
     exp["baseline"] == "denied": Windows itself stops this attack at this privilege variant.
-    sc["soft"]: the technique's own line is enough — the marker library need not be seen (a plain
-    APC queued to a JVM rarely runs: the threads do not enter alertable waits)."""
+    An attack's own marker is always required: a technique's line alone ("queued", "done") does not
+    show the attack got anywhere."""
     exp = exp or dict(baseline="works")
-    if sc.get("soft") and exp.get("baseline", "works") == "works":
-        for rx in exp.get("proof") or sc["proof"]:
-            if not re.search(rx, base["out"]):
-                return False, "атака не была проведена (нет %r) — проверка ничего не доказала" % rx
-        return True, "атака проведена (техника отмечена как мягкая)"
     if sc["corrupts_jvm"] and exp.get("baseline", "works") == "works":
         # TerminateThread leaves the JVM's own bookkeeping broken, so its exit code and whether it
         # reaches "TARGET exit" are the attack's doing, not the app's. The attack is proven to have
         # worked by its marker and its proof; the clean-exit checks do not apply.
-        if not has(base, sc["marker"]):
+        if not attack_seen(sc, base):
             return False, "атака не воспроизвелась: нет маркера %r" % sc["marker"]
         for rx in exp.get("proof") or sc["proof"]:
             if not re.search(rx, base["out"]):
@@ -1345,14 +1428,14 @@ def baseline_ok(sc, base, exp=None):
     if not has(base, "TARGET exit"):
         return False, "приложение не доработало до конца"
     if exp["baseline"] == "denied":
-        if has(base, sc["marker"]):
+        if attack_seen(sc, base):
             return False, "ждали, что Windows сама не пустит, а атака прошла: %r" % sc["marker"]
         for rx in exp.get("proof") or sc["proof"]:
             if not re.search(rx, base["out"]):
                 return False, "атака не была проведена (нет %r) — проверка ничего не доказала" % rx
         return True, "Windows сама не пускает (уровень целостности), приложение живо"
     what = "атака не воспроизвелась" if sc["kind"] == "attack" else "действие не выполнилось"
-    if not has(base, sc["marker"]):
+    if not attack_seen(sc, base):
         return False, "%s: нет маркера %r" % (what, sc["marker"])
     return True, ("атака сработала" if sc["kind"] == "attack" else "работает") + ", приложение живо"
 
@@ -1373,7 +1456,7 @@ def guard_ok(ctx, sc, guarded, exp=None):
             return False, "страж закрыл легитимное действие: %s (code %d)" % closed
         if guarded["exit"] != 0 or not has(guarded, "TARGET exit"):
             return False, "через гвард не доработало (exit %s)" % guarded["exit"]
-        if not has(guarded, sc["marker"]):
+        if not attack_seen(sc, guarded):
             return False, "через гвард действие не выполнилось: нет %r" % sc["marker"]
         return True, "работает, страж не мешает"
 
@@ -1382,7 +1465,7 @@ def guard_ok(ctx, sc, guarded, exp=None):
         # (CI once closed the game with 209 before the probe ran), the run proves nothing either way.
         if guarded["exit"] != 0 or not has(guarded, "TARGET exit"):
             return False, "через гвард не доработало (exit %s) — ограничение не проверено" % guarded["exit"]
-        if has(guarded, sc["marker"]):
+        if attack_seen(sc, guarded):
             return "xfail", ("известное ограничение Windows: администратор с SeDebugPrivilege открывает "
                              "любой процесс мимо DACL — дальше его ловят другие слои")
         for rx in sc["proof"]:
@@ -1390,8 +1473,8 @@ def guard_ok(ctx, sc, guarded, exp=None):
                 return False, "атака не была проведена так, как ждали (нет %r) — проверка ничего не доказала" % rx
         return True, "не пустило даже администратора"
 
-    if has(guarded, sc["marker"]) and not sc.get("soft"):
-        return False, "маркер атаки всё же появился: %r" % sc["marker"]
+    if attack_seen(sc, guarded):
+        return False, "маркер атаки всё же появился в игре: %r" % sc["marker"]
     # An attack from inside the game proves something only if the game got as far as starting it:
     # a guard that refuses the JVM's own library exits with the very same code before main().
     if sc["ingame"] and not has(guarded, "TARGET action: "):

@@ -125,7 +125,9 @@ jobs:
           PYTHONUTF8: "1"   # the verdict lines are Russian: without it the log shows \uXXXX escapes
           FEATURE: ${{ matrix.feature }}
         run: |
-          $select = $env:FEATURE
+          # -k matches substrings: "inject_apc_queue" also ran inject_apc_queue_all, so every id that
+          # is a prefix of another ran twice, in two jobs. "and not <id>_" keeps the id itself only.
+          $select = "$env:FEATURE and not $($env:FEATURE)_"
           $extra = @()
           if ($env:FEATURE -match '^paths-(\w+)-(quick|long)$') {
             $extra = @('--paths', $Matches[1])
