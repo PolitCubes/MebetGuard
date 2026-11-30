@@ -233,7 +233,7 @@ def gen_publishers(cfg, roots):
     for i, p in enumerate(cfg["publishers"]):
         where = "publishers.json publishers[%d]" % i
         check_keys(p, where, ["id", "name", "group", "signers", "roots", "added", "review_by"],
-                   ["covers", "cert_observations", "min_product_version", "pin_serials"])
+                   ["covers", "cert_observations", "min_product_version", "pin_serials", "files"])
         pid = ident(p["id"], where)
         if pid in seen:
             fail("%s: duplicate id" % where)
@@ -272,8 +272,11 @@ def gen_publishers(cfg, roots):
             fail("%s: pin_serials is true or false" % where)
         if pin and not obs:
             fail("%s: pin_serials needs cert_observations (the serials it pins)" % where)
+        files = p.get("files", [])
+        if not isinstance(files, list) or not all(isinstance(f, str) and re.fullmatch(r"[A-Za-z0-9_.*+-]+", f) for f in files):
+            fail("%s: files is a list of file name patterns (letters, digits, _ . + - and *)" % where)
         pubs.append({"id": pid, "name": p["name"], "group": p["group"], "mask": mask, "mpv": mpv, "obs": obs,
-                     "pin": pin})
+                     "pin": pin, "files": [f.lower() for f in files]})
     return pubs, signers
 
 
@@ -577,11 +580,16 @@ def main():
         t.append("    { %s, RootClass::%s, kRootDer_%s, sizeof(kRootDer_%s), { %s }, %s }," % (
             c_str(r["id"]), cls, r["id"], r["id"], bytes_init(r["sha256"]), c_str(r["name"])))
     t.append("};")
+    for p in pubs:
+        if p["files"]:
+            t.append("inline constexpr const char* kPublisherFiles_%s[] = { %s };" % (
+                p["id"], ", ".join(c_str(f) for f in p["files"])))
     t.append("inline constexpr PublisherDef kPublishers[] = {")
     for p in pubs:
-        t.append("    { %s, %s, %s, 0x%08xu, %s, %s }," % (c_str(p["id"]), c_str(p["name"]), c_str(p["group"]), p["mask"],
-                                                         c_str(p["mpv"]) if p["mpv"] else "nullptr",
-                                                         "true" if p["pin"] else "false"))
+        files = ("kPublisherFiles_%s, %d" % (p["id"], len(p["files"]))) if p["files"] else "nullptr, 0"
+        t.append("    { %s, %s, %s, 0x%08xu, %s, %s, %s }," % (c_str(p["id"]), c_str(p["name"]), c_str(p["group"]),
+                                                             p["mask"], c_str(p["mpv"]) if p["mpv"] else "nullptr",
+                                                             "true" if p["pin"] else "false", files))
     t.append("};")
     obs_rows = [(i, o) for i, p in enumerate(pubs) for o in p["obs"]]
     t.append("// Serial prefixes already seen per publisher (ТЗ §6 cert_observations): history only;")

@@ -163,8 +163,40 @@ std::string product_version(const std::wstring& path) {
 
 // Trusted publisher: CN + O variant + one of its pinned roots anchoring the chain, by the root's
 // identity anywhere in it (ТЗ §6). Never by serial/thumbprint.
-int publisher_of(const Signer& s, const std::wstring& path, bool* new_cert) {
+// '*' matches any run of characters; the rest is compared without ASCII case.
+bool name_matches(const char* pat, const std::wstring& name) {
+    std::size_t p = 0, n = 0, star = std::string::npos, mark = 0;
+    const std::size_t pl = std::strlen(pat);
+    auto lower = [](wchar_t c) { return c >= L'A' && c <= L'Z' ? static_cast<wchar_t>(c - L'A' + L'a') : c; };
+    while (n < name.size()) {
+        if (p < pl && pat[p] == '*') {
+            star = p++;
+            mark = n;
+        } else if (p < pl && static_cast<wchar_t>(static_cast<unsigned char>(pat[p])) == lower(name[n])) {
+            ++p;
+            ++n;
+        } else if (star != std::string::npos) {
+            p = star + 1;
+            n = ++mark;
+        } else {
+            return false;
+        }
+    }
+    while (p < pl && pat[p] == '*') ++p;
+    return p == pl;
+}
+
+bool covered_file(const config::PublisherDef& p, const std::wstring& path) {
+    if (!p.file_count) return true;
+    const std::wstring name = win::file_name_of(path);
+    for (unsigned i = 0; i < p.file_count; ++i)
+        if (name_matches(p.files[i], name)) return true;
+    return false;
+}
+
+int publisher_of(const Signer& s, const std::wstring& path, bool* new_cert, bool* outside_files) {
     *new_cert = false;
+    *outside_files = false;
     if (s.pinned_mask == 0) return -1;
     const std::string cn = normalize_name(s.cn), o = normalize_name(s.o), issuer = normalize_name(s.issuer_cn);
     for (const auto& d : config::kSigners) {
@@ -187,6 +219,11 @@ int publisher_of(const Signer& s, const std::wstring& path, bool* new_cert) {
         }
         *new_cert = any_observation && !seen;
         if (p.pin_serials && !seen) continue;  // pinned: only the serials already seen are this publisher
+        // Signed by the publisher, but not one of the files its trust is for.
+        if (!covered_file(p, path)) {
+            *outside_files = true;
+            continue;
+        }
         return d.publisher;
     }
     return -1;
@@ -288,8 +325,12 @@ bool apply_signers(const Signatures& sigs, const std::wstring& path, Verdict& v)
             v.matched = s.cn;
             return true;
         }
-        bool fresh = false;
-        const int p = publisher_of(s, path, &fresh);
+        bool fresh = false, outside = false;
+        const int p = publisher_of(s, path, &fresh, &outside);
+        if (p < 0 && outside) {
+            v.rule = "publisher_other_file";  // the vendor's, but not a file its trust covers
+            continue;
+        }
         // Our Java's publisher is trusted for our Java: its files in the game's Java folder. A BellSoft
         // DLL anywhere else — copied next to the game, an old JDK's — is not the runtime the game runs.
         if (p >= 0 && std::strcmp(config::kPublishers[p].group, "java") == 0 && !in_java_home(path)) {

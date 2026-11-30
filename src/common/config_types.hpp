@@ -60,6 +60,10 @@ struct PublisherDef {
     std::uint32_t root_mask;  // bit i = kRoots[i] is acceptable
     const char* min_product_version;  // optional VERSIONINFO ProductVersion floor
     bool pin_serials;  // only certificates whose serial is in kObservations: a new one is not this publisher
+    // The files this publisher's trust covers, by name (lower case, '*' any run of characters); nullptr /
+    // 0 = every file it signs. An overlay vendor signs much more than its hook: its trust is for the hook.
+    const char* const* files;
+    std::uint16_t file_count;
 };
 
 // One accepted (CN, O[, issuer CN]) variant of a publisher, already normalized with
