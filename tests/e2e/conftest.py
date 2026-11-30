@@ -72,6 +72,12 @@ def ctx(request):
     work = _base_work(request.config)
     if _worker():
         work = work / _worker()
+    # Made before anything resolves it: Windows resolves a folder that is not there yet to a \\?\ path
+    # when its parent appears meanwhile (another worker making _work), and plain java takes such a -cp
+    # or -javaagent for nothing (ClassNotFoundException: MebetTarget, "appending to system class path
+    # failed").
+    work.mkdir(parents=True, exist_ok=True)
+    work = work.resolve()
     layout = None
     variant = request.config.getoption("--paths")
     if variant:
