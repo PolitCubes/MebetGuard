@@ -12,6 +12,13 @@ inline constexpr const char* kJavaEnvVars[] = {
     "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVA_OPTIONS", "JAVA_OPTS", "_JAVA_OPTS", "CLASSPATH",
 };
 
+// .NET (Windows): every variable under these prefixes, whatever follows. COR_ENABLE_PROFILING with
+// COR_PROFILER[_PATH] loads a profiler DLL into any process that starts the CLR, DOTNET_STARTUP_HOOKS
+// runs an assembly before Main, COMPlus_* / DOTNET_* switch the runtime's own knobs (ETW, the JIT, the
+// debugger). The game runs no .NET — the load gate refuses its runtime by name — so none of these is
+// anything but a door left open.
+inline constexpr const char* kDotnetEnvPrefixes[] = {"COR_", "CORECLR_", "COMPlus_", "DOTNET_"};
+
 // Vulkan loader: variables that add layers or drivers (Windows only, ТЗ §4 and §6).
 inline constexpr const char* kVulkanEnvVars[] = {
     "VK_INSTANCE_LAYERS",  "VK_LAYER_PATH",       "VK_ADD_LAYER_PATH",   "VK_IMPLICIT_LAYER_PATH",

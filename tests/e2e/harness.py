@@ -1489,6 +1489,15 @@ SCENARIOS = [
         proof=[r"TARGET env JDK_JAVA_OPTIONS unset"],
         title="Чужой агент через JDK_JAVA_OPTIONS", marker="ATTACK agent premain ran",
         build=lambda ctx, native, jar: dict(extra_env={"JDK_JAVA_OPTIONS": _agent_env(jar)})),
+    # .NET's doors in the environment: a CLR profiler and a startup hook, cleared by prefix (COR_*, DOTNET_*…).
+    _sc(id="env_hardening_dotnet", kind="attack", module="env_hardening", os=WIN, guard="neutralize",
+        marker="TARGET env COR_PROFILER_PATH set",
+        proof=[r"TARGET env COR_PROFILER_PATH unset", r"TARGET env DOTNET_STARTUP_HOOKS unset"],
+        title="Профайлер CLR и startup hook .NET через окружение (COR_*, DOTNET_*)",
+        build=lambda ctx, native, jar: dict(extra_env={
+            "COR_ENABLE_PROFILING": "1", "COR_PROFILER": "{11111111-2222-3333-4444-555555555555}",
+            "COR_PROFILER_PATH": "C:\\cheat\\profiler.dll", "DOTNET_STARTUP_HOOKS": "C:\\cheat\\hook.dll",
+            "COMPlus_ETWEnabled": "0"})),
     _sc(id="jvm_agents_javaagent", kind="attack", module="jvm_agents", guard="close:foreign_agent_arg",
         title="Чужой -javaagent (Java-агент)", marker="ATTACK agent premain ran",
         build=lambda ctx, native, jar: dict(jvm_args=[_agent(jar)])),

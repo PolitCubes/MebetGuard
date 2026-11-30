@@ -514,6 +514,39 @@ void report_extension_points() {
         w.end_object();
     }
     w.end_array();
+    // COM classes the user's own registry (HKCU, no administrator needed) gives another in-process server
+    // than the machine's: whatever in the game creates that class loads the user's DLL instead. The load
+    // gate judges that DLL like any other (and refuses script and .NET hosts by name); this says where it
+    // came from.
+    w.key("com_shadow").begin_array();
+    const wchar_t* user_clsid = L"Software\\Classes\\CLSID";
+    unsigned shadows = 0;
+    for (const auto& clsid : win::reg_subkeys(HKEY_CURRENT_USER, user_clsid)) {
+        if (shadows >= config::kLimit_list_items) break;
+        const std::wstring user_server = std::wstring(user_clsid) + L"\\" + clsid + L"\\InprocServer32";
+        const std::wstring path = win::reg_string(HKEY_CURRENT_USER, user_server.c_str(), L"");
+        if (path.empty()) continue;
+        const std::wstring machine = L"SOFTWARE\\Classes\\CLSID\\" + clsid;
+        HKEY k = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, machine.c_str(), 0, KEY_READ, &k) != ERROR_SUCCESS) continue;
+        RegCloseKey(k);
+        const std::wstring machine_path = win::reg_string(HKEY_LOCAL_MACHINE, (machine + L"\\InprocServer32").c_str(), L"");
+        any = true;
+        if (key.empty()) key = "com_shadow";
+        ++shadows;
+        w.begin_object();
+        w.field("clsid", to_utf8(clsid));
+        w.field("user_server", cards::anonymize(path));
+        w.field("machine_server", cards::anonymize(machine_path));
+        if (win::file_exists(path)) w.key("file").raw(cards::file_card_json(path));
+        w.end_object();
+        if (config::kTestBuild) {
+            std::fprintf(stderr, "[Mebet] report: COM class %s shadowed by the user: %s\n", to_utf8(clsid).c_str(),
+                         to_utf8(path).c_str());
+            std::fflush(stderr);
+        }
+    }
+    w.end_array();
     w.end_object();
     if (!any) return;
     report::Event ev = make_event("report.extension_points", "Report: OS extension points are set", report::Level::warning);

@@ -167,6 +167,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | Слой (модуль) | Атака | Гвард должен | Код | Статус |
 |---|---|---|---|---|
 | `env_hardening` | чужой агент через `JAVA_TOOL_OPTIONS` | нейтрализовать (очистить env: игра видит переменную незаданной) | — | ✅ |
+| `env_hardening` | профайлер CLR и startup hook .NET через окружение (`COR_*`, `DOTNET_*`) | вычистить | — | ✅ (Windows) |
 | `jvm_agents` | чужой `-javaagent` в строке | закрыть | 208 | ✅ |
 | `module_trust` | `System.load` неподписанного натива | закрыть | 210 | ✅ |
 | `jvm_agents` | `-agentpath` чужой нативный агент | закрыть | 208 | ✅ |

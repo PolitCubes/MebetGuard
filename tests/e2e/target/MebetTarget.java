@@ -41,7 +41,7 @@ public class MebetTarget {
         // comes back to user mode to take a changed context. The main thread sleeps 250 ms per beat.
         System.out.println("TARGET up pid=" + pid + " tid=" + Thread.currentThread().threadId());
         System.out.flush();
-        for (String name : new String[] {"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"}) {
+        for (String name : new String[] {"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "COR_PROFILER_PATH", "DOTNET_STARTUP_HOOKS"}) {
             System.out.println("TARGET env " + name + (System.getenv(name) != null ? " set" : " unset"));
         }
         System.out.flush();
