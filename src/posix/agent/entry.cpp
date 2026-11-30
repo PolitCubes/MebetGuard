@@ -182,12 +182,43 @@ void deny_debugging() {
 #endif
 }
 
+// A library from a folder only root writes into. Not /usr/local/lib on macOS: Homebrew makes it the
+// user's own. /nix/store and /gnu/store stay: on NixOS and Guix the C library itself lives there — a user
+// can build into the store, which this rule does not tell apart (the next layer is the library gate).
+// A name without a slash is no system library: a relative path in LD_PRELOAD resolves against the
+// game's folder or wherever the launcher stands — anybody's file. The kernel's vDSO is the one exception.
 bool system_library(const std::string& path) {
-    static const char* const kDirs[] = {"/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/", "/usr/local/lib/",
+    static const char* const kDirs[] = {"/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/",
+#if !defined(__APPLE__)
+                                        "/usr/local/lib/",
+#endif
                                         "/System/Library/", "/usr/libexec/", "/nix/store/", "/gnu/store/"};
     for (const char* d : kDirs)
         if (path.compare(0, std::strlen(d), d) == 0) return true;
-    return path.empty() || path[0] != '/';
+    if (path.empty()) return true;  // the program itself
+    if (path[0] == '/') return false;
+    return path.compare(0, 10, "linux-vdso") == 0 || path.compare(0, 10, "linux-gate") == 0;
+}
+
+// /etc/ld.so.preload: the libraries the dynamic loader puts into every process of the machine, read by
+// it before any LD_PRELOAD. Root writes it — and so does a cheat installed with root. Its entries count
+// like LD_PRELOAD's.
+std::string ld_so_preload() {
+#if defined(__linux__)
+    std::ifstream f("/etc/ld.so.preload");
+    std::string all, line;
+    while (std::getline(f, line)) {
+        const std::size_t hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        if (!all.empty()) all += ' ';
+        all += line;
+        if (all.size() > 4096) break;
+    }
+    while (!all.empty() && (all.back() == ' ' || all.back() == '\t')) all.pop_back();
+    return all;
+#else
+    return std::string();
+#endif
 }
 
 // Libraries outside system folders, the JRE and our own files, before the JVM starts: close (ТЗ §11, §15).
@@ -220,7 +251,8 @@ void report_libraries() {
         if (n) consider(n);
     }
 #endif
-    const char* preload_vars[] = {"LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES"};
+    const char* preload_vars[] = {"LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "/etc/ld.so.preload"};
+    const std::string machine_preload = ld_so_preload();
     JsonWriter w;
     w.begin_object();
     bool any = !foreign.empty();
@@ -229,7 +261,8 @@ void report_libraries() {
     // the package manager) is reported only.
     bool foreign_preload = false;
     for (const char* v : preload_vars) {
-        if (const char* val = getenv(v)) {
+        const char* val = v[0] == '/' ? (machine_preload.empty() ? nullptr : machine_preload.c_str()) : getenv(v);
+        if (val) {
             w.field(v, truncate_utf8(val, config::kLimit_string_chars));
             any = true;
             std::string list(val);
