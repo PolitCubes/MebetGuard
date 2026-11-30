@@ -454,6 +454,7 @@ typedef struct HijackCtx {
     HANDLE proc, section;
     BYTE *own, *remote, *remote_stack;
     SIZE_T block_off, path_off, flag_off, stack_size, result_off;
+    SIZE_T total; /* the view's size in the target: a pc inside [remote, remote + total) is ours */
     SIZE_T x0_off; /* arm64: the x0 the thread entered the block with, given back at the restore */
     int pass; /* which pass of hijack() is running: try_thread is looser once the early ones are done */
     BYTE *stack_base;  /* arm64: the call's own stack in the target, never freed (see hijack_setup) */
@@ -476,6 +477,7 @@ static int hijack_setup(HijackCtx *h, HANDLE proc, const wchar_t *dll) {
      * several pages are kept free under the entry point. */
     h->stack_size = 0x4000;
     const SIZE_T total = pages + h->stack_size;
+    h->total = total;
     NtCreateSectionFn create =
         (NtCreateSectionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateSection");
     NtMapViewOfSectionFn map =
@@ -689,7 +691,17 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
         memset(&live, 0, sizeof(live));
         live.ContextFlags = CTX_SET_FLAGS;
         restored = GetThreadContext(t, &live) != 0;
-        if (restored) {
+        const ULONG_PTR live_pc = restored ? (ULONG_PTR)CTX_PC(live) : 0;
+        if (restored && live_pc >= (ULONG_PTR)h->remote && live_pc < (ULONG_PTR)h->remote + h->total) {
+            /* The written context is still there, waiting: a 32-bit thread on WOW64 keeps a context
+             * set while it stands in a wait and takes it when the wait ends — nothing was thrown
+             * away, and the thread has not run one instruction since it was found. The found file
+             * goes back whole. Left pointing into the section, such a thread woke at the JVM's
+             * shutdown into a view already unmapped, and the game died with 0xC0000005 after
+             * "TARGET exit" (x86, the admin injector that tried many threads). */
+            found.ContextFlags = CTX_SET_FLAGS;
+            restored = SetThreadContext(t, &found) != 0;
+        } else if (restored) {
             /* It stayed in its syscall and ran on past the found point: the found file would rewind
              * live work, so only rsp goes back — its own frame is still where it was, untouched. */
 #if defined(_M_X64) || defined(__x86_64__)
