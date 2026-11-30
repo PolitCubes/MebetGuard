@@ -4,14 +4,21 @@
 //
 // Readers (hooks on the hot path) take the current snapshot with one atomic load and
 // binary-search it: no lock, no allocation (ТЗ §5). Writers are rare (a module load, an
-// executable allocation) and copy the snapshot under an SRW lock. Old snapshots are kept
-// alive on purpose — a reader may still be looking at one; with merged ranges the arrays
-// stay small (tens of entries), so the cost is a few kilobytes per session.
+// executable allocation) and copy the snapshot under an SRW lock.
+//
+// Old snapshots are freed by epochs, never while a reader may still look at one. A reader registers
+// in the counter of the epoch's parity, checks the epoch did not move meanwhile, and only then loads
+// the snapshot. A writer moves the epoch on only when nobody is left in the other parity; a snapshot
+// replaced in epoch r is freed once the epoch reaches r + 2 — every reader that could have loaded it
+// has left by then. A reader that never leaves (its thread suspended for good) only stops the epoch:
+// the old snapshots are kept, nothing is freed under it. Before, every write kept its snapshot for the
+// whole session — ~10 KB per library load or unload, 0.3 GB an hour at ten a second.
 #pragma once
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "nt.hpp"
@@ -28,48 +35,41 @@ public:
     };
 
     RangeSet() : current_(make_snapshot(0)) { InitializeSRWLock(&lock_); }
+    RangeSet(const RangeSet&) = delete;
+    RangeSet& operator=(const RangeSet&) = delete;
 
     // Lock-free.
     bool find(std::uintptr_t addr, Entry* out = nullptr) const {
-        const Snapshot* s = current_.load(std::memory_order_acquire);
-        std::size_t lo = 0, hi = s->count;
-        while (lo < hi) {
-            const std::size_t mid = (lo + hi) / 2;
-            const Entry& e = s->entries[mid];
-            if (addr < e.begin) {
-                hi = mid;
-            } else if (addr >= e.end) {
-                lo = mid + 1;
-            } else {
-                if (out) *out = e;
-                return true;
-            }
+        const Reader r(*this);
+        const Snapshot* s = r.snapshot;
+        const std::size_t i = first_ending_after(s, addr);
+        if (i < s->count && s->entries[i].begin <= addr) {
+            if (out) *out = s->entries[i];
+            return true;
         }
         return false;
     }
 
-    // Lock-free: is [begin, end) covered by the union of the entries?
+    // Lock-free: is [begin, end) covered by the union of the entries? Binary search to the first entry
+    // that reaches past `begin`, then only the entries that cover the span.
     bool covers(std::uintptr_t begin, std::uintptr_t end) const {
-        const Snapshot* s = current_.load(std::memory_order_acquire);
+        const Reader r(*this);
+        const Snapshot* s = r.snapshot;
         std::uintptr_t pos = begin;
-        for (std::size_t i = 0; i < s->count && pos < end; ++i) {
+        for (std::size_t i = first_ending_after(s, begin); i < s->count && pos < end; ++i) {
             const Entry& e = s->entries[i];
-            if (e.end <= pos) continue;
             if (e.begin > pos) return false;
-            pos = e.end;
+            if (e.end > pos) pos = e.end;
         }
         return pos >= end;
     }
 
-    // Lock-free: does [begin, end) touch any entry?
+    // Lock-free: does [begin, end) touch any entry? One binary search.
     bool overlaps(std::uintptr_t begin, std::uintptr_t end) const {
-        const Snapshot* s = current_.load(std::memory_order_acquire);
-        for (std::size_t i = 0; i < s->count; ++i) {
-            const Entry& e = s->entries[i];
-            if (e.begin >= end) break;
-            if (e.end > begin) return true;
-        }
-        return false;
+        const Reader r(*this);
+        const Snapshot* s = r.snapshot;
+        const std::size_t i = first_ending_after(s, begin);
+        return i < s->count && s->entries[i].begin < end;
     }
 
     // Adds [begin, end); with merge, touching entries with an equal payload are joined.
@@ -152,8 +152,16 @@ public:
     }
 
     std::vector<Entry> entries() const {
-        const Snapshot* s = current_.load(std::memory_order_acquire);
-        return std::vector<Entry>(s->entries, s->entries + s->count);
+        const Reader r(*this);
+        return std::vector<Entry>(r.snapshot->entries, r.snapshot->entries + r.snapshot->count);
+    }
+
+    // Snapshots replaced and not freed yet (tests, diagnostics).
+    std::size_t retired_count() const {
+        AcquireSRWLockShared(&lock_);
+        const std::size_t n = retired_.size();
+        ReleaseSRWLockShared(&lock_);
+        return n;
     }
 
 private:
@@ -161,6 +169,37 @@ private:
         std::size_t count;
         Entry entries[1];
     };
+
+    // A reader's registration for the time it looks at a snapshot.
+    struct Reader {
+        const RangeSet& set;
+        unsigned parity;
+        const Snapshot* snapshot;
+        explicit Reader(const RangeSet& s) : set(s) {
+            for (;;) {
+                const unsigned e = set.epoch_.load(std::memory_order_seq_cst);
+                parity = e & 1u;
+                set.readers_[parity].fetch_add(1, std::memory_order_seq_cst);
+                if (set.epoch_.load(std::memory_order_seq_cst) == e) break;
+                set.readers_[parity].fetch_sub(1, std::memory_order_seq_cst);  // moved meanwhile: again
+            }
+            snapshot = set.current_.load(std::memory_order_seq_cst);
+        }
+        ~Reader() { set.readers_[parity].fetch_sub(1, std::memory_order_release); }
+        Reader(const Reader&) = delete;
+        Reader& operator=(const Reader&) = delete;
+    };
+
+    // Index of the first entry whose end is past `addr` (entries are sorted and do not overlap).
+    static std::size_t first_ending_after(const Snapshot* s, std::uintptr_t addr) {
+        std::size_t lo = 0, hi = s->count;
+        while (lo < hi) {
+            const std::size_t mid = lo + (hi - lo) / 2;
+            if (s->entries[mid].end <= addr) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
 
     static Snapshot* make_snapshot(std::size_t n) {
         const std::size_t bytes = sizeof(Snapshot) + (n ? n - 1 : 0) * sizeof(Entry);
@@ -170,14 +209,37 @@ private:
         return s;
     }
 
+    // Under the lock.
     void publish(const std::vector<Entry>& v) {
         Snapshot* s = make_snapshot(v.size());
         for (std::size_t i = 0; i < v.size(); ++i) s->entries[i] = v[i];
-        current_.store(s, std::memory_order_release);  // the previous snapshot is intentionally kept
+        Snapshot* old = current_.exchange(s, std::memory_order_seq_cst);
+        retired_.push_back({old, epoch_.load(std::memory_order_seq_cst)});
+        reclaim();
+    }
+
+    // Under the lock. Moves the epoch on when nobody is left in the other parity, then frees what was
+    // replaced two epochs or more ago.
+    void reclaim() {
+        const unsigned e = epoch_.load(std::memory_order_seq_cst);
+        if (readers_[(e + 1u) & 1u].load(std::memory_order_seq_cst) == 0) epoch_.store(e + 1u, std::memory_order_seq_cst);
+        const unsigned now = epoch_.load(std::memory_order_seq_cst);
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < retired_.size(); ++i) {
+            if (now - retired_[i].second >= 2u) {
+                ::operator delete(retired_[i].first);
+            } else {
+                retired_[kept++] = retired_[i];
+            }
+        }
+        retired_.resize(kept);
     }
 
     std::atomic<Snapshot*> current_;
-    SRWLOCK lock_;
+    mutable std::atomic<unsigned> epoch_{0};
+    mutable std::atomic<long> readers_[2] = {{0}, {0}};
+    std::vector<std::pair<Snapshot*, unsigned>> retired_;  // under the lock
+    mutable SRWLOCK lock_;
 };
 
 }  // namespace mebet
