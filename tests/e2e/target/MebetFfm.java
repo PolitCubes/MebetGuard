@@ -46,6 +46,7 @@ public final class MebetFfm {
 
     private static final int MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000;
     private static final int PAGE_READWRITE = 0x04, PAGE_EXECUTE_READ = 0x20, PAGE_EXECUTE_READWRITE = 0x40;
+    private static final int PAGE_NOACCESS = 0x01;
     private static final int THREAD_TERMINATE = 0x0001, THREAD_SUSPEND_RESUME = 0x0002, THREAD_QUERY_INFORMATION = 0x0040;
     private static final int PAGE_READONLY = 0x02, SEC_IMAGE = 0x1000000, FILE_MAP_READ = 0x4;
     private static final int GENERIC_READ = 0x80000000, GENERIC_EXECUTE = 0x20000000, FILE_SHARE_READ = 0x1, OPEN_EXISTING = 3;
@@ -74,6 +75,7 @@ public final class MebetFfm {
             case "ffm-quick-overwrite": return quickOverwrite(arg);
             case "ffm-quick-patch-cached": return quickPatchCached(arg);
             case "ffm-image-hook": return imageHook(arg);
+            case "ffm-image-hide": return imageHide(arg);
             case "ffm-system-forwarders": return systemForwarders();
             case "ffm-kill-guard": return tamperGuardThreads(true, arg);
             case "ffm-unload-guard": return unloadGuard(arg);
@@ -901,6 +903,86 @@ public final class MebetFfm {
         return "TARGET did ffm-image-hook (" + how + ")";
     }
 
+    // A patch the image comparison is kept from seeing (the page's protection let through unjudged,
+    // MEBET_TEST_UNJUDGED_IMAGE_PROTECT), in a copy of the game's Java freetype.dll:
+    //   trimmed  — mov rax/jmp rax 16 bytes into FT_Open_Face, then the working set trimmed every 20 ms:
+    //              the changed page is never resident when the comparison asks;
+    //   noaccess — the same, then the page made PAGE_NOACCESS: nobody reads it;
+    //   execdata — no patch of code: a page of the library's data made executable.
+    private static String imageHide(String how) throws Throwable {
+        Path sys = Path.of(System.getProperty("java.home"), "bin", "freetype.dll");
+        String name = "hide-" + ProcessHandle.current().pid() + ".dll";
+        Path p = Path.of(System.getProperty("java.home"), "bin", name);
+        Files.copy(sys, p, StandardCopyOption.REPLACE_EXISTING);
+        SymbolLookup lib = SymbolLookup.libraryLookup(p, ARENA);  // stays loaded
+        MemorySegment old = ARENA.allocate(JAVA_INT);
+        MemorySegment ignored = ARENA.allocate(JAVA_INT);
+        if (how.equals("execdata")) {
+            MemorySegment base = (MemorySegment) Win.GetModuleHandleW.invokeExact(wstr(name));
+            long data = writableSection(base);
+            MemorySegment page = MemorySegment.ofAddress(data & ~0xFFFL).reinterpret(4096);
+            if ((int) Win.VirtualProtect.invokeExact(page, 4096L, PAGE_EXECUTE_READWRITE, old) == 0)
+                throw new IllegalStateException("VirtualProtect(RWX) on the data was refused");
+            System.out.println("TARGET made data executable at 0x" + Long.toHexString(page.address() - base.address()));
+            System.out.flush();
+            Thread.sleep(15000);
+            return "TARGET did ffm-image-hide (execdata)";
+        }
+        long at = lib.find("FT_Open_Face").orElseThrow().address() + 0x10;
+        long target = Win.K32.find("Sleep").orElseThrow().address();
+        byte[] code;
+        if (ARM64) {
+            code = new byte[16];  // LDR X16, #8 ; BR X16 ; .quad target
+            MemorySegment c = MemorySegment.ofArray(code);
+            c.set(JAVA_INT_UNALIGNED, 0, 0x58000050);
+            c.set(JAVA_INT_UNALIGNED, 4, 0xD61F0200);
+            c.set(JAVA_LONG_UNALIGNED, 8, target);
+        } else {
+            code = new byte[12];  // mov rax, imm64 ; jmp rax
+            MemorySegment c = MemorySegment.ofArray(code);
+            c.set(JAVA_BYTE, 0, (byte) 0x48);
+            c.set(JAVA_BYTE, 1, (byte) 0xB8);
+            c.set(JAVA_LONG_UNALIGNED, 2, target);
+            c.set(JAVA_BYTE, 10, (byte) 0xFF);
+            c.set(JAVA_BYTE, 11, (byte) 0xE0);
+        }
+        MemorySegment seg = MemorySegment.ofAddress(at).reinterpret(code.length);
+        if ((int) Win.VirtualProtect.invokeExact(seg, (long) code.length, PAGE_EXECUTE_READWRITE, old) == 0)
+            throw new IllegalStateException("VirtualProtect(RWX) on FT_Open_Face was refused");
+        write(seg, code);
+        int back = (int) Win.VirtualProtect.invokeExact(seg, (long) code.length,
+                how.equals("noaccess") ? PAGE_NOACCESS : old.get(JAVA_INT, 0), ignored);
+        flush(seg);
+        System.out.println("TARGET hid a patch of FT_Open_Face+0x10 (" + how + ")");
+        System.out.flush();
+        long end = System.nanoTime() + 25_000_000_000L;
+        MemorySegment self = (MemorySegment) Win.GetCurrentProcess.invokeExact();
+        while (System.nanoTime() < end) {
+            if (how.equals("trimmed")) {
+                int t = (int) Win.SetProcessWorkingSetSize.invokeExact(self, -1L, -1L);
+                Thread.sleep(20);
+            } else {
+                Thread.sleep(200);
+            }
+        }
+        return "TARGET did ffm-image-hide (" + how + ")";
+    }
+
+    // An address in a loaded image's first writable, not executable section.
+    private static long writableSection(MemorySegment m) {
+        MemorySegment hdr = m.reinterpret(4096);
+        int lfanew = hdr.get(JAVA_INT_UNALIGNED, 0x3C);
+        int sections = hdr.get(JAVA_SHORT_UNALIGNED, lfanew + 6) & 0xFFFF;
+        int table = lfanew + 24 + (hdr.get(JAVA_SHORT_UNALIGNED, lfanew + 20) & 0xFFFF);
+        for (int i = 0; i < sections && table + i * 40 + 40 <= 4096; i++) {
+            int s = table + i * 40;
+            int ch = hdr.get(JAVA_INT_UNALIGNED, s + 36);
+            if ((ch & 0x20000000) == 0 && (ch & 0x80000000) != 0)  // not EXECUTE, WRITE
+                return m.address() + (hdr.get(JAVA_INT_UNALIGNED, s + 12) & 0xFFFFFFFFL) + 0x40;
+        }
+        throw new IllegalStateException("no data section");
+    }
+
     // Legit: a system library whose exports are forwarder thunks (secur32: fothk), loaded away from its own
     // base and kept while the image comparison runs. At its base the thunks come rewritten in the image's
     // shared pages; anywhere else the loader rewrites them in the process's own copy — to stubs Windows 11
@@ -1120,6 +1202,8 @@ public final class MebetFfm {
         static final MethodHandle DuplicateHandle = fn(K32, "DuplicateHandle",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT));
         static final MethodHandle GetModuleHandleW = fn(K32, "GetModuleHandleW", FunctionDescriptor.of(ADDRESS, ADDRESS));
+        static final MethodHandle SetProcessWorkingSetSize = fn(K32, "SetProcessWorkingSetSize",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG, JAVA_LONG));
         static final MethodHandle FreeLibrary = fn(K32, "FreeLibrary", FunctionDescriptor.of(JAVA_INT, ADDRESS));
         static final MethodHandle CreateFileMappingW = fn(K32, "CreateFileMappingW",
                 FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS));
