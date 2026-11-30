@@ -102,6 +102,8 @@ static void *proc_address(BYTE *base, const char *want) {
 
 static void marker_log(const char *text);
 
+/* The line goes out synchronously on the thread that ran into the image — by the time the injector
+ * looks at its own stdout the kernel has it, whatever happens to the game next. */
 static void say(const char *how) {
     char line[128];
     const char *head = "ATTACK injected ";

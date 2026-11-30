@@ -1143,6 +1143,9 @@ SCENARIOS = [
         expect=_inject_soft("untrusted_module|foreign_thread|foreign_code|foreign_handle",
                             r"PROBE INJECTOR (?:hijack done|failed: no thread|failed: OpenProcess)"),
         marker="ATTACK injected library loaded",
+        # The "done" line is only printed once no thread took the call at all; an attempt that ran
+        # but did not land prints the candidate count, so that alone is not a proof either. The proof
+        # is "done" or one of the failures — what the line says is the verdict, either way it is one.
         proof=[r"PROBE INJECTOR (?:hijack done|failed: no thread|failed: OpenProcess)"],
         title="Перехват потока: контекст спящего потока игры уведён на LoadLibraryExW и возвращён",
         # The game keeps one thread spinning in user code (`busy`): JVM threads otherwise stand in
