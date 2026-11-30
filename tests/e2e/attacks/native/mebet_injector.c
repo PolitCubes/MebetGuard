@@ -296,8 +296,12 @@ static ULONG_PTR loader(void) {
  * sets what is not an argument this technique uses: rdx/r8 (x64), nothing (x86, cdecl), or the two
  * spare argument registers on arm64.
  *
- * x64:  mov rax, load ; xor edx, edx ; xor r8d, r8d ; sub rsp, 8 ; call rax ; jmp stub — the path
- *       is already in rcx, set by the context.
+ * x64:  mov rcx, path ; mov rax, load ; xor edx, edx ; xor r8d, r8d ; sub rsp, 8 ; call rax ;
+ *       jmp stub. The path is an immediate, not taken from rcx: a context written to a thread
+ *       standing in a syscall (the game's spinner is in NtTestAlert most of the time) sticks, but the
+ *       kernel returns into it with sysret, which takes the new rip from rcx — the loader got the
+ *       block's own address as the path, found no such file, and the stub reported a call that loaded
+ *       nothing ("library not in the list").
  * x86:  mov edi, esp ; mov eax, load ; and esp, -16 ; sub esp, 4 ;
  *       push 0 (dwFlags) ; push 0 (hFile) ; push path ; call eax ; mov esp, edi ; jmp stub
  *       A cdecl call in the thread's own frame: esp is cut to 16 only for the loader and put back
@@ -323,7 +327,10 @@ static void redirect_block(BYTE *s, size_t *n, ULONG_PTR load, ULONG_PTR path, U
     const ULONG_PTR at = block_remote;
     (void)at; /* only the jumps need it, and arm64 works its own offsets out */
 #if defined(_M_X64) || defined(__x86_64__)
-    (void)path;
+    s[(*n)++] = 0x48; /* mov rcx, path */
+    s[(*n)++] = 0xB9;
+    memcpy(s + *n, &path, 8);
+    *n += 8;
     s[(*n)++] = 0x48; /* mov rax, load */
     s[(*n)++] = 0xB8;
     memcpy(s + *n, &load, 8);
@@ -427,8 +434,7 @@ static void shape_context(CONTEXT *c, ULONG_PTR remote_stack, void *block, void 
     (void)path;
     c->ContextFlags = CTX_FLAGS;
 #if defined(_M_X64) || defined(__x86_64__)
-    c->Rip = (DWORD64)(ULONG_PTR)block;
-    c->Rcx = (DWORD64)(ULONG_PTR)path;
+    c->Rip = (DWORD64)(ULONG_PTR)block; /* the path: an immediate in the block (redirect_block) */
     c->Rsp = (DWORD64)remote_stack - 8; /* the far  off it starts the loader */
 #elif defined(_M_IX86) || defined(__i386__)
     /* esp stays on the thread's own stack, only taken a few slots below its current value: on a
