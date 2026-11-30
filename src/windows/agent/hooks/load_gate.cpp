@@ -107,6 +107,9 @@ void report_inventory(const trust::Decision& d) {
         ev.title = "Inventory: " + cards::file_label(copy);
         ev.fingerprint = {"inventory.module", publisher, file};
         ev.dedupe_key = "inventory:" + publisher + ":" + file;
+        // The card hashes the whole file (an 86 MB GPU driver): only for an event that will be sent —
+        // not with reports off, not again for a library loaded for the hundredth time.
+        if (!report::Reporter::instance().wanted(ev)) return;
         ev.extra_json = "{\"file\":" + cards::file_card_json(copy) + "}";
         report::Reporter::instance().submit(std::move(ev));
     });
@@ -119,6 +122,7 @@ void report_inventory(const trust::Decision& d) {
             ev.title = "New certificate of a known publisher: " + publisher + " serial " + s.serial;
             ev.fingerprint = {"report.new_certificate", publisher, s.serial};
             ev.dedupe_key = "newcert:" + publisher + ":" + s.serial;
+            if (!report::Reporter::instance().wanted(ev)) return;
             ev.extra_json = "{\"file\":" + cards::file_card_json(copy) + "}";
             report::Reporter::instance().submit(std::move(ev));
         });

@@ -101,6 +101,7 @@ struct DenyDef {
     const char* b;
     const char* c;
     unsigned char sha256[32];
+    std::uint64_t size;  // file_sha256: the file's size — a file of another size is never hashed for it
 };
 
 struct HashDef {

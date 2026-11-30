@@ -665,6 +665,14 @@ void check_input_drivers() {
 
 void report_drivers() {
     if (!config::enabled(config::Module::driver_names)) return;
+    // Every non-Microsoft driver's signature checked and its file hashed for this report: hundreds of
+    // megabytes read a minute after start, while the world loads (4.3 s of the worker on this machine)
+    // — for nothing, when the report will not be sent.
+    {
+        report::Event probe = make_event("report.drivers", "Report: non-Microsoft drivers", report::Level::info);
+        probe.dedupe_key = "report.drivers";
+        if (!report::Reporter::instance().wanted(probe)) return;
+    }
     JsonWriter w;
     w.begin_object();
     w.key("drivers").begin_array();

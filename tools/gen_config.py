@@ -288,18 +288,25 @@ def gen_denylist(cfg):
         kind = e.get("kind")
         if kind not in DENY_KINDS:
             fail("%s: kind must be one of %s" % (where, DENY_KINDS))
-        if kind == "leaf_sha256" or kind == "file_sha256":
+        if kind == "leaf_sha256":
             check_keys(e, where, ["id", "kind", "sha256", "reason"])
-            out.append((e["id"], kind, None, None, None, hex32(e["sha256"], where)))
+            out.append((e["id"], kind, None, None, None, hex32(e["sha256"], where), 0))
+        elif kind == "file_sha256":
+            # The size too: the load gate hashes a file only when some listed file has its size, as for the
+            # native hash list — not every unknown module (an 86 MB driver) for one denylisted hash.
+            check_keys(e, where, ["id", "kind", "sha256", "size", "reason"])
+            if not isinstance(e["size"], int) or e["size"] <= 0:
+                fail("%s: size is the file's size in bytes" % where)
+            out.append((e["id"], kind, None, None, None, hex32(e["sha256"], where), e["size"]))
         elif kind == "issuer_serial":
             check_keys(e, where, ["id", "kind", "issuer_cn", "serial", "reason"])
             serial = e["serial"].strip().upper()
             if not re.fullmatch(r"[0-9A-F]+", serial):
                 fail("%s: serial must be hex" % where)
-            out.append((e["id"], kind, norm_name(e["issuer_cn"]), serial.lstrip("0") or "0", None, None))
+            out.append((e["id"], kind, norm_name(e["issuer_cn"]), serial.lstrip("0") or "0", None, None, 0))
         else:
             check_keys(e, where, ["id", "kind", "cn", "o", "file", "reason"])
-            out.append((e["id"], kind, norm_name(e["cn"]), norm_name(e["o"]), e["file"].lower(), None))
+            out.append((e["id"], kind, norm_name(e["cn"]), norm_name(e["o"]), e["file"].lower(), None, 0))
     return out
 
 
@@ -611,10 +618,10 @@ def main():
     t.append("};")
     if deny:
         t.append("inline constexpr DenyDef kDenylist[] = {")
-        for did, kind, x, y, z, sha in deny:
-            t.append("    { %s, DenyKind::%s, %s, %s, %s, { %s } }," % (
+        for did, kind, x, y, z, sha, size in deny:
+            t.append("    { %s, DenyKind::%s, %s, %s, %s, { %s }, %du }," % (
                 c_str(did), kind, c_str(x) if x else "nullptr", c_str(y) if y else "nullptr",
-                c_str(z) if z else "nullptr", bytes_init(sha) if sha else "0"))
+                c_str(z) if z else "nullptr", bytes_init(sha) if sha else "0", size))
         t.append("};")
         t.append("inline constexpr unsigned kDenylistCount = %d;" % len(deny))
     else:

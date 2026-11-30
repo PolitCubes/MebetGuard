@@ -58,9 +58,10 @@ const char* hash_listed(std::uint64_t size, const Sha256Digest& d) {
     return nullptr;
 }
 
-bool denylist_has_file_hashes() {
+// A denylisted file of exactly this size: only then is a file hashed for the denylist.
+bool denylist_size_listed(std::uint64_t size) {
     for (unsigned i = 0; i < config::kDenylistCount; ++i)
-        if (config::kDenylist[i].kind == config::DenyKind::file_sha256) return true;
+        if (config::kDenylist[i].kind == config::DenyKind::file_sha256 && config::kDenylist[i].size == size) return true;
     return false;
 }
 
@@ -700,7 +701,14 @@ Decision judge(HANDLE file, const std::wstring& path_hint, bool use_cache) {
 
     // 1. Hashes: only when a listed native or a denylisted file has this exact size, so a
     //    86 MB GPU driver is never hashed for nothing (ТЗ §5).
-    if (!decided && ((f.identity_known && hash_size_listed(size)) || denylist_has_file_hashes())) {
+    // A file is hashed only when a listed native or a denylisted file has its size (by its handle when the
+    // identity is unknown): one denylisted hash no longer hashes every unknown module in the hook.
+    std::uint64_t file_size = size;
+    if (!file_size) {
+        LARGE_INTEGER li{};
+        if (GetFileSizeEx(file, &li) && li.QuadPart > 0) file_size = static_cast<std::uint64_t>(li.QuadPart);
+    }
+    if (!decided && file_size && ((f.identity_known && hash_size_listed(file_size)) || denylist_size_listed(file_size))) {
         f.hashed = sha256_of(file, f.sha256, 512ull << 20);
         if (f.hashed) {
             if (const char* id = denied_file_hash(f.sha256)) {

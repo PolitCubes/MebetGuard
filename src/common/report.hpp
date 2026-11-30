@@ -64,6 +64,10 @@ public:
 
     // Queues the event for the background sender. Applies dedupe and the session limits.
     bool submit(Event ev);
+    // Whether submit would take this event now (its channel on, its dedupe key not seen, the limits not
+    // reached) — asked before building what is costly to build (a file card hashes the whole file).
+    // Records nothing: submit decides again.
+    bool wanted(const Event& ev) const;
     // Sends right away and waits at most timeout_ms (used when closing the client).
     bool send_now(Event ev, unsigned timeout_ms);
     // Waits until the queue is empty or timeout_ms passed.
