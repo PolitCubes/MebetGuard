@@ -169,7 +169,7 @@ jobs:
     uses: ./.github/workflows/e2e-windows.yml
     with:
       features: >-
-        ["env_hardening_jto", "env_hardening_jdk", "jvm_agents_javaagent", "jvm_agents_agentpath",
+        ["env_hardening_jto", "env_hardening_jdk", "env_hardening_dotnet", "jvm_agents_javaagent", "jvm_agents_agentpath",
          "jvm_options_unlisted", "client_files_classpath", "client_files_mods", "dev_mode", "attach_disabled",
          "unknown_hypervisor", "client_packs_unlisted", "client_packs_folder", "client_packs_dropped",
          "oplock_worker_stall"]

@@ -2,6 +2,8 @@
 // Copyright (c) 2026 PolitCubes
 #include "hardening.hpp"
 
+#include <cstddef>
+
 #include "env_list.hpp"
 #include "config.hpp"
 #include "nt.hpp"
@@ -78,6 +80,39 @@ void clear_var(BootInfo& boot, const char* name) {
     if (big) HeapFree(GetProcessHeap(), 0, big);
 }
 
+// Every variable whose name starts with one of `prefixes` (ASCII, case-insensitive), cleared like the
+// named ones. The names are collected first from a copy of the block, then cleared.
+template <std::size_t N>
+void clear_prefixed(BootInfo& boot, const char* const (&prefixes)[N]) {
+    wchar_t* block = GetEnvironmentStringsW();
+    if (!block) return;
+    char names[32][64];
+    unsigned count = 0;
+    for (const wchar_t* e = block; *e && count < 32; e += lstrlenW(e) + 1) {
+        if (*e == L'=') continue;  // the per-drive current directories
+        char name[64];
+        int n = 0;
+        bool ascii = true;
+        for (; e[n] && e[n] != L'=' && n < 63; ++n) {
+            if (e[n] > 0x7F) ascii = false;
+            name[n] = static_cast<char>(e[n]);
+        }
+        name[n] = 0;
+        if (!ascii || e[n] != L'=') continue;
+        for (const char* p : prefixes) {
+            int i = 0;
+            auto up = [](char c) { return c >= 'a' && c <= 'z' ? static_cast<char>(c - 32) : c; };
+            while (p[i] && name[i] && up(p[i]) == up(name[i])) ++i;
+            if (!p[i]) {
+                copy_ascii(names[count++], sizeof(names[0]), name);
+                break;
+            }
+        }
+    }
+    FreeEnvironmentStringsW(block);
+    for (unsigned i = 0; i < count; ++i) clear_var(boot, names[i]);
+}
+
 void set_var(const char* name, const char* value) {
     wchar_t wn[64], wv[512];
     int i = 0;
@@ -124,6 +159,7 @@ void harden_process(BootInfo& boot) {
     if (config::enabled(config::Module::env_hardening)) {
         for (const char* v : kJavaEnvVars) clear_var(boot, v);
         for (const char* v : kVulkanEnvVars) clear_var(boot, v);
+        clear_prefixed(boot, kDotnetEnvPrefixes);
         set_var("VK_LOADER_LAYERS_DISABLE", kVulkanLayersDisable);
         set_var("VK_LOADER_LAYERS_ALLOW", kVulkanLayersAllow);
         boot.hardening |= kBootEnvCleared | kBootVulkanFiltered;
