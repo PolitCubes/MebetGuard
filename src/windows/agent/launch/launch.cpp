@@ -327,6 +327,50 @@ void check_agent_args(Context& ctx) {
     for (auto it = remove.rbegin(); it != remove.rend(); ++it) ctx.argv.erase(ctx.argv.begin() + *it);
 }
 
+// The session's arguments from the launcher's pipe (docs/launcher-integration.md): MEBET_SESSION_PIPE names
+// the read end, inherited through the launcher stage; the launcher writes the arguments the game must have
+// (--accessToken, --uuid…) separated by NUL, ends with an empty one or closes its end. Read here — the
+// agent loaded, its hooks and checks on — and handed to JLI_Launch: they are in no command line, so no
+// program of the user's reads the token from the process list, and a game started without the guard
+// never gets it. 10 s at most: a launcher that never writes leaves the game without them, not hanging.
+namespace {
+std::vector<std::string> session_args() {
+    std::vector<std::string> out;
+    wchar_t v[32];
+    if (GetEnvironmentVariableW(L"MEBET_SESSION_PIPE", v, 32) == 0) return out;
+    SetEnvironmentVariableW(L"MEBET_SESSION_PIPE", nullptr);  // not the game's, nor its children's
+    const auto h = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(wcstoull(v, nullptr, 16)));
+    if (!h) return out;
+    std::string data;
+    const ULONGLONG deadline = GetTickCount64() + 10000;
+    bool done = false;
+    while (!done && data.size() < 64 * 1024 && GetTickCount64() < deadline) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) break;  // the writer closed: all read
+        if (!avail) {
+            Sleep(10);
+            continue;
+        }
+        char buf[4096];
+        DWORD got = 0;
+        if (!ReadFile(h, buf, avail < sizeof(buf) ? avail : static_cast<DWORD>(sizeof(buf)), &got, nullptr) || !got) break;
+        data.append(buf, got);
+        done = data.size() >= 2 && data[data.size() - 1] == '\0' && data[data.size() - 2] == '\0';
+    }
+    CloseHandle(h);
+    std::size_t at = 0;
+    while (at < data.size()) {
+        const std::size_t end = data.find('\0', at);
+        const std::string arg = data.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        if (arg.empty()) break;  // the terminator
+        out.push_back(arg);
+        if (end == std::string::npos) break;
+        at = end + 1;
+    }
+    return out;
+}
+}  // namespace
+
 int run_jvm(Context& ctx) {
     // ТЗ §4 step 9: our -agentpath right after the program name — the JVM calls
     // Agent_OnLoad in the DLL that is already loaded. By its file name only: the JVM's LoadLibraryA
@@ -343,6 +387,7 @@ int run_jvm(Context& ctx) {
     std::vector<std::string> ours{"-agentpath:" + win::to_ansi(win::file_name_of(ctx.agent_path), nullptr)};
     for (auto& o : jvmargs::guard_options(version)) ours.push_back(std::move(o));
     argv.insert(at, ours.begin(), ours.end());
+    for (auto& a : session_args()) argv.push_back(std::move(a));  // the game's own arguments, at the end
     std::vector<char*> raw;
     raw.reserve(argv.size() + 1);
     for (auto& a : argv) raw.push_back(&a[0]);

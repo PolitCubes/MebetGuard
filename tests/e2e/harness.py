@@ -185,10 +185,10 @@ class Proc:
     """A target started with the test's own token: output lines as they come, wait / kill /
     finish (winpriv.UserProc has the same shape for the standard-user token)."""
 
-    def __init__(self, cmd, env, cwd):
+    def __init__(self, cmd, env, cwd, inherit=False):
         self.lines = []
         self._p = subprocess.Popen([str(c) for c in cmd], env=env, cwd=cwd, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT)
+                                   stderr=subprocess.STDOUT, close_fds=not inherit)
         self.pid = self._p.pid
         self.handle = int(getattr(self._p, "_handle", 0))  # Windows: the parent's own process handle
         self._t = threading.Thread(target=self._read, daemon=True)
@@ -1045,7 +1045,7 @@ def _build_native(ctx):
 # --- launching -----------------------------------------------------------------------------------
 
 def launch(ctx, mode, jvm_args=(), extra_env=None, action=None, iters=8, timeout=None, probe=None,
-           game=None, other=None, cp_extra=(), app_args=(), java_home=None):
+           game=None, other=None, cp_extra=(), app_args=(), java_home=None, session_args=()):
     """mode 'baseline' uses plain java; 'guarded' uses the guard wrapper. game / other are the
     privilege levels ("user" / "admin", Windows) of the game and of the probing program. cp_extra
     goes on the classpath after the target's classes, app_args after the main class (the game's own
@@ -1081,7 +1081,22 @@ def launch(ctx, mode, jvm_args=(), extra_env=None, action=None, iters=8, timeout
     cmd = [head] + pre + list(jvm_args) + tail
     limit = timeout or (10 + iters)
     start = time.monotonic()
-    proc = winpriv.UserProc(cmd, env, str(ctx.work)) if game == "user" else Proc(cmd, env, str(ctx.work))
+    # The launcher's session pipe (docs/launcher-integration.md): the guarded game only — a game started
+    # without the guard has no one to read it, as a client started by hand gets no token.
+    session_read = None
+    if session_args and mode == "guarded" and os.name == "nt":
+        import msvcrt
+        r, w = os.pipe()
+        session_read = r
+        handle = msvcrt.get_osfhandle(r)
+        os.set_handle_inheritable(handle, True)
+        os.write(w, b"".join(a.encode("utf-8") + b"\0" for a in session_args) + b"\0")
+        os.close(w)
+        env["MEBET_SESSION_PIPE"] = "%x" % handle
+    proc = winpriv.UserProc(cmd, env, str(ctx.work)) if game == "user" else \
+        Proc(cmd, env, str(ctx.work), inherit=session_read is not None)
+    if session_read is not None:
+        os.close(session_read)
     if probe and probe.startswith("early:"):
         # Right after the start, not waiting for the game: what it probes is the first moments.
         proc.lines.append(PROBES[probe](0, proc) + "\n")
@@ -1128,7 +1143,7 @@ def run_scenario(ctx, sc, mode, variant=(None, None)):
         action = None
     return launch(ctx, mode, s.get("jvm_args", ()), s.get("extra_env"), action,
                   s.get("iters", 8), sc.get("timeout"), sc.get("probe"), variant[0], variant[1],
-                  s.get("cp_extra", ()), s.get("app_args", ()), s.get("java_home"))
+                  s.get("cp_extra", ()), s.get("app_args", ()), s.get("java_home"), s.get("session_args", ()))
 
 
 # --- scenarios -----------------------------------------------------------------------------------
@@ -1504,6 +1519,13 @@ SCENARIOS = [
     _sc(id="input_interception", kind="attack", module="input_drivers", os=WIN, guard="close:input_driver",
         marker="TARGET exit", title="Драйвер Interception (фильтр keyboard на классе клавиатуры, тестовая сборка)",
         build=lambda ctx, native, jar: dict(action="none", extra_env={"MEBET_TEST_INPUT_FILTER": "keyboard"})),
+    # The session's token through the launcher's pipe, not the command line: the guarded game has it, its
+    # command line does not; the game without the guard has nobody to read the pipe, and no token.
+    _sc(id="session_token_pipe", kind="legit", module="jvm_launch", os=WIN, guard="allow",
+        marker="TARGET session token received (40 chars), in the command line: no",
+        proof=[r"TARGET exit"], expect=lambda game, other: dict(baseline="denied"),
+        title="Токен сессии через пайп лаунчера: у игры есть, в командной строке процесса нет",
+        build=lambda ctx, native, jar: dict(action="none", session_args=["--accessToken", "t" * 40, "--uuid", "u" * 32])),
     _sc(id="jvm_agents_javaagent", kind="attack", module="jvm_agents", guard="close:foreign_agent_arg",
         title="Чужой -javaagent (Java-агент)", marker="ATTACK agent premain ran",
         build=lambda ctx, native, jar: dict(jvm_args=[_agent(jar)])),
