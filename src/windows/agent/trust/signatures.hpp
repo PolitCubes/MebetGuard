@@ -19,7 +19,7 @@
 namespace mebet::trust {
 
 struct Signer {
-    std::string cn, o, ou, c;  // leaf subject, UTF-8
+    std::string cn, o, ou, c, st, l;  // leaf subject, UTF-8 (st: state or province, l: locality)
     std::string issuer_cn;
     std::string serial;  // upper-case hex, big-endian, no leading zeros
     Sha256Digest leaf_sha256{};

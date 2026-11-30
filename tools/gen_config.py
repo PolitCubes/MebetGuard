@@ -233,7 +233,7 @@ def gen_publishers(cfg, roots):
     for i, p in enumerate(cfg["publishers"]):
         where = "publishers.json publishers[%d]" % i
         check_keys(p, where, ["id", "name", "group", "signers", "roots", "added", "review_by"],
-                   ["covers", "cert_observations", "min_product_version"])
+                   ["covers", "cert_observations", "min_product_version", "pin_serials"])
         pid = ident(p["id"], where)
         if pid in seen:
             fail("%s: duplicate id" % where)
@@ -250,18 +250,30 @@ def gen_publishers(cfg, roots):
             fail("%s: at least one signer" % where)
         for j, s in enumerate(p["signers"]):
             sw = "%s signers[%d]" % (where, j)
-            check_keys(s, sw, ["cn", "o"], ["issuer_cn"])
+            check_keys(s, sw, ["cn", "o"], ["issuer_cn", "c", "st", "l"])
+            if ("st" in s or "l" in s) and "c" not in s:
+                fail("%s: st / l only with c" % sw)
+            if "c" in s and not re.fullmatch(r"[A-Z]{2}", s["c"]):
+                fail("%s: c is an ISO 3166 two-letter code" % sw)
             if norm_name(s["o"]) == norm_name("Open Source Developer") and "issuer_cn" not in s:
                 fail("%s: Certum Open Source signers need issuer_cn (ТЗ §6)" % sw)
             signers.append((len(pubs), norm_name(s["cn"]), norm_name(s["o"]),
-                            norm_name(s["issuer_cn"]) if "issuer_cn" in s else None))
+                            norm_name(s["issuer_cn"]) if "issuer_cn" in s else None,
+                            norm_name(s["c"]) if "c" in s else None, norm_name(s["st"]) if "st" in s else None,
+                            norm_name(s["l"]) if "l" in s else None))
         obs = []
         for o in p.get("cert_observations", []):
             o = o.strip().upper()
             if not re.fullmatch(r"[0-9A-F]{4,64}", o):
                 fail("%s: cert_observations entries are hex serial prefixes" % where)
             obs.append(o.lstrip("0") or "0")
-        pubs.append({"id": pid, "name": p["name"], "group": p["group"], "mask": mask, "mpv": mpv, "obs": obs})
+        pin = p.get("pin_serials", False)
+        if not isinstance(pin, bool):
+            fail("%s: pin_serials is true or false" % where)
+        if pin and not obs:
+            fail("%s: pin_serials needs cert_observations (the serials it pins)" % where)
+        pubs.append({"id": pid, "name": p["name"], "group": p["group"], "mask": mask, "mpv": mpv, "obs": obs,
+                     "pin": pin})
     return pubs, signers
 
 
@@ -567,12 +579,14 @@ def main():
     t.append("};")
     t.append("inline constexpr PublisherDef kPublishers[] = {")
     for p in pubs:
-        t.append("    { %s, %s, %s, 0x%08xu, %s }," % (c_str(p["id"]), c_str(p["name"]), c_str(p["group"]), p["mask"],
-                                                     c_str(p["mpv"]) if p["mpv"] else "nullptr"))
+        t.append("    { %s, %s, %s, 0x%08xu, %s, %s }," % (c_str(p["id"]), c_str(p["name"]), c_str(p["group"]), p["mask"],
+                                                         c_str(p["mpv"]) if p["mpv"] else "nullptr",
+                                                         "true" if p["pin"] else "false"))
     t.append("};")
     obs_rows = [(i, o) for i, p in enumerate(pubs) for o in p["obs"]]
     t.append("// Serial prefixes already seen per publisher (ТЗ §6 cert_observations): history only;")
-    t.append("// a serial outside this list is reported as a new certificate, never blocked.")
+    t.append("// a serial outside this list is reported as a new certificate — refused only for a publisher")
+    t.append("// with pin_serials.")
     if obs_rows:
         t.append("inline constexpr ObservationDef kObservations[] = {")
         for i, o in obs_rows:
@@ -583,8 +597,9 @@ def main():
         t.append("inline constexpr ObservationDef kObservations[1] = {};")
         t.append("inline constexpr unsigned kObservationCount = 0;")
     t.append("inline constexpr SignerDef kSigners[] = {")
-    for pi, cn, o, issuer in signers:
-        t.append("    { %d, %s, %s, %s }," % (pi, c_str(cn), c_str(o), c_str(issuer) if issuer else "nullptr"))
+    for pi, cn, o, issuer, c, st, l in signers:
+        opt = lambda v: c_str(v) if v else "nullptr"
+        t.append("    { %d, %s, %s, %s, %s, %s, %s }," % (pi, c_str(cn), c_str(o), opt(issuer), opt(c), opt(st), opt(l)))
     t.append("};")
     if deny:
         t.append("inline constexpr DenyDef kDenylist[] = {")

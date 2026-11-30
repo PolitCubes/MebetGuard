@@ -269,6 +269,8 @@ void fill_signer(CRYPT_PROVIDER_DATA* prov, Signer& s, bool system_chain_valid) 
     s.o = name_attr(leaf, szOID_ORGANIZATION_NAME, false);
     s.ou = name_attr(leaf, szOID_ORGANIZATIONAL_UNIT_NAME, false);
     s.c = name_attr(leaf, szOID_COUNTRY_NAME, false);
+    s.st = name_attr(leaf, szOID_STATE_OR_PROVINCE_NAME, false);
+    s.l = name_attr(leaf, szOID_LOCALITY_NAME, false);
     s.issuer_cn = name_attr(leaf, szOID_COMMON_NAME, true);
     s.serial = serial_hex(leaf);
     s.leaf_sha256 = Sha256::of(leaf->pbCertEncoded, leaf->cbCertEncoded);

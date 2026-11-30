@@ -59,6 +59,7 @@ struct PublisherDef {
     const char* group;  // gpu, overlay, antivirus, input, shell, utility, peripheral, audio, java
     std::uint32_t root_mask;  // bit i = kRoots[i] is acceptable
     const char* min_product_version;  // optional VERSIONINFO ProductVersion floor
+    bool pin_serials;  // only certificates whose serial is in kObservations: a new one is not this publisher
 };
 
 // One accepted (CN, O[, issuer CN]) variant of a publisher, already normalized with
@@ -68,6 +69,12 @@ struct SignerDef {
     const char* cn;
     const char* o;
     const char* issuer_cn;  // nullptr = any issuer
+    // The leaf's country, state or province and locality, normalized the same way; nullptr = not compared.
+    // Taken from the publisher's real certificates: an organization by its country, a person also by
+    // state and locality (a name alone is anybody's).
+    const char* c;
+    const char* st;
+    const char* l;
 };
 
 // Serial prefix of a certificate already seen for a publisher (history, not a match key).
