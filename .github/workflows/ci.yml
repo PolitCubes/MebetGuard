@@ -161,7 +161,7 @@ jobs:
       features: >-
         ["clean_launch", "thread_churn", "jit_hot", "trusted_native_load", "ffm_benign", "process_hold",
          "native_load_churn", "resource_read_unsigned", "module_file_unreadable", "client_files_listed", "slow_verify_allowed", "microsoft_hypervisor", "client_packs_listed", "compat_layer_win7",
-         "image_hook_honest", "image_hook_honest_rip", "system_forwarders_loaded", "session_token_pipe"]
+         "image_hook_honest", "image_hook_honest_rip", "system_forwarders_loaded", "session_token_pipe", "file_dialog_open"]
 
   e2e-win-start:
     needs: build-windows-binaries
@@ -183,7 +183,7 @@ jobs:
         ["module_trust_load", "jvm_agent_module", "ex_image_map", "overwrite_cached_dll", "cached_dll_patched_inplace",
          "cached_dll_patched_mapped",
          "module_trust_ms_elsewhere", "module_trust_code_host", "slow_verify_refused", "module_trust_crafted_header",
-         "module_trust_java_elsewhere", "image_low_label", "image_view_not_file"]
+         "module_trust_java_elsewhere", "image_low_label", "image_view_not_file", "com_server_unsigned"]
 
   e2e-win-code:
     needs: build-windows-binaries

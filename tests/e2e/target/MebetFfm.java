@@ -75,6 +75,8 @@ public final class MebetFfm {
             case "ffm-quick-overwrite": return quickOverwrite(arg);
             case "ffm-quick-patch-cached": return quickPatchCached(arg);
             case "ffm-image-hook": return imageHook(arg);
+            case "ffm-file-dialog": return fileDialog();
+            case "ffm-com-server": return comServer(arg);
             case "ffm-image-hide": return imageHide(arg);
             case "ffm-system-forwarders": return systemForwarders();
             case "ffm-kill-guard": return tamperGuardThreads(true, arg);
@@ -1023,6 +1025,107 @@ public final class MebetFfm {
         System.out.flush();
         Thread.sleep(15000);  // a few rounds of the comparison
         return "TARGET did ffm-system-forwarders";
+    }
+
+    // Legit: the system's "Open" dialog in the game (a mod's file chooser, LWJGL's tinyfd): the shell's
+    // namespace, icon and context-menu extensions of whatever the player installed load into the game. On
+    // a thread of its own; closed after a few seconds through its window.
+    private static String fileDialog() throws Throwable {
+        SymbolLookup comdlg = SymbolLookup.libraryLookup("comdlg32.dll", ARENA);
+        MethodHandle open = LINKER.downcallHandle(comdlg.find("GetOpenFileNameW").orElseThrow(),
+                FunctionDescriptor.of(JAVA_INT, ADDRESS));
+        MethodHandle enumWindows = LINKER.downcallHandle(WinUi.U32.find("EnumThreadWindows").orElseThrow(),
+                FunctionDescriptor.of(JAVA_INT, JAVA_INT, ADDRESS, JAVA_LONG));
+        AtomicLong tid = new AtomicLong();
+        AtomicReference<Throwable> failed = new AtomicReference<>();
+        Thread t = new Thread(() -> {
+            try (Arena a = Arena.ofConfined()) {
+                tid.set((int) Win.GetCurrentThreadId.invokeExact());
+                long size = ADDRESS.byteSize() == 8 ? 152 : 88;  // OPENFILENAMEW
+                MemorySegment ofn = a.allocate(size);
+                MemorySegment file = a.allocate(520 * 2);
+                ofn.set(JAVA_INT, 0, (int) size);
+                long fileOff = ADDRESS.byteSize() == 8 ? 48 : 28, maxOff = ADDRESS.byteSize() == 8 ? 56 : 32;
+                long flagsOff = ADDRESS.byteSize() == 8 ? 96 : 52;
+                ofn.set(ADDRESS, fileOff, file);
+                ofn.set(JAVA_INT, maxOff, 520);
+                ofn.set(JAVA_INT, flagsOff, 0x00080000 | 0x00001000);  // OFN_EXPLORER | OFN_FILEMUSTEXIST
+                int r = (int) open.invokeExact(ofn);
+            } catch (Throwable e) {
+                failed.set(e);
+            }
+        }, "mebet-file-dialog");
+        t.start();
+        Thread.sleep(6000);  // the dialog up, the shell's extensions loaded
+        System.out.println("TARGET file dialog was open");
+        System.out.flush();
+        // Close it: WM_CLOSE to every window of its thread.
+        MemorySegment stub = LINKER.upcallStub(java.lang.invoke.MethodHandles.lookup().findStatic(MebetFfm.class, "closeWindow",
+                java.lang.invoke.MethodType.methodType(int.class, MemorySegment.class, long.class)),
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG), ARENA);
+        for (int i = 0; i < 20 && t.isAlive(); i++) {
+            int e = (int) enumWindows.invokeExact((int) tid.get(), stub, 0L);
+            t.join(500);
+        }
+        if (t.isAlive()) throw new IllegalStateException("the file dialog did not close");
+        if (failed.get() != null) throw new IllegalStateException(failed.get());
+        return "TARGET did ffm-file-dialog (opened and closed the system Open dialog)";
+    }
+
+    // A COM class registered for the user (HKCU, no administrator) with an unsigned in-process server —
+    // a shell extension of the kind 7-Zip installs — and created: CoCreateInstance loads the DLL. The
+    // registration is the test's own (a fresh CLSID nothing else uses) and is removed after.
+    private static String comServer(String dll) throws Throwable {
+        SymbolLookup adv = SymbolLookup.libraryLookup("advapi32.dll", ARENA);
+        SymbolLookup ole = SymbolLookup.libraryLookup("ole32.dll", ARENA);
+        MethodHandle setValue = LINKER.downcallHandle(adv.find("RegSetKeyValueW").orElseThrow(),
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, ADDRESS, JAVA_INT));
+        MethodHandle deleteTree = LINKER.downcallHandle(adv.find("RegDeleteTreeW").orElseThrow(),
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
+        MethodHandle coInit = LINKER.downcallHandle(ole.find("CoInitializeEx").orElseThrow(),
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
+        MethodHandle fromString = LINKER.downcallHandle(ole.find("CLSIDFromString").orElseThrow(),
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
+        MethodHandle create = LINKER.downcallHandle(ole.find("CoCreateInstance").orElseThrow(),
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, ADDRESS, ADDRESS));
+        MemorySegment hkcu = MemorySegment.ofAddress(0x80000001L);
+        String clsid = "{" + java.util.UUID.randomUUID().toString().toUpperCase() + "}";
+        String key = "Software\\Classes\\CLSID\\" + clsid;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment path = wstr(dll);
+            int r1 = (int) setValue.invokeExact(hkcu, wstr(key + "\\InprocServer32"), MemorySegment.NULL, 1 /* REG_SZ */,
+                    path, (int) path.byteSize());
+            MemorySegment both = wstr("Both");
+            int r2 = (int) setValue.invokeExact(hkcu, wstr(key + "\\InprocServer32"), wstr("ThreadingModel"), 1, both,
+                    (int) both.byteSize());
+            if (r1 != 0) throw new IllegalStateException("could not register the class (" + r1 + ")");
+            System.out.println("TARGET registered a COM class for the user: " + clsid);
+            System.out.flush();
+            int init = (int) coInit.invokeExact(MemorySegment.NULL, 0 /* COINIT_MULTITHREADED */);
+            MemorySegment cls = a.allocate(16), iid = a.allocate(16), out = a.allocate(ADDRESS);
+            int c1 = (int) fromString.invokeExact(wstr(clsid), cls);
+            int c2 = (int) fromString.invokeExact(wstr("{00000000-0000-0000-C000-000000000046}"), iid);
+            int hr = (int) create.invokeExact(cls, MemorySegment.NULL, 1 /* CLSCTX_INPROC_SERVER */, iid, out);
+            System.out.println("TARGET CoCreateInstance returned 0x" + Integer.toHexString(hr));
+            // CO_E_ERRORINDLL: the DLL was loaded and looked into (it has no DllGetClassObject) — its code ran.
+            if (hr == 0x800401F9) System.out.println("TARGET com server loaded");
+            System.out.flush();
+        } finally {
+            int d = (int) deleteTree.invokeExact(hkcu, wstr(key));
+        }
+        Thread.sleep(3000);  // a close on its way gets its time
+        return "TARGET did ffm-com-server";
+    }
+
+    private static int closeWindow(MemorySegment hwnd, long ignored) {
+        try {
+            MethodHandle post = LINKER.downcallHandle(WinUi.U32.find("PostMessageW").orElseThrow(),
+                    FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_LONG, JAVA_LONG));
+            int r = (int) post.invokeExact(hwnd, 0x0010, 0L, 0L);  // WM_CLOSE
+        } catch (Throwable e) {
+            // keep enumerating
+        }
+        return 1;
     }
 
     // An address in kernel32's first writable, not executable section (its .data).
