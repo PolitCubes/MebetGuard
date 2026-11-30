@@ -206,10 +206,16 @@ static void stub_bytes(BYTE *s, size_t *n, ULONG_PTR flag) {
     s[(*n)++] = 0xEB;
     s[(*n)++] = 0xFE;
 #elif defined(_M_ARM64) || defined(__aarch64__)
-    /* ldr w2, [x1]; subs w2, w2, #1; str w2, [x1]; b .  — x1 is set by the context */
-    const unsigned insns[] = {0xB9400022u, 0x71000442u, 0xB9000022u, 0x14000000u};
+    /* ldr x1, =flag; ldr w2, [x1]; subs w2, w2, #1; str w2, [x1]; b .; nop; .quad flag
+     * The flag's address is a literal of the stub itself, as on x64 (mov rdx, imm64): x1 set in the
+     * context does not survive LoadLibraryW (x0-x17 are the callee's to clobber), the stub then
+     * decremented a word nowhere, the flag never dropped and the injector hung until it was killed. */
+    const unsigned insns[] = {0x580000C1u, 0xB9400022u, 0x71000442u, 0xB9000022u, 0x14000000u, 0xD503201Fu};
     memcpy(s + *n, insns, sizeof(insns));
     *n += sizeof(insns);
+    const UINT64 f = (UINT64)flag;
+    memcpy(s + *n, &f, 8);
+    *n += 8;
 #else
 #error "unknown architecture"
 #endif
@@ -239,8 +245,8 @@ static void shape_context(CONTEXT *c, BYTE *frame, ULONG_PTR remote_frame, ULONG
     c->Rdx = 0;
     c->R8 = 0;
     c->Rsp = (DWORD64)((ULONG_PTR)remote_stack);
-    /* The return slot is in the target's view and holds the target's stub address. */
-    *(ULONG_PTR *)((BYTE *)frame + ((ULONG_PTR)remote_stack - (ULONG_PTR)remote_frame)) = remote_stub;
+    /* The return slot ([rsp] -> the stub) is written by try_thread: the stack is not in the section. */
+    (void)remote_stub;
 #elif defined(_M_IX86) || defined(__i386__)
     c->Eip = (DWORD)(ULONG_PTR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
     ((DWORD *)frame)[0] = (DWORD)stub; /* the return address: where `ret 0x0C` lands */
@@ -267,7 +273,9 @@ static void shape_context(CONTEXT *c, BYTE *frame, ULONG_PTR remote_frame, ULONG
 typedef struct HijackCtx {
     HANDLE proc, section;
     BYTE *own, *remote, *remote_stack;
-    SIZE_T frame_off, path_off, flag_off, stack_size;
+    BYTE *stack_base; /* the call's stack in the target: never freed, a parked thread may sit on it */
+    SIZE_T frame_off, path_off, flag_off, stack_size, total;
+    int in_flight; /* a thread was left inside the call: the target's view must stay mapped */
 } HijackCtx;
 
 static int hijack_setup(HijackCtx *h, HANDLE proc, const wchar_t *dll) {
@@ -276,10 +284,22 @@ static int hijack_setup(HijackCtx *h, HANDLE proc, const wchar_t *dll) {
     h->path_off = h->frame_off + FRAME_LEN;
     h->flag_off = h->path_off + path_bytes;
     const SIZE_T pages = (h->flag_off + 16 + 0xFFF) & ~(SIZE_T)0xFFF;
-    /* The stack for the call goes at the end of the section: the call itself may push below it, so
-     * several pages are kept free under the entry point. */
-    h->stack_size = 0x4000;
-    const SIZE_T total = pages + h->stack_size;
+    /* The stack for the call is memory of its own, read-write and never executable — not a part of
+     * the section. The guard stops foreign executable memory by making it read-only; with the stack
+     * in the section the thread inside LoadLibraryW then had no writable stack, the fault could not
+     * even be dispatched, and the kernel ended the game with 0xC0000005 (no report, no dump) instead
+     * of the thread being parked at the stub and the guard closing the game with its own code.
+     * A thread's full 1 MB: under the guard the loader runs the library's trust check on this
+     * stack (signature checks go deep), and past the end of an allocation there is no guard page —
+     * an overflow is the same silent 0xC0000005. Top-down: above every thread stack of the game,
+     * so __chkstk (x64: it probes from the TEB's StackLimit down to the new rsp when rsp is below
+     * it) never walks the gap between the thread's own stack and this one. */
+    h->stack_size = 0x100000;
+    const SIZE_T total = pages;
+    h->total = total;
+    h->stack_base =
+        VirtualAllocEx(proc, NULL, h->stack_size, MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE);
+    if (!h->stack_base) return fail("VirtualAllocEx(stack)");
     NtCreateSectionFn create =
         (NtCreateSectionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateSection");
     NtMapViewOfSectionFn map =
@@ -299,7 +319,7 @@ static int hijack_setup(HijackCtx *h, HANDLE proc, const wchar_t *dll) {
      * function is entered with rsp % 16 == 8 (the call pushed it); started at rsp % 16 == 0, the
      * loader's first `and rsp, -16` and the cleanup afterwards disagree by 8, and the return goes
      * to a wrong slot (the stub was never reached, the game died with 0xC0000005). */
-    h->remote_stack = (BYTE *)(((ULONG_PTR)(h->remote + total - 0x100)) & ~(ULONG_PTR)0xF);
+    h->remote_stack = (BYTE *)(((ULONG_PTR)(h->stack_base + h->stack_size - 0x100)) & ~(ULONG_PTR)0xF);
 #if defined(_M_X64) || defined(__x86_64__)
     h->remote_stack -= 8;
 #endif
@@ -311,7 +331,7 @@ static void hijack_teardown(HijackCtx *h) {
     NtUnmapViewOfSectionFn unmap =
         (NtUnmapViewOfSectionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtUnmapViewOfSection");
     if (unmap) {
-        if (h->remote) unmap(h->proc, h->remote);
+        if (h->remote && !h->in_flight) unmap(h->proc, h->remote);
         if (h->own) unmap(GetCurrentProcess(), h->own);
     }
     if (h->section) CloseHandle(h->section);
@@ -327,7 +347,24 @@ static DWORD ResumeToRun(HANDLE t) {
     return count;
 }
 
-/* Run the loader on one thread and put it back: true when the call came back through the stub. */
+static ULONG_PTR ctx_sp(const CONTEXT *c) {
+#if defined(_M_X64) || defined(__x86_64__)
+    return (ULONG_PTR)c->Rsp;
+#elif defined(_M_IX86) || defined(__i386__)
+    return (ULONG_PTR)c->Esp;
+#else
+    return (ULONG_PTR)c->Sp;
+#endif
+}
+
+static int target_alive(HANDLE proc) {
+    DWORD code = 0;
+    return !proc || !GetExitCodeProcess(proc, &code) || code == STILL_ACTIVE;
+}
+
+/* Run the loader on one thread and put it back: 1 when the call came back through the stub, 2 when the
+ * thread took the call but it did not come back (the game ended inside it, or it is still in the
+ * loader — the section stays mapped then), 0 when the thread did not take it. */
 static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
     /* Not THREAD_ALL_ACCESS: most threads of a JVM do not grant it, and OpenThread failed with
      * ERROR_INVALID_PARAMETER (87) on nearly every one of them. The rights used here are these. */
@@ -386,19 +423,26 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
         printf("INJECTOR sample: k=%lu u=%lu\n", k.dwLowDateTime, u.dwLowDateTime);
     }
     const CONTEXT after = found;
-    /* The stack goes in our section (under several free pages): a thread's own stack top is close to
-     * a guard page, and the loader deep down needs far more than those few bytes. */
+    /* The stack is our own allocation in the target (several free pages): a thread's own stack top
+     * is close to a guard page, and the loader deep down needs far more than those few bytes. */
 #if defined(_M_X64) || defined(__x86_64__)
     start.Rsp = (DWORD64)(ULONG_PTR)h->remote_stack;
     start.Rip = (DWORD64)(ULONG_PTR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
     start.Rcx = (DWORD64)(ULONG_PTR)(h->remote + h->path_off);
     start.Rdx = 0;
     start.R8 = 0;
-    *(ULONG_PTR *)(h->own + (h->remote_stack - h->remote)) = (ULONG_PTR)h->remote; /* [rsp]: the stub */
+    const ULONG_PTR ret_slot = (ULONG_PTR)h->remote; /* [rsp]: the stub */
 #elif defined(_M_IX86) || defined(__i386__)
     start.Esp = (DWORD)(ULONG_PTR)h->remote_stack;
     start.Eip = (DWORD)(ULONG_PTR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
-    *(DWORD *)(h->own + (h->remote_stack - h->remote)) = (DWORD)(ULONG_PTR)h->remote; /* [esp]: the stub */
+    const DWORD ret_slot = (DWORD)(ULONG_PTR)h->remote; /* [esp]: the stub */
+#endif
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+    if (!WriteProcessMemory(h->proc, h->remote_stack, &ret_slot, sizeof(ret_slot), NULL)) {
+        ResumeToRun(t);
+        CloseHandle(t);
+        return 0;
+    }
 #else
     start.Sp = (DWORD64)(ULONG_PTR)h->remote_stack;
     start.Pc = (DWORD64)(ULONG_PTR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
@@ -426,8 +470,31 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
      * what to keep then, so it is read now and only the stack pointer is put back. */
     const DWORD end = GetTickCount() + (moved ? 2000 : 4000);
     while (*flag && GetTickCount() < end) Sleep(5);
-    const int reached = *flag == 0;
+    int reached = *flag == 0;
     SuspendThread(t);
+    if (!reached) {
+        /* Its stack pointer still in our section: the thread took the call and is inside the loader,
+         * which is slow when the guard checks the library (arm64 runners: well past 4 s). Rewinding it
+         * there leaves the loader lock held, and unmapping the section takes its stack away — the game
+         * died with 0xC0000005 before the guard's own close. Waited for until the call comes back or
+         * the game ends. */
+        CONTEXT now;
+        memset(&now, 0, sizeof(now));
+        now.ContextFlags = CTX_FLAGS;
+        const ULONG_PTR sp = GetThreadContext(t, &now) ? ctx_sp(&now) : 0;
+        if (sp >= (ULONG_PTR)h->stack_base && sp < (ULONG_PTR)h->stack_base + h->stack_size) {
+            ResumeThread(t);
+            const DWORD long_end = GetTickCount() + 25000;
+            while (*flag && target_alive(h->proc) && GetTickCount() < long_end) Sleep(20);
+            reached = *flag == 0;
+            if (!reached) {
+                h->in_flight = 1;
+                CloseHandle(t);
+                return 2;
+            }
+            SuspendThread(t);
+        }
+    }
     BOOL restored = 0;
     if (reached) {
         restored = SetThreadContext(t, &after) != 0;
@@ -460,11 +527,13 @@ static int hijack_one(DWORD pid, const wchar_t *dll, DWORD tid) {
     if (!proc) return fail("OpenProcess");
     HijackCtx h;
     memset(&h, 0, sizeof(h));
-    const int setup = hijack_setup(&h, proc, dll);
-    CloseHandle(proc);
-    if (setup) return 1;
+    if (hijack_setup(&h, proc, dll)) {
+        CloseHandle(proc);
+        return 1;
+    }
     const int ok = try_thread(&h, tid, 1, 1);
     hijack_teardown(&h);
+    CloseHandle(proc);
     if (!ok) return fail("the thread did not take the call");
     printf("INJECTOR hijack done (thread %lu moved to LoadLibraryExW and put back)\n", (unsigned long)tid);
     return 0;
@@ -521,7 +590,9 @@ static int hijack(DWORD pid, const wchar_t *dll) {
     }
     CloseHandle(proc);
     printf("INJECTOR hijack done (thread %lu moved to LoadLibraryExW and put back%s)\n", (unsigned long)done,
-           loaded ? "" : ", library not in the list");
+           h.in_flight ? ", the call did not come back: the game ended in it or is still in the loader"
+           : loaded    ? ""
+                       : ", library not in the list");
     return 0;
 }
 
@@ -887,23 +958,32 @@ static void run_everything_thunk(BYTE *b, size_t *n, ULONG_PTR load, DWORD rva, 
     b[(*n)++] = 0x5B; /* pop ebx */
     b[(*n)++] = 0xC3;
 #else
-    /* arm64, the thread's argument in x0 (our args block: [path, slot]):
-     *   ldr x3, [x0, #8]              the slot
-     *   ldr x5, #8 ; blr x5           load (the address follows as literal data)
-     *   mov x4, x0                    keep the base
-     *   ldr x0, [x0] ; ldr x5, #8 ; blr x5   Sleep(300, x0 = path)
-     *   mov x0, x4 ; cbz x0, end      nothing loaded: done
-     *   mov x1, x0                    base as the export's argument
-     *   movz/movk w9, rva ; mov x0, x9 ; blr x1
-     *   ret
+    /* arm64, the thread's argument in x0 (our args block: [path, slot]). x19/x20 are callee-saved, so
+     * the args block and the base survive both calls; lr is saved, so `ret` goes back to the thread's
+     * start. The two addresses are literals after the code — inline between instructions they were
+     * executed as code (EXCEPTION_ILLEGAL_INSTRUCTION at +0xc).
+     *   00 stp x29, x30, [sp, #-32]!     04 stp x19, x20, [sp, #16]
+     *   08 mov x19, x0                   0c ldr x0, [x19]          the path
+     *   10 ldr x16, load ; 14 blr x16    18 ldr x1, [x19, #8]      the slot
+     *   1c str x0, [x1]                  20 mov x20, x0            the base
+     *   24 mov w0, #300 ; 28 ldr x16, sleep ; 2c blr x16
+     *   30 cbz x20, 48                   nothing loaded: done
+     *   34 mov x0, x20                   the export's argument
+     *   38 movz/movk w9, rva ; 40 add x9, x20, x9 ; 44 blr x9
+     *   48 mov x0, x20 ; ldp x19, x20, [sp, #16] ; ldp x29, x30, [sp], #32 ; ret
+     *   58 .quad load ; 60 .quad sleep
      * The hold lets the marker be printed before the guard's close takes the process down. */
     const unsigned insns[] = {
-        0xF9400403u, 0x58000045u, (unsigned)load, (unsigned)((ULONG_PTR)load >> 32), 0xD63F00A0u, 0xAA0003E4u,
-        0xF9400000u, 0x58000045u, (unsigned)sleep_fn, (unsigned)((ULONG_PTR)sleep_fn >> 32), 0xD63F00A0u, 0xAA0403E0u,
-        0xB4000100u, 0xAA0003E1u, 0x52800009u | ((rva & 0xFFFFu) << 5), 0x72A00009u | ((rva >> 16) << 5), 0xAA0903E0u,
-        0xD63F0020u, 0xD65F03C0u};
+        0xA9BE7BFDu, 0xA90153F3u, 0xAA0003F3u, 0xF9400260u, 0x58000250u, 0xD63F0200u,
+        0xF9400661u, 0xF9000020u, 0xAA0003F4u, 0x52802580u, 0x580001D0u, 0xD63F0200u,
+        0xB40000D4u, 0xAA1403E0u, 0x52800009u | ((rva & 0xFFFFu) << 5), 0x72A00009u | ((rva >> 16) << 5),
+        0x8B090289u, 0xD63F0120u, 0xAA1403E0u, 0xA94153F3u, 0xA8C27BFDu, 0xD65F03C0u};
+    (void)three_hundred;
     memcpy(b + *n, insns, sizeof(insns));
     *n += sizeof(insns);
+    const UINT64 lits[2] = {(UINT64)load, (UINT64)sleep_fn};
+    memcpy(b + *n, lits, sizeof(lits));
+    *n += sizeof(lits);
 #endif
 }
 
@@ -1092,6 +1172,9 @@ out:
 
 int wmain(int argc, wchar_t **argv) {
     InitializeCriticalSection(&g_log);
+    /* Unbuffered: a pipe makes stdout fully buffered, and an injector killed by the harness's timeout
+     * then left "(no output)" instead of the line it got to. */
+    setvbuf(stdout, NULL, _IONBF, 0);
     if (argc < 4) {
         printf("INJECTOR usage: mebet_injector <technique> <pid> <dll>\n");
         return 2;
