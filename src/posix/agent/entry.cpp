@@ -17,16 +17,19 @@
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <sys/ptrace.h>
+#include <sys/sysctl.h>
 #endif
 
 #include <jni.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "boot_info.hpp"
@@ -112,6 +115,62 @@ void check_wsl() {
     ev.fingerprint = {"close.wsl"};
     signal(config::Module::linux_wsl, config::Reason::wsl, release, std::move(ev));
 #endif
+}
+
+// Who traces this process, if anyone: Linux — TracerPid in /proc/self/status (a debugger, strace, a
+// memory reader attached with ptrace; the tracer's name from /proc/<pid>/comm); macOS — P_TRACED of the
+// process (sysctl KERN_PROC_PID). PR_SET_DUMPABLE 0 keeps a non-root user from attaching later; a process
+// started under a debugger, or one root attached to, is traced from the start or past that.
+bool traced(std::string* who) {
+#if defined(__linux__)
+    std::ifstream f("/proc/self/status");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.compare(0, 10, "TracerPid:") != 0) continue;
+        const long pid = std::strtol(line.c_str() + 10, nullptr, 10);
+        if (pid <= 0) return false;
+        const std::string comm = read_first_line(("/proc/" + std::to_string(pid) + "/comm").c_str());
+        *who = (comm.empty() ? std::string("pid") : comm) + " (" + std::to_string(pid) + ")";
+        return true;
+    }
+    return false;
+#elif defined(__APPLE__)
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(getpid())};
+    struct kinfo_proc info;
+    std::memset(&info, 0, sizeof(info));
+    size_t size = sizeof(info);
+    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0 || size != sizeof(info)) return false;
+    if (!(info.kp_proc.p_flag & P_TRACED)) return false;
+    *who = "P_TRACED";
+    return true;
+#else
+    (void)who;
+    return false;
+#endif
+}
+
+// Closes (218) when the process is traced: at the start, and every five seconds from a thread of its own
+// for as long as the game runs (an attach later, by root).
+void check_tracer() {
+    std::string who;
+    if (!traced(&who)) return;
+    report::Event ev;
+    ev.type = "close.debugger";
+    ev.title = "Closed: a debugger or tracer is attached";
+    JsonWriter w;
+    w.begin_object().field("tracer", truncate_utf8(who, 128)).end_object();
+    ev.extra_json = w.take();
+    ev.fingerprint = {"close.debugger"};
+    signal(config::Module::debugger, config::Reason::debugger, who, std::move(ev));
+}
+
+void watch_tracer() {
+    std::thread([] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            check_tracer();
+        }
+    }).detach();
 }
 
 void deny_debugging() {
@@ -352,6 +411,8 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot) {
 
     check_wsl();
     deny_debugging();
+    check_tracer();
+    watch_tracer();
     report_cleared_environment(*boot);
     report_libraries();
 
