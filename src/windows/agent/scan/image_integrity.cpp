@@ -26,6 +26,7 @@
 #include "report/cards.hpp"
 #include "scan/scans.hpp"
 #include "strings.hpp"
+#include "trust/engine.hpp"
 #include "trust/file_identity.hpp"
 
 namespace mebet::integrity {
@@ -312,10 +313,68 @@ bool honest_jump(const unsigned char* mem, std::uint32_t at, std::uint32_t run_e
 #endif
 }
 
+// A display driver's module: WHQL-signed in the display driver's folder, or a trusted GPU vendor's.
+// Worker thread only.
+bool display_driver_module(std::uintptr_t base) {
+    modules::Record r;
+    if (!modules::record_at(base, &r)) return false;
+    if (r.trust == trust::Trust::whql) return true;
+    if (r.trust != trust::Trust::publisher) return false;
+    static auto* known = new std::map<std::uintptr_t, std::pair<std::uint64_t, bool>>();
+    const auto it = known->find(base);
+    if (it != known->end() && it->second.first == r.serial) return it->second.second;
+    const trust::Decision d = trust::decide_path(r.path);  // cached: judged at its load
+    const char* g = d.verdict.allowed ? trust::publisher_group(d.verdict.publisher) : nullptr;
+    const bool gpu = g && std::strcmp(g, "gpu") == 0;
+    (*known)[base] = {r.serial, gpu};
+    return gpu;
+}
+
+// NVIDIA's OpenGL driver (nvoglv64) writes its dispatch thunks at run time into slots its file reserves
+// for them — xchg ax,ax and int3 padding, every 0x40 bytes: a load of a per-thread table from one of the
+// TEB's TLS slots, then a jump through it (seen: jmp [rax], [rax+d8], [rax+d32], and with the first
+// argument's low bits as an index). Thousands of them within seconds of a GL context; before this, the
+// comparison took the first for a patch and closed the game (228) on every NVIDIA card. Nothing but
+// such a thunk fits those slots: it jumps only where the driver's own table says, and its code is the
+// driver's. The length of the thunk at `m`, 0 for anything else. x64 only (seen there).
+std::uint32_t tls_dispatch_thunk(const unsigned char* m, std::uint32_t room) {
+#if defined(_M_X64)
+    // mov rax, gs:[slot]: TEB.TlsSlots[64] at 0x1480
+    if (room < 9 || m[0] != 0x65 || m[1] != 0x48 || m[2] != 0x8B || m[3] != 0x04 || m[4] != 0x25) return 0;
+    std::uint32_t slot;
+    std::memcpy(&slot, m + 5, 4);
+    if (slot < 0x1480 || slot >= 0x1680 || slot % 8) return 0;
+    const unsigned char* j = m + 9;
+    const std::uint32_t left = room - 9;
+    if (left >= 2 && j[0] == 0xFF && j[1] == 0x20) return 11;  // jmp [rax]
+    if (left >= 3 && j[0] == 0xFF && j[1] == 0x60) return 12;  // jmp [rax+d8]
+    if (left >= 6 && j[0] == 0xFF && j[1] == 0xA0) return 15;  // jmp [rax+d32]
+    // mov r10, rcx ; and r10d, 7 ; jmp [rax+r10*8+d32]
+    static const unsigned char kIndexed[] = {0x4C, 0x8B, 0xD1, 0x41, 0x83, 0xE2, 0x07, 0x42, 0xFF, 0xA4, 0xD0};
+    if (left >= sizeof(kIndexed) + 4 && std::memcmp(j, kIndexed, sizeof(kIndexed)) == 0)
+        return 9 + static_cast<std::uint32_t>(sizeof(kIndexed)) + 4;
+#else
+    (void)m;
+    (void)room;
+#endif
+    return 0;
+}
+
+// The file's bytes there are such a reserved slot: xchg ax,ax (66 90), then only int3.
+bool reserved_slot(const unsigned char* f, std::uint32_t n) {
+    if (n < 2 || f[0] != 0x66 || f[1] != 0x90) return false;
+    for (std::uint32_t i = 2; i < n; ++i)
+        if (f[i] != 0xCC) return false;
+    return true;
+}
+
 // One run of changed bytes [s, e) of the page: honest, or not.
 bool honest_run(const unsigned char* mem, const unsigned char* file, std::uint32_t s, std::uint32_t e,
                 std::uintptr_t page, std::uintptr_t base) {
     if (hooks::in_own_patch(page + s, page + e)) return true;
+    if (const std::uint32_t n = tls_dispatch_thunk(mem + s, kPage - s);
+        n && s + n >= e && s + n <= kPage && reserved_slot(file + s, n) && display_driver_module(base))
+        return true;
     // The whole run is a table of pointers (an import table inside a code section, a hook's slot) and
     // every slot it touches is honest: into allowed code, or a system RVA of the file turned into a
     // pointer of its own at load (user32's service tables: no relocation entry, an RVA in the file, at

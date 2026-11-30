@@ -408,6 +408,12 @@ const std::wstring& java_home() { return state().java_home; }
 
 bool is_java_dir_file(const std::wstring& path) { return in_java_home(path); }
 
+const char* publisher_group(int index) {
+    if (index < 0 || static_cast<std::size_t>(index) >= sizeof(config::kPublishers) / sizeof(config::kPublishers[0]))
+        return nullptr;
+    return config::kPublishers[index].group;
+}
+
 namespace {
 
 // Hashes a mapped file chunk by chunk, so that on the worker thread a big file on a slow disk is

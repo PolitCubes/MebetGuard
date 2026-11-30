@@ -60,4 +60,8 @@ bool sha256_of(HANDLE file, Sha256Digest& out, std::uint64_t max_bytes);
 bool is_java_dir_file(const std::wstring& path);
 const std::wstring& java_home();
 
+// The group of a trusted publisher (config/publishers.json: "overlay", "antivirus", "shell"…) by the
+// index a Verdict holds; nullptr for none.
+const char* publisher_group(int index);
+
 }  // namespace mebet::trust

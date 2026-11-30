@@ -14,6 +14,7 @@
 #include "core/guard.hpp"
 #include "core/module_table.hpp"
 #include "core/watchdog.hpp"
+#include "core/win_util.hpp"
 #include "hooks/exec_guard.hpp"
 #include "hooks/load_gate.hpp"
 #include "json_writer.hpp"
@@ -38,6 +39,11 @@ nt::NtCreateSectionExFn real_NtCreateSectionEx = nullptr;
 nt::NtMapViewOfSectionExFn real_NtMapViewOfSectionEx = nullptr;
 nt::NtUnmapViewOfSectionExFn real_NtUnmapViewOfSectionEx = nullptr;
 nt::NtAllocateVirtualMemoryExFn real_NtAllocateVirtualMemoryEx = nullptr;
+
+// Test builds: MEBET_TEST_UNJUDGED_IMAGE_PROTECT=1 lets Java's own requests to change an image page's
+// protection through unjudged — as a writer the hooks never see does (another process with a handle):
+// what is left to catch such a patch is the image comparison (e2e image_hook_*). Read once at install.
+bool g_test_unjudged_image_protect = false;
 
 // Canary tokens: an argument pointer only the self-check passes (ТЗ §7 «канарейка»).
 // With our hook in place the call never reaches the kernel; without it the kernel sees
@@ -407,6 +413,7 @@ NTSTATUS NTAPI hook_NtProtectVirtualMemory(HANDLE process, PVOID* base, PSIZE_T 
         // jvm.dll's own .text writable-and-executable and run from its padding, or to restore ntdll's
         // hooked bytes — is judged here. The loader and every module (trusted or merely unrecognized)
         // pass, so no honest self-decrypting or relocating image is denied.
+        if (g_test_unjudged_image_protect) return call();
         const execguard::Requester req = execguard::find_requester();
         if (req.from_jvm_code && !execguard::may_create_exec(req, "NtProtectVirtualMemory", addr, lsize))
             return kAccessDenied;
@@ -521,6 +528,7 @@ void allow_trampoline_regions() {
 }  // namespace
 
 bool install(std::string* failed) {
+    g_test_unjudged_image_protect = config::kTestBuild && !win::env(L"MEBET_TEST_UNJUDGED_IMAGE_PROTECT").empty();
     const auto& a = nt::api();
     real_NtCreateSection = a.NtCreateSection;
     real_NtMapViewOfSection = a.NtMapViewOfSection;
