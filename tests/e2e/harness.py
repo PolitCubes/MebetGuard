@@ -1765,6 +1765,12 @@ SCENARIOS = [
         title="Хук как у оверлея: mov rax / jmp rax в kernel32!Sleep в начале функции доверенной DLL",
         build=lambda ctx, native, jar: dict(action="ffm-image-hook start", java_home=_java_copy(ctx),
                                             extra_env={"MEBET_TEST_UNJUDGED_IMAGE_PROTECT": "1"})),
+    # A system library with forwarder thunks (secur32's fothk), rewritten by the loader to the stubs Windows 11
+    # keeps right behind ntdll's image: no patch.
+    _sc(id="system_forwarders_loaded", kind="legit", module="image_integrity", os=WIN, needs_ffm=True, guard="allow",
+        timeout=90, marker="TARGET did ffm-system-forwarders",
+        title="Системная DLL с переходниками перенаправленных экспортов (secur32) загружена и держится",
+        build=lambda ctx, native, jar: dict(action="ffm-system-forwarders")),
     _sc(id="image_hook_honest_rip", kind="legit", module="image_integrity", os=WIN, needs_ffm=True, guard="allow",
         timeout=90, marker="TARGET did ffm-image-hook (start-rip)",
         title="Хук как у MinHook: jmp [rip+0] с адресом сразу за ним, в начале функции доверенной DLL",
