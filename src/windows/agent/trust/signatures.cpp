@@ -253,6 +253,38 @@ std::uint32_t pinned_by_own_chain(PCCERT_CONTEXT leaf, HCERTSTORE extra, int* ro
     return mask;
 }
 
+// Revocation from what the machine has cached only (the CRLs Windows already fetched for anyone): never
+// the network — a check inside the load hook must not wait on a server, and a game must start offline.
+// WinVerifyTrust runs with WTD_REVOKE_NONE for the same reason; this is the cached answer on top. A
+// certificate revoked after the signature's timestamp signed while it was good (Windows' own rule), so
+// only a revocation before it — or any, when the signature has no timestamp — counts.
+void revocation_from_cache(PCCERT_CONTEXT leaf, Signer& s) {
+    CERT_CHAIN_PARA para{};
+    para.cbSize = sizeof(para);
+    PCCERT_CHAIN_CONTEXT chain = nullptr;
+    if (!CertGetCertificateChain(nullptr, leaf, nullptr, leaf->hCertStore, &para,
+                                 CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT | CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY,
+                                 nullptr, &chain) ||
+        !chain)
+        return;
+    if (chain->cChain > 0 && chain->rgpChain[0]) {
+        const CERT_SIMPLE_CHAIN* sc = chain->rgpChain[0];
+        for (DWORD i = 0; i < sc->cElement; ++i) {
+            const CERT_CHAIN_ELEMENT* e = sc->rgpElement[i];
+            if (!e || !(e->TrustStatus.dwErrorStatus & CERT_TRUST_IS_REVOKED)) continue;
+            std::int64_t when = 0;
+            if (e->pRevocationInfo && e->pRevocationInfo->pCrlInfo && e->pRevocationInfo->pCrlInfo->pCrlEntry)
+                when = unix_seconds(e->pRevocationInfo->pCrlInfo->pCrlEntry->RevocationDate);
+            if (!s.timestamp || !when || when <= s.timestamp) {
+                s.revoked = true;
+                s.revoked_at = when;
+                break;
+            }
+        }
+    }
+    CertFreeCertificateChain(chain);
+}
+
 // system_chain_valid: WinVerifyTrust succeeded, so the chain it built is a validated one. With
 // any other result that still gets here (an untrusted root, a chaining error) the chain is only a
 // list of certificates: Windows names its worst problem and says nothing of the rest — a root it
@@ -282,6 +314,7 @@ void fill_signer(CRYPT_PROVIDER_DATA* prov, Signer& s, bool system_chain_valid) 
         CRYPT_PROVIDER_CERT* tsa = WTHelperGetProvCertFromChain(&sgnr->pasCounterSigners[0], 0);
         if (tsa && tsa->pCert) s.tsa_cn = name_attr(tsa->pCert, szOID_COMMON_NAME, false);
     }
+    revocation_from_cache(leaf, s);
 
     // The Microsoft root policy looks only at the key of the chain's end. Without a validated chain
     // that is enough only when the root is the one thing wrong with it: Windows names its worst

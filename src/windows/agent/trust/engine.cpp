@@ -314,6 +314,10 @@ bool apply_signers(const Signatures& sigs, const std::wstring& path, Verdict& v)
         }
     }
     for (const Signer& s : sigs.signers) {
+        if (s.revoked) {
+            v.rule = "revoked_certificate";  // revoked before it signed this (a cached CRL says so)
+            continue;
+        }
         if (microsoft_signer(s) && !microsoft_place(path)) {
             v.rule = "microsoft_elsewhere";  // the signature is Microsoft's, the place is not
             continue;

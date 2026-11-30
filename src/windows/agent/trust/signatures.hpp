@@ -34,6 +34,10 @@ struct Signer {
     std::vector<std::string> ekus;
     std::int64_t not_before = 0, not_after = 0;  // unix seconds
     std::int64_t timestamp = 0;                  // from the countersignature, 0 if none
+    // A certificate of the chain revoked by a CRL the machine has cached, before the signature's timestamp
+    // (or with none): no longer the publisher's. revoked_at: the CRL entry's date (unix seconds, 0 unknown).
+    bool revoked = false;
+    std::int64_t revoked_at = 0;
     std::string tsa_cn;
 };
 
