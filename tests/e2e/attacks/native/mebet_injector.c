@@ -273,7 +273,8 @@ static void shape_context(CONTEXT *c, BYTE *frame, ULONG_PTR remote_frame, ULONG
 typedef struct HijackCtx {
     HANDLE proc, section;
     BYTE *own, *remote, *remote_stack;
-    SIZE_T frame_off, path_off, flag_off, stack_size;
+    SIZE_T frame_off, path_off, flag_off, stack_size, total;
+    int in_flight; /* a thread was left inside the call: the target's view must stay mapped */
 } HijackCtx;
 
 static int hijack_setup(HijackCtx *h, HANDLE proc, const wchar_t *dll) {
@@ -286,6 +287,7 @@ static int hijack_setup(HijackCtx *h, HANDLE proc, const wchar_t *dll) {
      * several pages are kept free under the entry point. */
     h->stack_size = 0x4000;
     const SIZE_T total = pages + h->stack_size;
+    h->total = total;
     NtCreateSectionFn create =
         (NtCreateSectionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateSection");
     NtMapViewOfSectionFn map =
@@ -317,7 +319,7 @@ static void hijack_teardown(HijackCtx *h) {
     NtUnmapViewOfSectionFn unmap =
         (NtUnmapViewOfSectionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtUnmapViewOfSection");
     if (unmap) {
-        if (h->remote) unmap(h->proc, h->remote);
+        if (h->remote && !h->in_flight) unmap(h->proc, h->remote);
         if (h->own) unmap(GetCurrentProcess(), h->own);
     }
     if (h->section) CloseHandle(h->section);
@@ -333,7 +335,24 @@ static DWORD ResumeToRun(HANDLE t) {
     return count;
 }
 
-/* Run the loader on one thread and put it back: true when the call came back through the stub. */
+static ULONG_PTR ctx_sp(const CONTEXT *c) {
+#if defined(_M_X64) || defined(__x86_64__)
+    return (ULONG_PTR)c->Rsp;
+#elif defined(_M_IX86) || defined(__i386__)
+    return (ULONG_PTR)c->Esp;
+#else
+    return (ULONG_PTR)c->Sp;
+#endif
+}
+
+static int target_alive(HANDLE proc) {
+    DWORD code = 0;
+    return !proc || !GetExitCodeProcess(proc, &code) || code == STILL_ACTIVE;
+}
+
+/* Run the loader on one thread and put it back: 1 when the call came back through the stub, 2 when the
+ * thread took the call but it did not come back (the game ended inside it, or it is still in the
+ * loader — the section stays mapped then), 0 when the thread did not take it. */
 static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
     /* Not THREAD_ALL_ACCESS: most threads of a JVM do not grant it, and OpenThread failed with
      * ERROR_INVALID_PARAMETER (87) on nearly every one of them. The rights used here are these. */
@@ -432,8 +451,31 @@ static int try_thread(HijackCtx *h, DWORD tid, int moved, int strict) {
      * what to keep then, so it is read now and only the stack pointer is put back. */
     const DWORD end = GetTickCount() + (moved ? 2000 : 4000);
     while (*flag && GetTickCount() < end) Sleep(5);
-    const int reached = *flag == 0;
+    int reached = *flag == 0;
     SuspendThread(t);
+    if (!reached) {
+        /* Its stack pointer still in our section: the thread took the call and is inside the loader,
+         * which is slow when the guard checks the library (arm64 runners: well past 4 s). Rewinding it
+         * there leaves the loader lock held, and unmapping the section takes its stack away — the game
+         * died with 0xC0000005 before the guard's own close. Waited for until the call comes back or
+         * the game ends. */
+        CONTEXT now;
+        memset(&now, 0, sizeof(now));
+        now.ContextFlags = CTX_FLAGS;
+        const ULONG_PTR sp = GetThreadContext(t, &now) ? ctx_sp(&now) : 0;
+        if (sp >= (ULONG_PTR)h->remote && sp < (ULONG_PTR)h->remote + h->total) {
+            ResumeThread(t);
+            const DWORD long_end = GetTickCount() + 25000;
+            while (*flag && target_alive(h->proc) && GetTickCount() < long_end) Sleep(20);
+            reached = *flag == 0;
+            if (!reached) {
+                h->in_flight = 1;
+                CloseHandle(t);
+                return 2;
+            }
+            SuspendThread(t);
+        }
+    }
     BOOL restored = 0;
     if (reached) {
         restored = SetThreadContext(t, &after) != 0;
@@ -466,11 +508,13 @@ static int hijack_one(DWORD pid, const wchar_t *dll, DWORD tid) {
     if (!proc) return fail("OpenProcess");
     HijackCtx h;
     memset(&h, 0, sizeof(h));
-    const int setup = hijack_setup(&h, proc, dll);
-    CloseHandle(proc);
-    if (setup) return 1;
+    if (hijack_setup(&h, proc, dll)) {
+        CloseHandle(proc);
+        return 1;
+    }
     const int ok = try_thread(&h, tid, 1, 1);
     hijack_teardown(&h);
+    CloseHandle(proc);
     if (!ok) return fail("the thread did not take the call");
     printf("INJECTOR hijack done (thread %lu moved to LoadLibraryExW and put back)\n", (unsigned long)tid);
     return 0;
@@ -527,7 +571,9 @@ static int hijack(DWORD pid, const wchar_t *dll) {
     }
     CloseHandle(proc);
     printf("INJECTOR hijack done (thread %lu moved to LoadLibraryExW and put back%s)\n", (unsigned long)done,
-           loaded ? "" : ", library not in the list");
+           h.in_flight ? ", the call did not come back: the game ended in it or is still in the loader"
+           : loaded    ? ""
+                       : ", library not in the list");
     return 0;
 }
 
