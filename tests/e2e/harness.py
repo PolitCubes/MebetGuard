@@ -934,6 +934,10 @@ def _sc(**kw):
     kw.setdefault("needs_admin", False)    # the test itself must run as an administrator (its probe)
     kw.setdefault("corrupts_jvm", False)   # the attack breaks the JVM (TerminateThread): no clean exit
     kw.setdefault("stop_after_probe", False)  # baseline: the game runs until the probe is done (launch)
+    # exclusive: the scenario changes the machine for every process on it (an HKLM value the OS reads
+    # at each start), so no other test may run beside it. CI runs a job's tests several at a time
+    # (pytest -n, conftest.py); an exclusive one waits until it is the only test running.
+    kw.setdefault("exclusive", False)
     return kw
 
 
@@ -1275,15 +1279,16 @@ SCENARIOS = [
     # library into the game (AppInit_DLLs only while Secure Boot is off — skipped where it is on):
     # a runner where it does not cannot check anything, and the baseline fails there. Through the
     # guard the library must not be in the game (_extension_expect). Only lines from the game count,
-    # never the helper's own (attack_seen).
-    _sc(id="appcert_dll", kind="attack", module="extension_point_disable", os=WIN, needs_admin=True,
+    # never the helper's own (attack_seen). Exclusive: while the value is set, the OS puts the library
+    # into every process that starts, a game of another test running beside it too.
+    _sc(id="appcert_dll", kind="attack", module="extension_point_disable", os=WIN, needs_admin=True, exclusive=True,
         guard="close:untrusted_module|neutralize", probe="extension:appcert", timeout=150,
         marker="ATTACK injected library loaded (an extension point)",
         proof=[r"PROBE extension appcert \(game pid [1-9]\d*", r"TARGET action: spawn"],
         expect=_extension_expect("appcert"),
         title="AppCertDlls: библиотеку грузит система в игру, когда та запускает программу",
         build=lambda ctx, native, jar: dict(action="spawn", iters=40)),
-    _sc(id="appinit_dll", kind="attack", module="extension_point_disable", os=WIN, needs_admin=True,
+    _sc(id="appinit_dll", kind="attack", module="extension_point_disable", os=WIN, needs_admin=True, exclusive=True,
         guard="close:untrusted_module|neutralize", probe="extension:appinit", timeout=150,
         marker="ATTACK injected library loaded (an extension point)",
         proof=[r"PROBE extension appinit \(game pid [1-9]\d*"], expect=_extension_expect("appinit"),

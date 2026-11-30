@@ -65,10 +65,13 @@ python tests/e2e/run.py --guard <MebetGuard> --java <JAVA_HOME> [--only id,id]
             Matrix: build-linux-binaries     linux x64 prod · x64 dev · arm64 prod · arm64 dev
             Matrix: build-macos-binaries     macos x64 prod · x64 dev · arm64 prod · arm64 dev
 2. e2e      (каждая — после сборки своей ОС; джоб на архитектуру × фичу)
-            Matrix: e2e-windows   x64 · x86 · arm64  ×  каждый сценарий из harness.SCENARIOS для Windows
+            e2e-win-*: группы по смыслу (неудобные пути · легит · запуск JVM · чужие модули ·
+                                  чужой код · внедрение из другой программы · точки расширения ОС ·
+                                  сам страж), в каждой x64 · x86 · arm64 × её сценарии
                                   (на x86 — без сценариев FFM)
-                                  + x64 × paths-<вариант>-quick · paths-<вариант>-long (все сценарии
-                                    в неудобных путях; long — долгие: пауза, churn, окно, tamper_*)
+                                  неудобные пути — x64 × paths-<вариант>-quick · paths-<вариант>-long
+                                  (все сценарии в неудобных путях; long — долгие: пауза, churn,
+                                  окно, tamper_*); стоят первыми — самые долгие джобы
             Matrix: e2e-linux     x64 · arm64  ×  clean_launch · thread_churn · jit_hot · ffm_benign ·
                                   env_hardening_jto · env_hardening_jdk · jvm_agents_javaagent ·
                                   jvm_agents_agentpath
@@ -79,8 +82,26 @@ python tests/e2e/run.py --guard <MebetGuard> --java <JAVA_HOME> [--only id,id]
             (пропущена = упала её сборка) — его требует правило ветки master. Каждое задание сборки
             и e2e он спрашивает у API по отдельности: отмену внутри матрицы (GitHub так и не дал
             раннер) needs.*.result не видит
+   perf     после ci-ok, в ci-ok не входит (tests/perf/README.md)
 4. sign     только на тегах v* (на pull request всегда skipped)
 ```
+
+**Скорость.** У аккаунта бесплатный план GitHub: не больше 20 джобов одновременно, остальные ждут
+раннер. Поэтому:
+
+- на Windows тесты джоба идут **по 4 сразу** (`pytest -n 4`, pytest-xdist): у раннера 4 ядра, а тест
+  почти всё время ждёт, пока игра проживёт своё. Каждый процесс pytest работает в своей папке
+  (`_work/gw0`, `_work/gw1`, …): свои фикстуры, свои файлы действий, с `--paths` — свои копии стража
+  и JDK. Сценарий, который меняет машину целиком (`exclusive=True` в `harness.py`: AppCertDlls,
+  AppInit_DLLs — значение в HKLM система подгружает в каждый новый процесс), идёт один: ждёт, пока
+  закончатся тесты рядом, и новые не начинаются, пока он не кончится (`conftest.py`);
+- неподписанный натив для Windows-e2e (`mebet_fake_cheat.dll`) собирается один раз на архитектуру в
+  dev-сборке (артефакт `e2e-fixture-windows-<arch>`), а не в каждом джобе;
+- pytest ставится из `tests/e2e/requirements.txt` с кэшем pip;
+- perf (~20 мин на джоб) идёт после ci-ok и не занимает раннеры, которых ждут e2e.
+
+Локально так же: `pytest tests/e2e -n 4 …`; без `-n` всё идёт по одному, как раньше.
+
 
 Каждая сборка — отдельный джоб матрицы со своей галочкой и своим артефактом
 `bin-<os>-<arch>-<variant>`; в саммари прогона у каждой раскрывающийся блок: чем и как собрано,
