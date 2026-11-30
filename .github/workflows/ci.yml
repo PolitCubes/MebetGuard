@@ -160,7 +160,7 @@ jobs:
     with:
       features: >-
         ["clean_launch", "thread_churn", "jit_hot", "trusted_native_load", "ffm_benign", "process_hold",
-         "native_load_churn", "resource_read_unsigned", "module_file_unreadable", "client_files_listed", "slow_verify_allowed", "microsoft_hypervisor", "client_packs_listed"]
+         "native_load_churn", "resource_read_unsigned", "module_file_unreadable", "client_files_listed", "slow_verify_allowed", "microsoft_hypervisor", "client_packs_listed", "compat_layer_win7"]
 
   e2e-win-start:
     needs: build-windows-binaries

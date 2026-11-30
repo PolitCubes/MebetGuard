@@ -1520,6 +1520,13 @@ SCENARIOS = [
                r"|shown and (dismissed|closed from another thread) after"],
         build=lambda ctx, native, jar: dict()),
 
+    # A compatibility layer on the wrapper (the checkbox in the exe's properties; here __COMPAT_LAYER): the
+    # process is told Windows 7. The guard keeps the real version's rules, says so, and the game runs.
+    _sc(id="compat_layer_win7", kind="legit", module="module_trust", os=WIN, guard="allow",
+        title="Режим совместимости Windows 7 у обёртки: страж знает настоящую версию", marker="TARGET up pid=",
+        proof=[r"\[Mebet\] compatibility layer: the process is told Windows 6\.1\.\d+, it is (10|6)\."],
+        build=lambda ctx, native, jar: dict(action="load-native " + str(Path(ctx.java_home) / "bin" / "sunmscapi.dll"),
+                                            extra_env={"__COMPAT_LAYER": "WIN7RTM"})),
     # A hypervisor under Windows that is neither Microsoft's nor a known VM (a test build stands its vendor
     # in for CPUID): closed at start. Microsoft's on a PC (Hyper-V, Memory Integrity) is no VM at all.
     _sc(id="unknown_hypervisor", kind="attack", module="virtual_machine", os=WIN, guard="close:virtual_machine",

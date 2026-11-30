@@ -217,6 +217,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `jvm_agents` | JVM открыта для attach (`jcmd`) и для агентов, загружаемых во время работы | страж запускает JVM с `-XX:+DisableAttachMechanism -XX:-EnableDynamicAgentLoading` | — | ✅ (Windows, Linux, macOS) |
 | `virtual_machine` | гипервизор с неизвестным вендором (подмена CPUID в тестовой сборке) | закрыть | 204 | ✅ (Windows) |
 | `virtual_machine` | гипервизор Microsoft без признаков ВМ (Hyper-V, Целостность памяти) | пропустить | — | ✅ (Windows) |
+| `module_trust` | режим совместимости Windows 7 у обёртки (`__COMPAT_LAYER=WIN7RTM`) | правила настоящей версии, отчёт | — | ✅ (Windows) |
 | `input_source` | синтетический ввод `SendInput` | отбросить + отчёт | — | ⬜ (Windows) |
 | `input_source` | `PostMessage` клавиши и клика в окно игры (фоновый кликер), без реального нажатия | отбросить (и парный `WM_CHAR`) + отчёт | — | ✅ (Windows x64/arm64) |
 | `process_dacl` | чужая программа: `OpenProcess` на запись памяти и создание потоков | DACL не пускает | — | ✅ (Windows) |

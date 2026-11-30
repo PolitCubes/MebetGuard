@@ -10,15 +10,29 @@
 
 namespace mebet::win {
 
+// RtlGetVersion reads the PEB, and a compatibility layer (WIN7RTM, set by a checkbox in the exe's
+// properties or by __COMPAT_LAYER) writes it: the guard was told Windows 7 on Windows 11 and took the
+// rules of 7 — System32 as a display driver folder for the WHQL rule, api-ms-win-* files as system ones.
+// KUSER_SHARED_DATA is the kernel's, at the same address on x86, x64 and ARM64; its build number
+// (NtBuildNumber) is there from Windows 10 on — below that, the PEB's build is taken.
 const OsVersion& os_version() {
     static const OsVersion v = [] {
         OsVersion r;
         RTL_OSVERSIONINFOW info{};
         info.dwOSVersionInfoSize = sizeof(info);
         if (nt::api().RtlGetVersion && nt::ok(nt::api().RtlGetVersion(&info))) {
-            r.major = info.dwMajorVersion;
-            r.minor = info.dwMinorVersion;
-            r.build = info.dwBuildNumber;
+            r.told_major = info.dwMajorVersion;
+            r.told_minor = info.dwMinorVersion;
+            r.told_build = info.dwBuildNumber;
+        }
+        const auto* ku = reinterpret_cast<const volatile unsigned char*>(0x7FFE0000);
+        r.major = *reinterpret_cast<const volatile ULONG*>(ku + 0x26C);
+        r.minor = *reinterpret_cast<const volatile ULONG*>(ku + 0x270);
+        r.build = r.major >= 10 ? *reinterpret_cast<const volatile ULONG*>(ku + 0x260) : r.told_build;
+        if (!r.major) {  // never: but a zero would make every check "older than Windows 7"
+            r.major = r.told_major;
+            r.minor = r.told_minor;
+            r.build = r.told_build;
         }
         return r;
     }();
