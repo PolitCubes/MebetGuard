@@ -115,6 +115,15 @@ public class MebetTarget {
             } else if (action.startsWith("jit-hot ")) {
                 long ms = Long.parseLong(action.substring("jit-hot ".length()).trim());
                 System.out.println("TARGET did jit-hot " + jitHot(ms));
+            } else if (action.startsWith("drop-file ")) {
+                // A file put in place while the game runs (a pack dropped into its folder), then time for
+                // the guard's rescan to see it.
+                String[] p = action.substring("drop-file ".length()).trim().split("\\|", 2);
+                Files.copy(Paths.get(p[0]), Paths.get(p[1]), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                System.out.println("TARGET dropped " + Paths.get(p[1]).getFileName());
+                System.out.flush();
+                Thread.sleep(5000);
+                System.out.println("TARGET did drop-file");
             } else if (action.startsWith("load-crafted ")) {
                 // A broken image: the system refuses it whatever happens — what matters is that the game
                 // gets that far, and on past it (the guard must close cleanly, not hang in its hook).

@@ -9,8 +9,10 @@ tool walks a client folder as the launcher lays it out and writes one line per f
 
     <sha256>  <size>  <path>
 
-What it takes: the classpath of the profile (`libraries/` recursively and `minecraft.jar`) and the
-mods (`mods/` recursively: .jar, .zip, .litemod — what Forge and Fabric load from there).
+What it takes: the classpath of the profile (`libraries/` recursively and `minecraft.jar`), the
+mods (`mods/` recursively: .jar, .zip, .litemod — what Forge and Fabric load from there) and the
+resource and shader packs (each file of `resourcepacks/` and `shaderpacks/`; a folder pack is not
+listed: zip it).
 
 Usage:
     python3 tools/snap_client.py <client dir> <profile name> > config/client/<profile>.txt
@@ -46,8 +48,19 @@ def main():
     if not os.path.isdir(root):
         sys.exit("no such folder: %s" % root)
     rows = set()
+    paths = []
     for rel, exts in (("libraries", (".jar",)), ("minecraft.jar", (".jar",)), ("mods", MOD_EXT)):
-        for path in files(root, rel, exts):
+        paths += list(files(root, rel, exts))
+    # Resource and shader packs: each file of the two folders (the guard reads them as packs). A folder
+    # there is an unpacked pack: nothing to list as one — zip it on the LaunchServer.
+    for rel in ("resourcepacks", "shaderpacks"):
+        base = os.path.join(root, rel)
+        for n in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+            if os.path.isdir(os.path.join(base, n)):
+                print("warning: %s/%s is a folder pack: zip it, a folder is not listed" % (rel, n), file=sys.stderr)
+            elif not (n.lower().endswith(".txt") or n.lower() in ("desktop.ini", "thumbs.db")):
+                paths.append(rel + "/" + n)
+    for path in paths:
             full = os.path.join(root, path)
             h = hashlib.sha256()
             with open(full, "rb") as fh:
