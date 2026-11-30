@@ -194,7 +194,7 @@ jobs:
         ["foreign_exec_alloc", "foreign_exec_protect", "ex_exec_alloc", "stale_unmap_exec", "limited_handle_exec",
          "image_page_protect", "foreign_exec_moving", "foreign_exec_guard_page", "image_patch_outside", "jit_thread_start",
          "preexisting_thread_start", "image_hook_mid_function", "image_hook_into_data", "image_hook_short_skip",
-         "image_patch_trimmed", "image_patch_noaccess", "image_data_executable",
+         "image_patch_trimmed", "image_patch_noaccess", "image_data_executable", "image_hook_slot_swap",
          "jit_register_natives", "bridge_exec_alloc", "second_ntdll", "writable_image_section",
          "jvmti_env_from_java", "jvmti_env_original", "jvmti_redefine_class", "jvmti_jni_table",
          "hook_page_protect"]

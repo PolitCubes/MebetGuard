@@ -863,7 +863,18 @@ public final class MebetFfm {
         long at = fn + (how.equals("middle") ? 0x10 : 0);
         long target = how.equals("data") ? kernel32Data() : Win.K32.find("Sleep").orElseThrow().address();
         byte[] code;
-        if (how.equals("short")) {
+        long slot = 0;
+        if (how.equals("slot")) {
+            // jmp [rip+disp] at the start, its slot in the library's own writable data (no protection to change)
+            MemorySegment base = (MemorySegment) Win.GetModuleHandleW.invokeExact(wstr(p.getFileName().toString()));
+            slot = (writableSection(base) + 0x100) & ~7L;
+            MemorySegment.ofAddress(slot).reinterpret(8).set(JAVA_LONG_UNALIGNED, 0, target);
+            code = new byte[6];
+            MemorySegment c = MemorySegment.ofArray(code);
+            c.set(JAVA_BYTE, 0, (byte) 0xFF);
+            c.set(JAVA_BYTE, 1, (byte) 0x25);
+            c.set(JAVA_INT_UNALIGNED, 2, (int) (slot - (at + 6)));
+        } else if (how.equals("short")) {
             code = ARM64 ? new byte[] {0x08, 0x00, 0x00, 0x14} : new byte[] {(byte) 0xEB, 0x20};  // B +0x20 / jmp +0x20
         } else if (ARM64) {
             code = new byte[16];  // LDR X16, #8 ; BR X16 ; .quad target
@@ -898,6 +909,13 @@ public final class MebetFfm {
         System.out.println("TARGET hooked FT_Open_Face+0x" + Long.toHexString(at - fn) + " (" + how + ") to 0x"
                 + Long.toHexString(target));
         System.out.flush();
+        if (slot != 0) {
+            Thread.sleep(8000);  // judged honest once, and cached
+            long own = lib.find("FT_Done_Face").orElseThrow().address();  // the library's own code: borrowed
+            MemorySegment.ofAddress(slot).reinterpret(8).set(JAVA_LONG_UNALIGNED, 0, own);
+            System.out.println("TARGET swapped the slot of an honest hook to 0x" + Long.toHexString(own));
+            System.out.flush();
+        }
         Thread.sleep(15000);  // a few rounds of the comparison
         return "TARGET did ffm-image-hook (" + how + ")";
     }
