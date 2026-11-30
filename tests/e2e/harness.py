@@ -1755,6 +1755,38 @@ SCENARIOS = [
         build=lambda ctx, native, jar: dict(action="none", iters=160)),
     # Code changed inside a trusted image from outside (probe image_patch): the module, its file and its
     # memory type all stay what was judged — only the bytes differ from the file (scan/image_integrity).
+    # A hook in a trusted library, written past the protect hook (test builds let Java's change of an image
+    # page's protection through, as a writer from outside): the image comparison judges it. Honest: at a
+    # function's start, into a hooking module's code. Not: into the middle of a function, into data, a
+    # short jump over the function's own code.
+    _sc(id="image_hook_honest", kind="legit", module="image_integrity", os=WIN, needs_ffm=True, guard="allow",
+        timeout=90, marker="TARGET did ffm-image-hook (start)",
+        title="Хук как у оверлея: mov rax / jmp rax в kernel32!Sleep в начале функции доверенной DLL",
+        build=lambda ctx, native, jar: dict(action="ffm-image-hook start", java_home=_java_copy(ctx),
+                                            extra_env={"MEBET_TEST_UNJUDGED_IMAGE_PROTECT": "1"})),
+    _sc(id="image_hook_honest_rip", kind="legit", module="image_integrity", os=WIN, needs_ffm=True, guard="allow",
+        timeout=90, marker="TARGET did ffm-image-hook (start-rip)",
+        title="Хук как у MinHook: jmp [rip+0] с адресом сразу за ним, в начале функции доверенной DLL",
+        build=lambda ctx, native, jar: dict(action="ffm-image-hook start-rip", java_home=_java_copy(ctx),
+                                            extra_env={"MEBET_TEST_UNJUDGED_IMAGE_PROTECT": "1"})),
+    _sc(id="image_hook_mid_function", kind="attack", module="image_integrity", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:image_patched", timeout=90, marker="TARGET did ffm-image-hook (middle)",
+        proof=[r"TARGET hooked FT_Open_Face\+0x10 \(middle\)"],
+        title="Переход в kernel32!Sleep, записанный в середину функции доверенной DLL",
+        build=lambda ctx, native, jar: dict(action="ffm-image-hook middle", java_home=_java_copy(ctx),
+                                            extra_env={"MEBET_TEST_UNJUDGED_IMAGE_PROTECT": "1"})),
+    _sc(id="image_hook_into_data", kind="attack", module="image_integrity", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:image_patched", timeout=90, marker="TARGET did ffm-image-hook (data)",
+        proof=[r"TARGET hooked FT_Open_Face\+0x0 \(data\)"],
+        title="Переход в начале функции доверенной DLL — в данные kernel32, не в его код",
+        build=lambda ctx, native, jar: dict(action="ffm-image-hook data", java_home=_java_copy(ctx),
+                                            extra_env={"MEBET_TEST_UNJUDGED_IMAGE_PROTECT": "1"})),
+    _sc(id="image_hook_short_skip", kind="attack", module="image_integrity", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:image_patched", timeout=90, marker="TARGET did ffm-image-hook (short)",
+        proof=[r"TARGET hooked FT_Open_Face\+0x0 \(short\)"],
+        title="Короткий переход в начале функции доверенной DLL — через 32 байта её же кода",
+        build=lambda ctx, native, jar: dict(action="ffm-image-hook short", java_home=_java_copy(ctx),
+                                            extra_env={"MEBET_TEST_UNJUDGED_IMAGE_PROTECT": "1"})),
     _sc(id="image_patch_outside", kind="attack", module="image_integrity", os=WIN, ingame=True, needs_admin=True,
         guard="close:image_patched", probe="image_patch", timeout=60, marker="TARGET exit",
         proof=[r"PROBE image-patch written at jvm\.dll\+0x[0-9a-f]+"],

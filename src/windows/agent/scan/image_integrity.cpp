@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <string>
@@ -17,6 +18,7 @@
 #include <vector>
 
 #include "config.hpp"
+#include "core/exec_table.hpp"
 #include "core/guard.hpp"
 #include "core/module_table.hpp"
 #include "core/watchdog.hpp"
@@ -56,6 +58,10 @@ struct Layout {
     std::uint32_t reloc_rva = 0, reloc_size = 0;
     bool relocs_loaded = false;
     std::vector<unsigned char> relocs;  // the base relocation directory, read when first needed
+    std::uint32_t iat_rva = 0, iat_size = 0;      // the import address table: where the loader writes pointers
+    std::uint32_t pdata_rva = 0, pdata_size = 0;  // the function table (x64, ARM64)
+    bool pdata_loaded = false;
+    std::vector<unsigned char> pdata;  // read when a change is first judged
 };
 
 struct Known {
@@ -120,7 +126,7 @@ Layout read_layout(HANDLE f) {
     const std::uint64_t opt_off = nt_off + 4 + sizeof(fh);
     WORD magic = 0;
     if (!read_at(f, opt_off, &magic, sizeof(magic))) return l;
-    IMAGE_DATA_DIRECTORY reloc{};
+    IMAGE_DATA_DIRECTORY reloc{}, iat{}, pdata{};
     if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
         IMAGE_OPTIONAL_HEADER64 oh{};
         if (fh.SizeOfOptionalHeader < offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory) ||
@@ -129,6 +135,8 @@ Layout read_layout(HANDLE f) {
         l.image_base = oh.ImageBase;
         l.section_alignment = oh.SectionAlignment;
         if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) reloc = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+        if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IAT) iat = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
+        if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) pdata = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
     } else if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
         IMAGE_OPTIONAL_HEADER32 oh{};
         if (fh.SizeOfOptionalHeader < offsetof(IMAGE_OPTIONAL_HEADER32, DataDirectory) ||
@@ -137,6 +145,8 @@ Layout read_layout(HANDLE f) {
         l.image_base = oh.ImageBase;
         l.section_alignment = oh.SectionAlignment;
         if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) reloc = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+        if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IAT) iat = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
+        if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) pdata = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
     } else {
         return l;
     }
@@ -150,6 +160,10 @@ Layout read_layout(HANDLE f) {
         l.sections.push_back({s.VirtualAddress, s.Misc.VirtualSize, s.PointerToRawData, s.SizeOfRawData, s.Characteristics});
     l.reloc_rva = reloc.VirtualAddress;
     l.reloc_size = reloc.Size;
+    l.iat_rva = iat.VirtualAddress;
+    l.iat_size = iat.Size;
+    l.pdata_rva = pdata.VirtualAddress;
+    l.pdata_size = pdata.Size;
     l.usable = true;
     return l;
 }
@@ -183,6 +197,16 @@ bool load_relocs(HANDLE f, Layout& l) {
         return false;
     }
     return true;
+}
+
+// The function table, read once per module when a change in it is first judged. None (or unreadable):
+// every place passes as a hook site, as before there was this check.
+void load_pdata(HANDLE f, Layout& l) {
+    if (l.pdata_loaded) return;
+    l.pdata_loaded = true;
+    if (!l.pdata_rva || !l.pdata_size || l.pdata_size > (16u << 20)) return;
+    l.pdata.resize(l.pdata_size);
+    if (!file_view(f, l, l.pdata_rva, l.pdata_size, l.pdata.data())) l.pdata.clear();
 }
 
 // Applies the base relocations of the blocks that touch rva [from, from + n) to `buf`, as the loader
@@ -237,97 +261,242 @@ bool read_self(std::uintptr_t addr, void* out, std::size_t n) {
 
 bool leads_to_allowed(std::uintptr_t target) { return target && scan::allowed_code(target); }
 
-// A jump written at `at` (inside `mem`, the page at `page`) whose bytes end at or after `run_end`,
-// leading into allowed code: an overlay's hook, or the guard's own.
-bool honest_jump(const unsigned char* mem, std::uint32_t at, std::uint32_t run_end, std::uintptr_t page) {
-    const unsigned char* b = mem + at;
-    const std::uint32_t room = kPage - at;
+bool executable_now(std::uintptr_t addr) {
+    MEMORY_BASIC_INFORMATION m{};
+    if (!addr || !VirtualQuery(reinterpret_cast<const void*>(addr), &m, sizeof(m)) || m.State != MEM_COMMIT) return false;
+    return (m.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+}
+
+// The layout of a module's file (the sweep's, or read now): worker thread only.
+const Layout* layout_of(const modules::Record& r) {
+    auto& known = layouts();
+    auto it = known.find(r.base);
+    if (it == known.end() || it->second.serial != r.serial) {
+        const HANDLE f = open_module_file(r);
+        if (f == INVALID_HANDLE_VALUE) return nullptr;
+        Known k;
+        k.serial = r.serial;
+        k.layout = read_layout(f);
+        CloseHandle(f);
+        it = known.insert_or_assign(r.base, std::move(k)).first;
+    }
+    return &it->second.layout;
+}
+
+// `target` lies in a section the module's file marks executable — not in its data, which a page made
+// executable after the load would turn into code nobody compared.
+bool in_exec_section(const modules::Record& r, std::uintptr_t target) {
+    const Layout* l = layout_of(r);
+    if (!l || !l->usable) return executable_now(target);  // a layout this comparison does not read
+    const std::uint64_t rva = target - r.base;
+    for (const Section& s : l->sections)
+        if (rva >= s.va && rva < std::uint64_t{s.va} + align_up(s.vsize ? s.vsize : s.raw_size, kPage))
+            return (s.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
+    return false;
+}
+
+// The publisher group (config/publishers.json) of a module trusted by publisher, nullptr for any other.
+// Asked of the trust engine once per module record (a cached decision: judged at its load). Worker only.
+const char* group_of(const modules::Record& r) {
+    if (r.trust != trust::Trust::publisher) return nullptr;
+    static auto* groups = new std::map<std::uintptr_t, std::pair<std::uint64_t, const char*>>();
+    const auto it = groups->find(r.base);
+    if (it != groups->end() && it->second.first == r.serial) return it->second.second;
+    const trust::Decision d = trust::decide_path(r.path);
+    const char* g = d.verdict.allowed ? trust::publisher_group(d.verdict.publisher) : nullptr;
+    (*groups)[r.base] = {r.serial, g};
+    return g;
+}
+
+// A module whose code may honestly hook another's: the system, display drivers, the guard, and the
+// trusted publishers whose software does hook — overlays, antivirus, utilities (Windhawk, MacType),
+// GPU tools (ShadowPlay), audio and peripheral software (their overlays). Not our Java, not the listed
+// natives (LWJGL…), not the wrapper, not shell extensions or input methods: nobody's hooks live there,
+// and a jump into them is borrowed code.
+bool hooker_module(const modules::Record& r) {
+    switch (r.trust) {
+        case trust::Trust::os:
+        case trust::Trust::known_dll:
+        case trust::Trust::whql:
+        case trust::Trust::self: return true;
+        case trust::Trust::publisher: break;
+        default: return false;
+    }
+    const char* g = group_of(r);
+    for (const char* h : {"overlay", "antivirus", "utility", "gpu", "audio", "peripheral"})
+        if (g && std::strcmp(g, h) == 0) return true;
+    return false;
+}
+
+// Where an honest hook leads: the executable code of a hooking module, or executable memory such a
+// module asked for (an overlay's trampolines).
+bool hook_destination(std::uintptr_t target) {
+    if (!target) return false;
+    trust::Trust t;
+    std::uintptr_t b = 0;
+    modules::Record r;
+    if (modules::find(target, &t, &b)) return modules::record_at(b, &r) && hooker_module(r) && in_exec_section(r, target);
+    exec::Owner o{};
+    if (!exec::find(target, &o)) return false;
+    switch (o.trust) {
+        case trust::Trust::unknown:
+        case trust::Trust::java:
+        case trust::Trust::preexisting:
+        case trust::Trust::hash:
+        case trust::Trust::exe: return false;
+        default: break;
+    }
+    if (!o.module_base)
+        return o.trust == trust::Trust::os || o.trust == trust::Trust::known_dll || o.trust == trust::Trust::self;
+    return modules::record_at(o.module_base, &r) && hooker_module(r);
+}
+
+// What is being judged: the module the page belongs to, its file's layout (its import table and its
+// function table), and its file, open (ARM64 function lengths live in the file's .xdata).
+struct Judge {
+    const modules::Record* rec;
+    Layout* layout;
+    HANDLE file;
+    std::uint32_t page_rva;
+};
+
+std::uint32_t u32(const unsigned char* p) {
+    std::uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+// A hook sits where a function begins, or in the padding before one (a hot patch's long jump): a
+// jump written into the middle of a function rewrites what that function does. The file's function
+// table (.pdata) says where functions are; code no entry covers (padding, a leaf function without
+// unwind data) cannot be told apart and passes. 32-bit x86 has no such table.
+bool hook_site(const Judge& jg, std::uint32_t rva) {
+#if defined(_M_X64) || defined(_M_ARM64)
+#if defined(_M_X64)
+    constexpr std::size_t kEntry = 12;  // RUNTIME_FUNCTION: Begin, End, UnwindInfo
+#else
+    constexpr std::size_t kEntry = 8;  // Begin, UnwindData (packed length or the .xdata RVA)
+#endif
+    const auto& p = jg.layout->pdata;
+    const std::size_t n = p.size() / kEntry;
+    std::size_t lo = 0, hi = n;  // the first entry beginning after rva
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo) / 2;
+        if (u32(p.data() + mid * kEntry) <= rva) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == 0) return true;
+    const unsigned char* e = p.data() + (lo - 1) * kEntry;
+    const std::uint32_t begin = u32(e);
+    if (begin == rva) return true;
+#if defined(_M_X64)
+    return rva >= u32(e + 4);
+#else
+    const std::uint32_t unwind = u32(e + 4);
+    std::uint32_t len = 0;
+    if ((unwind & 3) == 1 || (unwind & 3) == 2) {
+        len = ((unwind >> 2) & 0x7FF) * 4;
+    } else if ((unwind & 3) == 0 && jg.file != INVALID_HANDLE_VALUE) {
+        unsigned char x[4];
+        if (file_view(jg.file, *jg.layout, unwind, 4, x)) len = (u32(x) & 0x3FFFF) * 4;
+    }
+    return !len || rva >= begin + len;
+#endif
+#else
+    (void)jg;
+    (void)rva;
+    return true;
+#endif
+}
+
+// The jump encoded at `b` (at address `addr`, `room` bytes readable): its target, its length, and
+// whether it is a short one (jmp rel8). 0 for anything else.
+std::uintptr_t decode_jump(const unsigned char* b, std::uint32_t room, std::uintptr_t addr, std::uint32_t* len,
+                           bool* short_jump) {
+    *short_jump = false;
 #if defined(_M_ARM64)
-    if (at % 4) return false;
-    std::uint32_t op;
-    if (room < 4) return false;
-    std::memcpy(&op, b, 4);
-    if ((op & 0xFC000000u) == 0x14000000u && at + 4 >= run_end) {  // B imm26
+    if (room < 4 || addr % 4) return 0;
+    const std::uint32_t op = u32(b);
+    if ((op & 0xFC000000u) == 0x14000000u) {  // B imm26
         std::int32_t imm = static_cast<std::int32_t>(op & 0x03FFFFFFu);
         if (imm & 0x02000000) imm -= 0x04000000;
-        return leads_to_allowed(page + at + static_cast<std::intptr_t>(imm) * 4);
+        *len = 4;
+        return addr + static_cast<std::intptr_t>(imm) * 4;
     }
     // LDR X16|X17, #8 ; BR X16|X17 ; .quad target
-    if (room >= 16 && at + 16 >= run_end) {
-        std::uint32_t op2;
-        std::memcpy(&op2, b + 4, 4);
+    if (room >= 16) {
+        const std::uint32_t op2 = u32(b + 4);
         const bool ldr = op == 0x58000050u || op == 0x58000051u;
         const bool br = op2 == 0xD61F0200u || op2 == 0xD61F0220u;
         if (ldr && br && (op & 0x1F) == ((op2 >> 5) & 0x1F)) {
             std::uint64_t t;
             std::memcpy(&t, b + 8, 8);
-            return leads_to_allowed(static_cast<std::uintptr_t>(t));
+            *len = 16;
+            return static_cast<std::uintptr_t>(t);
         }
     }
-    return false;
+    return 0;
 #else
-    if (room >= 5 && b[0] == 0xE9 && at + 5 >= run_end) {  // jmp rel32
+    if (room >= 5 && b[0] == 0xE9) {  // jmp rel32
         std::int32_t rel;
         std::memcpy(&rel, b + 1, 4);
-        return leads_to_allowed(page + at + 5 + static_cast<std::intptr_t>(rel));
+        *len = 5;
+        return addr + 5 + static_cast<std::intptr_t>(rel);
     }
-    if (room >= 2 && b[0] == 0xEB && at + 2 >= run_end)  // jmp rel8: stays inside the module
-        return leads_to_allowed(page + at + 2 + static_cast<std::int8_t>(b[1]));
-    if (room >= 6 && b[0] == 0xFF && b[1] == 0x25 && at + 6 >= run_end) {  // jmp [rip+disp32] / jmp [abs32]
+    if (room >= 2 && b[0] == 0xEB) {  // jmp rel8
+        *len = 2;
+        *short_jump = true;
+        return addr + 2 + static_cast<std::int8_t>(b[1]);
+    }
+    if (room >= 6 && b[0] == 0xFF && b[1] == 0x25) {  // jmp [rip+disp32] / jmp [abs32]
         std::int32_t d;
         std::memcpy(&d, b + 2, 4);
 #if defined(_M_X64)
-        const std::uintptr_t slot = page + at + 6 + static_cast<std::intptr_t>(d);
+        const std::uintptr_t slot = addr + 6 + static_cast<std::intptr_t>(d);
 #else
         const std::uintptr_t slot = static_cast<std::uint32_t>(d);
 #endif
         std::uintptr_t t = 0;
-        return read_self(slot, &t, sizeof(t)) && leads_to_allowed(t);
+        if (slot == addr + 6 && room >= 6 + sizeof(t)) {  // the address right behind the jump
+            std::memcpy(&t, b + 6, sizeof(t));
+            *len = 6 + sizeof(t);
+            return t;
+        }
+        *len = 6;
+        return read_self(slot, &t, sizeof(t)) ? t : 0;
     }
-    if (room >= 6 && b[0] == 0x68 && b[5] == 0xC3 && at + 6 >= run_end) {  // push imm32; ret
-        std::uint32_t t;
-        std::memcpy(&t, b + 1, 4);
-        return leads_to_allowed(t);
+    if (room >= 6 && b[0] == 0x68 && b[5] == 0xC3) {  // push imm32; ret
+        *len = 6;
+        return u32(b + 1);
     }
 #if defined(_M_X64)
-    if (room >= 12 && b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0 && at + 12 >= run_end) {
+    if (room >= 12 && b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0) {
         std::uint64_t t;  // mov rax, imm64; jmp rax
         std::memcpy(&t, b + 2, 8);
-        return leads_to_allowed(static_cast<std::uintptr_t>(t));
+        *len = 12;
+        return static_cast<std::uintptr_t>(t);
     }
-    if (room >= 13 && b[0] == 0x49 && b[1] == 0xBB && b[10] == 0x41 && b[11] == 0xFF && b[12] == 0xE3 &&
-        at + 13 >= run_end) {
+    if (room >= 13 && b[0] == 0x49 && b[1] == 0xBB && b[10] == 0x41 && b[11] == 0xFF && b[12] == 0xE3) {
         std::uint64_t t;  // mov r11, imm64; jmp r11
         std::memcpy(&t, b + 2, 8);
-        return leads_to_allowed(static_cast<std::uintptr_t>(t));
+        *len = 13;
+        return static_cast<std::uintptr_t>(t);
     }
-    if (room >= 14 && b[0] == 0x68 && b[5] == 0xC7 && b[6] == 0x44 && b[7] == 0x24 && b[8] == 0x04 && b[13] == 0xC3 &&
-        at + 14 >= run_end) {
-        std::uint32_t lo, hi;  // push lo32; mov dword [rsp+4], hi32; ret
-        std::memcpy(&lo, b + 1, 4);
-        std::memcpy(&hi, b + 9, 4);
-        return leads_to_allowed(static_cast<std::uintptr_t>((std::uint64_t{hi} << 32) | lo));
+    if (room >= 14 && b[0] == 0x68 && b[5] == 0xC7 && b[6] == 0x44 && b[7] == 0x24 && b[8] == 0x04 && b[13] == 0xC3) {
+        // push lo32; mov dword [rsp+4], hi32; ret
+        *len = 14;
+        return static_cast<std::uintptr_t>((std::uint64_t{u32(b + 9)} << 32) | u32(b + 1));
     }
 #endif
-    return false;
+    return 0;
 #endif
 }
 
 // A display driver's module: WHQL-signed in the display driver's folder, or a trusted GPU vendor's.
-// Worker thread only.
-bool display_driver_module(std::uintptr_t base) {
-    modules::Record r;
-    if (!modules::record_at(base, &r)) return false;
+bool display_driver_module(const modules::Record& r) {
     if (r.trust == trust::Trust::whql) return true;
-    if (r.trust != trust::Trust::publisher) return false;
-    static auto* known = new std::map<std::uintptr_t, std::pair<std::uint64_t, bool>>();
-    const auto it = known->find(base);
-    if (it != known->end() && it->second.first == r.serial) return it->second.second;
-    const trust::Decision d = trust::decide_path(r.path);  // cached: judged at its load
-    const char* g = d.verdict.allowed ? trust::publisher_group(d.verdict.publisher) : nullptr;
-    const bool gpu = g && std::strcmp(g, "gpu") == 0;
-    (*known)[base] = {r.serial, gpu};
-    return gpu;
+    const char* g = group_of(r);
+    return g && std::strcmp(g, "gpu") == 0;
 }
 
 // NVIDIA's OpenGL driver (nvoglv64) writes its dispatch thunks at run time into slots its file reserves
@@ -368,36 +537,82 @@ bool reserved_slot(const unsigned char* f, std::uint32_t n) {
     return true;
 }
 
+// A jump written at `at` (inside `mem`, the page at `page`) whose bytes end at or after `run_end`:
+// honest when it stands where a hook stands and leads where hooks lead. A short jump (jmp rel8) only
+// as the short half of a hot patch — to a long jump, in the padding before the function, that is honest
+// itself; anything else it does stays inside the function and skips its code. A long jump followed
+// right away by such a short jump back to it (the hot patch's two halves as one change) is one too.
+bool honest_jump(const Judge& jg, const unsigned char* mem, std::uint32_t at, std::uint32_t run_end,
+                 std::uintptr_t page) {
+    std::uint32_t len = 0;
+    bool short_jump = false;
+    const std::uintptr_t target = decode_jump(mem + at, kPage - at, page + at, &len, &short_jump);
+    if (!target || !hook_site(jg, jg.page_rva + at)) return false;
+    if (short_jump) {
+        if (at + len < run_end) return false;
+        unsigned char next[16];
+        std::uint32_t len2 = 0;
+        bool short2 = false;
+        if (!read_self(target, next, sizeof(next))) return false;
+        const std::uintptr_t t2 = decode_jump(next, sizeof(next), target, &len2, &short2);
+        return t2 && !short2 && hook_destination(t2);
+    }
+    if (at + len < run_end) {
+        // the hot patch's pair: this long jump, then right behind it a jmp rel8 back to it
+        const std::uint32_t k = at + len;
+        if (k + 2 > kPage || k + 2 < run_end || mem[k] != 0xEB ||
+            page + k + 2 + static_cast<std::int8_t>(mem[k + 1]) != page + at || !hook_site(jg, jg.page_rva + k))
+            return false;
+    }
+    return hook_destination(target);
+}
+
+bool padding_in_file(const unsigned char* p, std::uint32_t n) {
+    bool cc = true, zero = true, nop = true;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        cc = cc && p[i] == 0xCC;
+        zero = zero && p[i] == 0x00;
+        nop = nop && p[i] == 0x90;
+    }
+    return cc || zero || nop;
+}
+
 // One run of changed bytes [s, e) of the page: honest, or not.
-bool honest_run(const unsigned char* mem, const unsigned char* file, std::uint32_t s, std::uint32_t e,
-                std::uintptr_t page, std::uintptr_t base) {
+bool honest_run(const Judge& jg, const unsigned char* mem, const unsigned char* file, std::uint32_t s, std::uint32_t e,
+                std::uintptr_t page) {
     if (hooks::in_own_patch(page + s, page + e)) return true;
     if (const std::uint32_t n = tls_dispatch_thunk(mem + s, kPage - s);
-        n && s + n >= e && s + n <= kPage && reserved_slot(file + s, n) && display_driver_module(base))
+        n && s + n >= e && s + n <= kPage && reserved_slot(file + s, n) && display_driver_module(*jg.rec))
         return true;
-    // The whole run is a table of pointers (an import table inside a code section, a hook's slot) and
-    // every slot it touches is honest: into allowed code, or a system RVA of the file turned into a
-    // pointer of its own at load (user32's service tables: no relocation entry, an RVA in the file, at
-    // init the loader writes the address of its own private bookkeeping — a heap address, not even
-    // inside the image; then the file must hold an RVA into the image there, the memory a pointer far
-    // above the image's RVAs). A slot the run only half covers counts with the bytes it has.
+    // The whole run is a table of pointers and every slot it touches is honest:
+    // - in the import table (inside a code section in many system DLLs): the loader's addresses, into
+    //   allowed code — or an overlay's hook of an import;
+    // - in what the file has as padding: a hook's slot (jmp [rip+disp] reads it), leading where hooks lead;
+    // - a system RVA of the file turned into a pointer of its own at load (user32's service tables: no
+    //   relocation entry, an RVA in the file, at init the loader writes the address of its own private
+    //   bookkeeping — a heap address, not even inside the image): the file holds an RVA into the image
+    //   there, the memory a pointer far above the image's RVAs, and to nothing executable.
+    // A slot the run only half covers counts with the bytes it has.
     const std::uint32_t step = sizeof(void*);
     const std::uint32_t first = s & ~(step - 1);
     const std::uint32_t last = (e + step - 1) & ~(step - 1);
+    const Layout& l = *jg.layout;
     bool all = first < last;
     for (std::uint32_t slot = first; all && slot < last && slot + step <= kPage; slot += step) {
         if (std::memcmp(mem + slot, file + slot, step) == 0) continue;  // untouched here
         std::uintptr_t v, fv;
         std::memcpy(&v, mem + slot, sizeof(v));
-        if (leads_to_allowed(v)) continue;
+        const std::uint32_t rva = jg.page_rva + slot;
+        if (l.iat_size && rva >= l.iat_rva && rva + step <= std::uint64_t{l.iat_rva} + l.iat_size && leads_to_allowed(v))
+            continue;
+        if (padding_in_file(file + slot, step) && hook_destination(v)) continue;
         std::memcpy(&fv, file + slot, sizeof(fv));
-        modules::Record rec;
-        all = fv >= 0x1000 && fv < (modules::record_at(base, &rec) ? rec.size : 0) && v >= 0x10000 && v != fv;
+        all = fv >= 0x1000 && fv < jg.rec->size && v >= 0x10000 && v != fv && !executable_now(v);
     }
     if (all) return true;
     if (e - s > 24) return false;  // longer than any hook: code laid in, a body rewritten
     for (std::uint32_t back = 0; back <= 8 && back <= s; ++back)
-        if (honest_jump(mem, s - back, e, page)) return true;
+        if (honest_jump(jg, mem, s - back, e, page)) return true;
     return false;
 }
 
@@ -406,7 +621,7 @@ struct Finding {
 };
 
 // The first dishonest run of changed bytes in the page, if any.
-bool foreign_change(const unsigned char* mem, const unsigned char* file, std::uintptr_t page, std::uintptr_t base,
+bool foreign_change(const Judge& jg, const unsigned char* mem, const unsigned char* file, std::uintptr_t page,
                     Finding* out) {
     std::uint32_t i = 0;
     while (i < kPage) {
@@ -418,7 +633,7 @@ bool foreign_change(const unsigned char* mem, const unsigned char* file, std::ui
         // Runs a few equal bytes apart are one change (a jump whose displacement keeps a byte).
         for (std::uint32_t j = e; j < kPage && j < e + 8; ++j)
             if (mem[j] != file[j]) e = j + 1;
-        if (!honest_run(mem, file, i, e, page, base)) {
+        if (!honest_run(jg, mem, file, i, e, page)) {
             out->at = i;
             out->len = e - i;
             return true;
@@ -553,14 +768,17 @@ void sweep() {
         if (f == INVALID_HANDLE_VALUE) continue;
         const bool built = file_view(f, l, rva, kPage, file.data()) && load_relocs(f, l) &&
                            relocate(l, r.base, rva, kPage, file.data());
-        CloseHandle(f);
         watchdog::worker_beat();
         if (!built) {
+            CloseHandle(f);
             j[key] = h;  // cannot be rebuilt (an unknown relocation kind): not judged, not retried
             continue;
         }
+        load_pdata(f, l);
+        const Judge jg{&r, &l, f, rva};
         Finding found;
-        if (!foreign_change(mem.data(), file.data(), page, r.base, &found)) {
+        if (!foreign_change(jg, mem.data(), file.data(), page, &found)) {
+            CloseHandle(f);
             j[key] = h;
             continue;
         }
@@ -568,8 +786,10 @@ void sweep() {
         // library unloaded under the look leaves its record for a moment, and another image's bytes
         // at its base are no patch of it.
         Sleep(20);
-        if (!still_mapped(r) || !read_self(page, mem.data(), kPage)) continue;
-        if (!foreign_change(mem.data(), file.data(), page, r.base, &found)) continue;
+        const bool again = still_mapped(r) && read_self(page, mem.data(), kPage) &&
+                           foreign_change(jg, mem.data(), file.data(), page, &found);
+        CloseHandle(f);
+        if (!again) continue;
         if (config::kTestBuild) {
             // Which bytes and at which RVA: the report has them, the launcher log is what a failed
             // e2e run shows.

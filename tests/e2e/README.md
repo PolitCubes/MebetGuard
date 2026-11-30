@@ -197,6 +197,12 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `foreign_exec_memory` | FFM: `VirtualAlloc(RWX)` через user32 `CallWindowProcW` (первый кадр — модуль ОС) | закрыть | 215 | ✅ (Windows x64/arm64) |
 | `foreign_threads` | FFM: поток, стартующий в заглушке upcall (кэш кода JVM) | закрыть, поток не доходит до старта | 213 | ✅ (Windows x64/arm64) |
 | `foreign_threads` | поток в исполняемой памяти, бывшей до стража (трамплин, тестовая сборка) | закрыть | 213 | ✅ (Windows x64/arm64) |
+| `image_integrity` | легит: хук как у оверлея (`mov rax`/`jmp rax`) в начале функции доверенной DLL, в код kernel32 | не мешать | — | ✅ (Windows x64/arm64) |
+| `image_integrity` | легит: хук как у MinHook (`jmp [rip+0]` и адрес за ним) в начале функции | не мешать | — | ✅ (Windows x64/arm64) |
+| `image_integrity` | переход, записанный в середину функции доверенной DLL | закрыть | 228 | ✅ (Windows x64/arm64) |
+| `image_integrity` | переход в начале функции — в данные kernel32, не в код | закрыть | 228 | ✅ (Windows x64/arm64) |
+| `image_integrity` | короткий переход в начале функции через 32 байта её же кода | закрыть | 228 | ✅ (Windows x64/arm64) |
+| `image_integrity` | байты в модуле игры записаны снаружи (админ) | закрыть | 228 | ✅ (Windows, админ) |
 | `foreign_exec_memory` | FFM + JNI: `RegisterNatives` перепривязывает `Runtime.gc` к коду в кэше кода JVM | отказ в привязке, закрыть | 215 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | FFM из Java: `VirtualAlloc(RW)` → `VirtualProtect(RX)` + шелл-код | закрыть | 215 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | убить потоки посреди хука (M-07), затем чужая программа (админ с SeDebugPrivilege) пишет исполняемый код в игру мимо всех хуков | обход памяти → закрыть | 215 | ✅ (Windows x64/arm64) |

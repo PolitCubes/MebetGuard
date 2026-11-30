@@ -160,7 +160,8 @@ jobs:
     with:
       features: >-
         ["clean_launch", "thread_churn", "jit_hot", "trusted_native_load", "ffm_benign", "process_hold",
-         "native_load_churn", "resource_read_unsigned", "module_file_unreadable", "client_files_listed", "slow_verify_allowed", "microsoft_hypervisor", "client_packs_listed", "compat_layer_win7"]
+         "native_load_churn", "resource_read_unsigned", "module_file_unreadable", "client_files_listed", "slow_verify_allowed", "microsoft_hypervisor", "client_packs_listed", "compat_layer_win7",
+         "image_hook_honest", "image_hook_honest_rip"]
 
   e2e-win-start:
     needs: build-windows-binaries
@@ -192,7 +193,7 @@ jobs:
       features: >-
         ["foreign_exec_alloc", "foreign_exec_protect", "ex_exec_alloc", "stale_unmap_exec", "limited_handle_exec",
          "image_page_protect", "foreign_exec_moving", "foreign_exec_guard_page", "image_patch_outside", "jit_thread_start",
-         "preexisting_thread_start",
+         "preexisting_thread_start", "image_hook_mid_function", "image_hook_into_data", "image_hook_short_skip",
          "jit_register_natives", "bridge_exec_alloc", "second_ntdll", "writable_image_section",
          "jvmti_env_from_java", "jvmti_env_original", "jvmti_redefine_class", "jvmti_jni_table",
          "hook_page_protect"]
