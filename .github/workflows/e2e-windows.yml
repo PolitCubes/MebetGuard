@@ -21,7 +21,7 @@ on:
       archs:
         description: JSON array of archs
         type: string
-        default: '["x64", "x86", "arm64"]'
+        default: '["arm64"]'  # ВРЕМЕННО: было ["x64", "x86", "arm64"]
 
 permissions:
   contents: read
