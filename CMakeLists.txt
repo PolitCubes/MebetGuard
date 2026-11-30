@@ -28,7 +28,14 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 # --- JNI / JVMTI headers from a JDK (not stored in the repository) -------------------------
 set(MEBET_JAVA_HOME "$ENV{JAVA_HOME}" CACHE PATH "JDK whose include/ provides jni.h and jvmti.h")
-find_path(MEBET_JNI_INCLUDE jni.h PATHS "${MEBET_JAVA_HOME}/include" NO_DEFAULT_PATH)
+# Not cached separately: a cached hit would survive a changed MEBET_JAVA_HOME and keep the headers of
+# the old JDK (an x86 build silently took a 64-bit JDK's jni.h that way). An explicit
+# -DMEBET_JNI_INCLUDE still wins.
+find_path(MEBET_JNI_INCLUDE_FOUND jni.h PATHS "${MEBET_JAVA_HOME}/include" NO_DEFAULT_PATH)
+if(MEBET_JNI_INCLUDE_FOUND)
+    set(MEBET_JNI_INCLUDE "${MEBET_JNI_INCLUDE_FOUND}" CACHE PATH "JDK include/ with jni.h (defaults to MEBET_JAVA_HOME)")
+    unset(MEBET_JNI_INCLUDE_FOUND CACHE)
+endif()
 if(NOT MEBET_JNI_INCLUDE)
     message(FATAL_ERROR "jni.h not found: set JAVA_HOME or -DMEBET_JAVA_HOME to a JDK")
 endif()
@@ -71,6 +78,26 @@ else()
     endif()
 endif()
 message(STATUS "Mebet: ${MEBET_OS}/${MEBET_ARCH}, build kind ${MEBET_BUILD_KIND}")
+
+# The JNI/JVMTI calling convention is the machine's (__stdcall on Windows x86), and the headers
+# decide it: a 64-bit JDK's jni.h there declares JNICALL empty (jni_md.h is picked by arch), so an
+# x86 build against a 64-bit JDK produces a __cdecl Agent_OnLoad where the 32-bit JVM calls
+# __stdcall — the JVM dies in JNI_CreateJavaVM before the VM is up. Refuse the mismatch here
+# rather than at run time.
+if(WIN32 AND MEBET_ARCH STREQUAL "x86")
+    find_path(MEBET_JNI_ARCH_INCLUDE jni_md.h PATHS "${MEBET_JNI_INCLUDE}/win32" NO_DEFAULT_PATH)
+    if(NOT MEBET_JNI_ARCH_INCLUDE)
+        message(FATAL_ERROR "jni_md.h not found under ${MEBET_JNI_INCLUDE}/win32")
+    endif()
+    file(READ "${MEBET_JNI_ARCH_INCLUDE}/jni_md.h" _jni_md)
+    if(NOT _jni_md MATCHES "define JNICALL __stdcall")
+        message(FATAL_ERROR
+            "an x86 build needs a 32-bit JDK's headers, but ${MEBET_JNI_INCLUDE} has no __stdcall "
+            "JNICALL (it is a 64-bit JDK): pass -DMEBET_JAVA_HOME to a 32-bit JDK, e.g. "
+            "C:/Program Files (x86)/<vendor>/<jdk>")
+    endif()
+    unset(MEBET_JNI_ARCH_INCLUDE CACHE)
+endif()
 
 find_package(Git QUIET)
 set(MEBET_COMMIT "")

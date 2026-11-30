@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdio>
 #include <thread>
+#include <memory>
 #include <vector>
 
 #include "core/timing.hpp"
@@ -56,6 +57,34 @@ struct Core {
 Core& core() {
     static Core* c = new Core();  // leaked: hooks may look at it while the process exits
     return *c;
+}
+
+// What became of the reason window, filled by the window thread (see run_close).
+struct WindowOutcome {
+    std::atomic<UINT> what{9};  // 9: the call did not answer
+    std::atomic<unsigned> err{0};
+    std::atomic<std::uint64_t> ms{0};
+};
+
+std::string window_outcome(const WindowOutcome& w, bool thread, bool waited_out) {
+    const UINT what = w.what.load();
+    const unsigned err = w.err.load();
+    std::string s;
+    if (!thread) {
+        s = "no thread for it, the game ends without it";
+    } else if (what == 1) {
+        s = "shown and dismissed after " + std::to_string(w.ms.load()) + " ms";
+    } else if (waited_out) {
+        s = std::string("shown, not closed in ") + std::to_string(config::opt::close_window_max_ms / 1000) +
+            " s: the game ends without it";
+    } else if (what == 0) {
+        s = "the call failed (error " + std::to_string(err) + "), the game ends without it";
+    } else if (what == 9) {
+        s = "the call did not answer, the game ends without it";
+    } else {
+        s = "shown and closed from another thread after " + std::to_string(w.ms.load()) + " ms";
+    }
+    return s;
 }
 
 bool russian_ui() {
@@ -144,19 +173,27 @@ report::Event close_event(const CloseRequest& r, report::Event ev) {
         //    (covered, hidden by code in the process, a player who walked away) used to keep that
         //    state for good — on every path, before the worker and the watchdog exist too. So the
         //    window has a thread of its own, and the close goes on after close_window_max_ms.
+        //    The window's own end (shown and dismissed, shown and left, or never shown at all) is
+        //    said in the launcher log after that wait — a test build on a developer's machine waits
+        //    for a player, so what happened to the window must never be guessed from the time only.
         std::wstring title;
         const std::wstring text = reason_text(r.reason, r.detail, &title);
         const bool no_ui = config::kTestBuild && !win::env(L"MEBET_TEST_NO_UI").empty();
         if (!no_ui) {
+            auto win = std::make_shared<WindowOutcome>();  // on the heap: the window thread outlives this wait
             const HANDLE dismissed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            bool own_thread = false;
             if (dismissed) {
                 try {
-                    std::thread([title, text, dismissed] {
-                        reason_window::show(title, text);
+                    std::thread([title, text, dismissed, win] {
+                        const std::uint64_t t0 = win::now_ms();
+                        UINT what = 9;
+                        unsigned err = 0;
+                        reason_window::show(title, text, &what, &err);
+                        win->what.store(what);
+                        win->err.store(err);
+                        win->ms.store(win::now_ms() - t0);
                         SetEvent(dismissed);
                     }).detach();
-                    own_thread = true;
                 } catch (...) {
                     // No thread for the window (out of resources): an exception here would abort the
                     // process instead of closing it with the reason's code.
@@ -164,11 +201,9 @@ report::Event close_event(const CloseRequest& r, report::Event ev) {
             }
             // No thread for the window (out of resources): no window — shown here instead it would wait
             // for the player with no time limit. The line in the launcher log says why.
-            if (own_thread && WaitForSingleObject(dismissed, config::opt::close_window_max_ms) == WAIT_TIMEOUT) {
-                std::fprintf(stderr, "[Mebet] the reason window was not closed in %u s: the game ends without it\n",
-                             config::opt::close_window_max_ms / 1000);
-                std::fflush(stderr);
-            }
+            const bool waited = dismissed && WaitForSingleObject(dismissed, config::opt::close_window_max_ms) == WAIT_TIMEOUT;
+            std::fprintf(stderr, "[Mebet] the reason window: %s\n", window_outcome(*win, dismissed != nullptr, waited).c_str());
+            std::fflush(stderr);
         }
     } catch (...) {
         std::fputs("[Mebet] closed: the reason could not be shown (out of memory)\n", stderr);

@@ -16,6 +16,7 @@
 
 #include "boot_info.hpp"
 #include "config.hpp"
+#include "core/foreign_stop.hpp"
 #include "core/guard.hpp"
 #include "core/module_table.hpp"
 #include "core/timing.hpp"
@@ -31,6 +32,8 @@
 #include "process/dacl.hpp"
 #include "report/cards.hpp"
 #include "report/session_tags.hpp"
+#include "scan/handles.hpp"
+#include "scan/image_integrity.hpp"
 #include "scan/scans.hpp"
 #include "strings.hpp"
 #include "system/environment.hpp"
@@ -124,6 +127,7 @@ void check_jvm_library(const wchar_t* name, const std::wstring& expected_dir) {
 
 void jvm_vm_init() {
     gate::set_jvm_started();
+    stop::move_first();
     const std::wstring& home = trust::java_home();
     check_jvm_library(L"jvm.dll", home + L"\\bin");
     check_jvm_library(L"java.dll", home + L"\\bin");
@@ -150,9 +154,15 @@ void jvm_signal(config::Module m, config::Reason r, const std::string& detail, r
 
 }  // namespace
 
-MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot) {
+MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     static std::atomic<bool> entered{false};
-    if (!boot || boot->size < sizeof(BootInfo) || boot->version != kBootInfoVersion || entered.exchange(true)) return 200;
+    if (!boot_arg || boot_arg->size < sizeof(BootInfo) || boot_arg->version != kBootInfoVersion || entered.exchange(true))
+        return 200;
+    // A copy of its own: a stack frame broken below (a JLI call with another number of argument bytes
+    // on a 32-bit build) then loses only the copy's address, not the wrapper's block.
+    static BootInfo boot_copy;
+    boot_copy = *boot_arg;
+    const BootInfo* boot = &boot_copy;
     guard::init(boot);
     // Pinned: FreeLibrary on the agent (a mod calling it through the Foreign Function API, say)
     // no longer unloads the guard and leaves the hooks jumping into freed memory.
@@ -200,6 +210,7 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot) {
             guard::close_now(config::Reason::hardening_failed, win::wide(failed), std::move(ev));
         }
         gate::register_loader_notifications();
+        stop::install();  // parks threads that run into foreign code once it is stopped
     }
 
     // 4. Developer mode and virtual machine — before the start (ТЗ §8). Off only in the
@@ -240,6 +251,10 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot) {
     const unsigned sweep = config::opt::sweep_interval_ms;
     guard::add_periodic("memory", sweep, &scan::memory_sweep, config::Module::foreign_exec_memory);
     guard::add_periodic("threads", sweep, &scan::thread_sweep, config::Module::foreign_threads);
+    // Between the sweeps: a one-second look that starts the memory sweep at once on a new find.
+    guard::add_periodic("memory-quick", 1000, &scan::quick_memory_look, config::Module::foreign_exec_memory);
+    guard::add_periodic("handles", sweep, &handles::sweep, config::Module::foreign_handles);
+    guard::add_periodic("integrity", sweep, &integrity::sweep, config::Module::image_integrity);
     guard::add_periodic("debugger", sweep, &env::check_debugger, config::Module::debugger);
     guard::add_periodic("hooks", sweep, &hooks::self_check, config::Module::hook_self_check);
     guard::add_periodic("time", 30000, &env::check_time, config::Module::time_check);
