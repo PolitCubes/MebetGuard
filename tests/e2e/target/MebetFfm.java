@@ -78,8 +78,36 @@ public final class MebetFfm {
             case "ffm-quick-stale-unmap": return quickStaleUnmap();
             case "ffm-quick-limited-handle": return quickLimitedHandle();
             case "ffm-resource-read": return resourceRead(arg);
+            case "ffm-alertable": return alertable();
             default: return "TARGET did nothing (unknown ffm action " + p[0] + ")";
         }
+    }
+
+    // A game thread that waits alertably, as a game's I/O or message loop does (SleepEx /
+    // WaitFor*Ex / MsgWait*Ex with the alertable flag): the only place a normal user APC runs. JVM
+    // threads never wait alertably, so without this an APC queued to the game never ran and its
+    // scenario proved nothing either way. The thread's id goes out first, so a probe can queue to
+    // exactly this thread; it is a daemon and waits until the game ends.
+    private static String alertable() throws Throwable {
+        java.util.concurrent.CountDownLatch up = new java.util.concurrent.CountDownLatch(1);
+        int[] tid = new int[1];
+        Thread t = new Thread(() -> {
+            try {
+                tid[0] = (int) Win.GetCurrentThreadId.invokeExact();
+                up.countDown();
+                for (;;) {
+                    int slept = (int) Win.SleepEx.invokeExact(50, 1 /* bAlertable */);
+                }
+            } catch (Throwable e) {
+                up.countDown();
+            }
+        }, "mebet-alertable");
+        t.setDaemon(true);
+        t.start();
+        up.await();
+        System.out.println("TARGET alertable tid=" + tid[0]);
+        System.out.flush();
+        return "TARGET did ffm-alertable";
     }
 
     // ---- Legit: a plain native call through FFM must not be treated as an attack. --------------
@@ -572,6 +600,7 @@ public final class MebetFfm {
         static final MethodHandle GetCurrentThread = fn(K32, "GetCurrentThread", FunctionDescriptor.of(ADDRESS));
         static final MethodHandle GetCurrentProcessId = fn(K32, "GetCurrentProcessId", FunctionDescriptor.of(JAVA_INT));
         static final MethodHandle GetCurrentThreadId = fn(K32, "GetCurrentThreadId", FunctionDescriptor.of(JAVA_INT));
+        static final MethodHandle SleepEx = fn(K32, "SleepEx", FunctionDescriptor.of(JAVA_INT, JAVA_INT, JAVA_INT));
         static final MethodHandle CreateToolhelp32Snapshot = fn(K32, "CreateToolhelp32Snapshot",
                 FunctionDescriptor.of(ADDRESS, JAVA_INT, JAVA_INT));
         static final MethodHandle Thread32First = fn(K32, "Thread32First", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));

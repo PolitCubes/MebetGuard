@@ -7,7 +7,8 @@
  *
  *   mebet_injector remote-thread <pid> <dll>   VirtualAllocEx + WriteProcessMemory + CreateRemoteThread(LoadLibraryW)
  *   mebet_injector hijack <pid> <dll>          a sleeping thread's context redirected to LoadLibraryExW
- *   mebet_injector apc <pid> <dll>             QueueUserAPC(LoadLibraryExW) to the first thread (classic APC)
+ *   mebet_injector apc <pid> <dll> [tid]       QueueUserAPC(LoadLibraryW) to one thread (classic APC):
+ *                                              the given one, else the first that takes it
  *   mebet_injector apc-all <pid> <dll>         the same, to every thread
  *   mebet_injector apc-special <pid> <dll>     NtQueueApcThreadEx(SEM_SPECIAL_USER_APC) — runs at any wait
  *   mebet_injector apc-special-all <pid> <dll> the same, to every thread
@@ -814,7 +815,9 @@ static void kick_alertable(HANDLE proc, DWORD tid) {
     CloseHandle(t);
 }
 
-static int apc(DWORD pid, const wchar_t *dll, int special, int all) {
+/* only_tid: queue to that thread alone (the game's alertable one, which the game names itself);
+ * 0 for the first thread that takes it, or every thread with `all`. */
+static int apc(DWORD pid, const wchar_t *dll, int special, int all, DWORD only_tid) {
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE |
                                   PROCESS_SUSPEND_RESUME,
                               FALSE, pid);
@@ -835,6 +838,7 @@ static int apc(DWORD pid, const wchar_t *dll, int special, int all) {
     LONG last = 0;
     for (BOOL ok = Thread32First(snap, &te); ok && (all || !queued); ok = Thread32Next(snap, &te)) {
         if (te.th32OwnerProcessID != pid) continue;
+        if (only_tid && te.th32ThreadID != only_tid) continue;
         HANDLE t = OpenThread(THREAD_SET_CONTEXT, FALSE, te.th32ThreadID);
         if (!t) continue;
         const LONG st = special
@@ -1458,13 +1462,14 @@ int wmain(int argc, wchar_t **argv) {
         return 2;
     }
     const wchar_t *dll = argv[3];
+    const DWORD tid_arg = argc > 4 ? (DWORD)wcstoul(argv[4], NULL, 10) : 0; /* hijack-one, apc */
     if (wcscmp(argv[1], L"remote-thread") == 0) return remote_thread(pid, dll);
     if (wcscmp(argv[1], L"hijack") == 0) return hijack(pid, dll);
-    if (wcscmp(argv[1], L"hijack-one") == 0) return hijack_one(pid, dll, (DWORD)wcstoul(argv[4], NULL, 10));
-    if (wcscmp(argv[1], L"apc") == 0) return apc(pid, dll, 0, 0);
-    if (wcscmp(argv[1], L"apc-all") == 0) return apc(pid, dll, 0, 1);
-    if (wcscmp(argv[1], L"apc-special") == 0) return apc(pid, dll, 1, 0);
-    if (wcscmp(argv[1], L"apc-special-all") == 0) return apc(pid, dll, 1, 1);
+    if (wcscmp(argv[1], L"hijack-one") == 0) return hijack_one(pid, dll, tid_arg);
+    if (wcscmp(argv[1], L"apc") == 0) return apc(pid, dll, 0, 0, tid_arg);
+    if (wcscmp(argv[1], L"apc-all") == 0) return apc(pid, dll, 0, 1, 0);
+    if (wcscmp(argv[1], L"apc-special") == 0) return apc(pid, dll, 1, 0, 0);
+    if (wcscmp(argv[1], L"apc-special-all") == 0) return apc(pid, dll, 1, 1, 0);
     if (wcscmp(argv[1], L"exec-thread") == 0) return exec_thread(pid);
     if (wcscmp(argv[1], L"manual-map") == 0) return manual_map(pid, dll);
     if (wcscmp(argv[1], L"manual-run") == 0) return load_and_run(pid, dll);

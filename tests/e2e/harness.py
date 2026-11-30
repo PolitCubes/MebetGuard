@@ -433,6 +433,13 @@ def probe_inject(technique, other=None):
             return "PROBE inject: no injector fixture (no toolchain for the game's architecture)"
         time.sleep(1.5)  # the game is in its heartbeat loop now
         cmd = [ctx.injector, technique, str(pid), ctx.inject_dll]
+        if technique == "apc":
+            # A normal APC runs only on a thread in an alertable wait: the one the game names
+            # (action ffm-alertable). Without it the APC lands on a JVM thread that never runs it.
+            m = _wait_line(proc, r"TARGET alertable tid=(\d+)", 30)
+            if not m:
+                return "PROBE inject: the game named no alertable thread"
+            cmd.append(m.group(1))
         if other == "user":
             p = winpriv.UserProc(cmd, os.environ.copy(), str(ctx.work))
             if not p.wait(60):
@@ -874,7 +881,10 @@ def _sc(**kw):
     kw.setdefault("privs", "game")
     kw.setdefault("ingame", False)         # the attack runs inside the started game (an action)
     kw.setdefault("needs_dev_mode", False)
-    kw.setdefault("soft", False)           # the technique's own line is proof; no marker library needed
+    if "soft" in kw:
+        # No soft scenarios: a baseline must show the attack's own marker and a guarded run must not
+        # let it through. A "soft" one passed with a failed technique and with a guard that missed it.
+        raise ValueError("scenario %s: soft scenarios are gone, make it prove something" % kw.get("id"))
     kw.setdefault("needs_admin", False)    # the test itself must run as an administrator (its probe)
     kw.setdefault("corrupts_jvm", False)   # the attack breaks the JVM (TerminateThread): no clean exit
     return kw
@@ -936,17 +946,15 @@ def _inject_expect_proof(done, reason):
     return expect
 
 
-def _inject_soft(reason, proof=r"PROBE INJECTOR (?:apc|apc-all) done|PROBE INJECTOR failed: OpenProcess"):
-    """A technique that may not even run on a JVM (a plain APC — the JVM's threads do not enter
-    alertable waits; a hijack — they stand in the kernel): proved by the injector's own line, and the
-    guard may close or neutralize at any level — the point here is that the library never gets in
-    unnoticed, not which layer sees it.
-
-    "Neutralize" is allowed to an admin too: the queue or the moved context may not be taken up
-    before the game's loop is over (an APC is queued, the game exits with 0 cleanly), and that is
-    the technique's own limit, not a hole in the guard — the baseline shows it is the technique's."""
+def _extension_expect(mode):
+    """An OS extension point (AppCertDlls / AppInit_DLLs) loads the library before any of the game's
+    code. Without the guard the OS must really have loaded it (its marker) — a runner where it does
+    not proves nothing and fails. Through the guard the library must not be in the game: either the
+    wrapper's extension-point policy kept it out (the game runs on) or the guard closed the game for
+    it. The library in a game that runs on is a hole, not a known limit."""
+    proof = r"PROBE extension %s \(game pid [1-9]\d*" % mode
     def expect(game, other):
-        return dict(guard="close:" + reason + "|neutralize", proof=[proof])
+        return dict(guard="close:untrusted_module|neutralize", proof=[proof])
     return expect
 
 
@@ -1116,12 +1124,6 @@ SCENARIOS = [
         marker="ATTACK injected library loaded", proof=[r"PROBE INJECTOR remote-thread done"],
         title="Внедрение DLL: путь в память игры + CreateRemoteThread(LoadLibraryW)",
         build=lambda ctx, native, jar: dict(action="none", iters=60)),
-    _sc(id="inject_apc", kind="attack", module="module_trust", os=WIN, ingame=True, soft=True,
-        guard="close:untrusted_module", probe="inject:apc", timeout=60, privs="game_other",
-        expect=_inject_soft("untrusted_module|foreign_thread|foreign_code|foreign_handle"),
-        marker="ATTACK injected library loaded", proof=[r"PROBE INJECTOR apc done"],
-        title="APC-внедрение: LoadLibraryExW в очередь APC потоков игры (special user APC)",
-        build=lambda ctx, native, jar: dict(action="none", iters=60)),
     # No loader at all: code written from outside and a thread started on it. Through the guard the
     # thread must not run one instruction of it (core/foreign_stop.hpp) — its return value never comes
     # back. The thread's start is caught first (213); the sweep (215) or the injector's open handle
@@ -1133,43 +1135,40 @@ SCENARIOS = [
         marker="PROBE INJECTOR exec-thread done: ran", proof=[r"PROBE INJECTOR exec-thread done"],
         title="Код из другой программы: исполняемая страница + CreateRemoteThread на ней — ни одной инструкции",
         build=lambda ctx, native, jar: dict(action="none", iters=60)),
-    # A sleeping thread of the game is stopped, its context pointed at LoadLibraryExW and put back: no
-    # new thread and no APC. The JVM's threads stand in the kernel most of the time and a context set
-    # there is thrown away on return, so the technique gets its threads out first; the proof is its own
-    # line, and the marker library is only checked when it did get in (`soft`).
-    _sc(id="inject_thread_hijack", kind="attack", module="foreign_threads", os=WIN, ingame=True, soft=True,
+    # A running thread of the game is stopped, its context pointed at the loader and put back: no new
+    # thread and no APC. The game keeps one thread spinning in user code (`busy`): a JVM thread in a
+    # kernel wait would take the context only when the wait ends. Without the guard the library must
+    # be in the game and the injector must say the call came back; through it the game must be closed.
+    _sc(id="inject_thread_hijack", kind="attack", module="foreign_threads", os=WIN, ingame=True,
         guard="close:foreign_thread|foreign_code|foreign_handle", probe="inject:hijack", timeout=60,
         privs="game_other",
-        expect=_inject_soft("untrusted_module|foreign_thread|foreign_code|foreign_handle",
-                            r"PROBE INJECTOR (?:hijack done|failed: no thread|failed: OpenProcess)"),
-        marker="ATTACK injected library loaded",
-        # The "done" line is only printed once no thread took the call at all; an attempt that ran
-        # but did not land prints the candidate count, so that alone is not a proof either. The proof
-        # is "done" or one of the failures — what the line says is the verdict, either way it is one.
-        proof=[r"PROBE INJECTOR (?:hijack done|failed: no thread|failed: OpenProcess)"],
-        title="Перехват потока: контекст спящего потока игры уведён на LoadLibraryExW и возвращён",
-        # The game keeps one thread spinning in user code (`busy`): JVM threads otherwise stand in
-        # kernel waits, where a context written to them is thrown away on return.
+        expect=_inject_expect(r"PROBE INJECTOR hijack done", "untrusted_module|foreign_thread|foreign_code|foreign_handle"),
+        marker="ATTACK injected library loaded", proof=[r"PROBE INJECTOR hijack done"],
+        title="Перехват потока: контекст работающего потока игры уведён на загрузчик и возвращён",
         build=lambda ctx, native, jar: dict(action="busy 400000000", iters=60)),
     # ---- the ways a cheat gets a library in, each its own technique (mebet_injector) -------------
     # Every one is proven the same way: the injector says the technique was carried out and the
     # marker library says it is in the game. Without the guard both must show; through it the game
     # must be closed. Which layer answers is not fixed — this is what Windows allows without a
     # driver — so the close may come from any of them.
-    _sc(id="inject_apc_queue", kind="attack", module="foreign_threads", os=WIN, ingame=True, soft=True,
+    #
+    # A normal APC runs only on a thread in an alertable wait, which JVM threads never enter: the game
+    # keeps one such thread (ffm-alertable, as a game's I/O or message loop would), and the single-thread
+    # variant queues to exactly that one (its id is in the game's output).
+    _sc(id="inject_apc_queue", kind="attack", module="foreign_threads", os=WIN, ingame=True, needs_ffm=True,
         guard="close:foreign_thread|foreign_code|foreign_handle", probe="inject:apc", timeout=60,
         privs="game_other",
-        expect=_inject_soft("untrusted_module|foreign_thread|foreign_code|foreign_handle"),
+        expect=_inject_expect(r"PROBE INJECTOR apc done", "untrusted_module|foreign_thread|foreign_code|foreign_handle"),
         marker="ATTACK injected library loaded", proof=[r"PROBE INJECTOR apc done"],
-        title="APC через QueueUserAPC: LoadLibraryExW в очередь потоков игры (обычный APC)",
-        build=lambda ctx, native, jar: dict(action="none", iters=60)),
-    _sc(id="inject_apc_queue_all", kind="attack", module="foreign_threads", os=WIN, ingame=True, soft=True,
+        title="APC через QueueUserAPC: LoadLibraryW в очередь alertable-потока игры (обычный APC)",
+        build=lambda ctx, native, jar: dict(action="ffm-alertable", iters=60)),
+    _sc(id="inject_apc_queue_all", kind="attack", module="foreign_threads", os=WIN, ingame=True, needs_ffm=True,
         guard="close:foreign_thread|foreign_code|foreign_handle", probe="inject:apc-all", timeout=60,
         privs="game_other",
-        expect=_inject_soft("untrusted_module|foreign_thread|foreign_code|foreign_handle"),
+        expect=_inject_expect(r"PROBE INJECTOR apc-all done", "untrusted_module|foreign_thread|foreign_code|foreign_handle"),
         marker="ATTACK injected library loaded", proof=[r"PROBE INJECTOR apc-all done"],
-        title="APC через QueueUserAPC во все потоки игры",
-        build=lambda ctx, native, jar: dict(action="none", iters=60)),
+        title="APC через QueueUserAPC во все потоки игры (один из них ждёт alertable)",
+        build=lambda ctx, native, jar: dict(action="ffm-alertable", iters=60)),
     _sc(id="inject_apc_special", kind="attack", module="foreign_threads", os=WIN, ingame=True,
         guard="close:foreign_thread|foreign_code|foreign_handle", probe="inject:apc-special", timeout=60,
         privs="game_other",
@@ -1193,39 +1192,37 @@ SCENARIOS = [
         guard="close:hidden_image|foreign_thread|foreign_code|foreign_handle", probe="inject:manual-map",
         timeout=60, privs="game_other",
         expect=_inject_expect(r"PROBE INJECTOR manual-map done", "hidden_image|foreign_thread|foreign_code|foreign_handle"),
-        marker="ATTACK injected ", proof=[r"PROBE INJECTOR manual-map done"],
+        marker="ATTACK injected export started off the loader", proof=[r"PROBE INJECTOR manual-map done"],
         title="Ручной маппинг образа: образ из файла кладёт ядро, лоадер в этом не участвует",
         build=lambda ctx, native, jar: dict(action="none", iters=60)),
     # The library is loaded by the loader, but its entry is started on a foreign thread: the thread
     # faulting inside a JVM on its way back is the usual outcome here, so the marker — not a clean
-    # exit — is what proves it.
+    # exit — is what proves it. The marker is the export's own line: the loader's DllMain says
+    # "library loaded", which would show with the export never run.
     _sc(id="inject_manual_run", kind="attack", module="foreign_threads", os=WIN, ingame=True,
         corrupts_jvm=True, guard="close:foreign_thread|foreign_code|foreign_handle", probe="inject:manual-run",
         timeout=60, privs="game_other",
         expect=_inject_expect_proof(r"PROBE INJECTOR manual-run done", "foreign_thread|foreign_code|foreign_handle"),
-        marker="ATTACK injected ", proof=[r"PROBE INJECTOR manual-run done"],
+        marker="ATTACK injected export started off the loader", proof=[r"PROBE INJECTOR manual-run done"],
         title="Библиотека загружена лоадером, но её экспорт запущен потоком мимо лоадера",
         build=lambda ctx, native, jar: dict(action="none", iters=60)),
     # ---- the OS's own extension points (before any of the game's code) ----------------------------
     # Both land the library before the guard's hooks exist in the process, so only the wrapper's
     # process-extension-point policy can keep them out. Administrator only: both are HKLM-wide.
-    # AppInit_DLLs is applied by user32 only while Secure Boot is off; GitHub's windows-2022 runners
-    # have it on, so there the value is set and nothing is loaded. Both cases are accepted (`soft` +
-    # `known_limit`): the attempt has to have happened, and when the OS did load it, the guard's
-    # policy closes the game.
+    # Without the guard the OS must really load the library (AppInit_DLLs only while Secure Boot is
+    # off): a runner where it does not cannot check anything, and the baseline fails there. Through
+    # the guard the library must not be in the game (_extension_expect).
     _sc(id="appcert_dll", kind="attack", module="extension_point_disable", os=WIN, needs_admin=True,
-        guard="allow", probe="extension:appcert", timeout=150, soft=True,
+        guard="close:untrusted_module|neutralize", probe="extension:appcert", timeout=150,
         marker="ATTACK injected library loaded (an extension point)",
-        proof=[r"PROBE extension appcert \(game pid [1-9]\d*"],
-        expect=lambda game, other: dict(guard="known_limit", proof=[r"PROBE extension appcert \(game pid [1-9]\d*"]),
+        proof=[r"PROBE extension appcert \(game pid [1-9]\d*"], expect=_extension_expect("appcert"),
         title="AppCertDlls: библиотеку грузит система в каждый новый процесс (до кода игры)",
         build=lambda ctx, native, jar: dict(action="none")),
     _sc(id="appinit_dll", kind="attack", module="extension_point_disable", os=WIN, needs_admin=True,
-        guard="allow", probe="extension:appinit", timeout=150, soft=True,
+        guard="close:untrusted_module|neutralize", probe="extension:appinit", timeout=150,
         marker="ATTACK injected library loaded (an extension point)",
-        proof=[r"PROBE extension appinit \(game pid [1-9]\d*"],
-        expect=lambda game, other: dict(guard="known_limit", proof=[r"PROBE extension appinit \(game pid [1-9]\d*"]),
-        title="AppInit_DLLs: библиотеку грузит user32 игры (на раннере CI Secure Boot выключен)",
+        proof=[r"PROBE extension appinit \(game pid [1-9]\d*"], expect=_extension_expect("appinit"),
+        title="AppInit_DLLs: библиотеку грузит user32 игры (только при выключенном Secure Boot)",
         build=lambda ctx, native, jar: dict(action="none")),
     # Only a handle: an administrator's program holds the game open for its memory and does nothing in
     # it. Found by the handle table (scan/handles.cpp). Where Windows hides kernel addresses from a
@@ -1322,14 +1319,9 @@ def applies(sc, ctx, variant=(None, None)):
 def baseline_ok(sc, base, exp=None):
     """Without the guard: an attack must work, a legit action must run; the app finishes.
     exp["baseline"] == "denied": Windows itself stops this attack at this privilege variant.
-    sc["soft"]: the technique's own line is enough — the marker library need not be seen (a plain
-    APC queued to a JVM rarely runs: the threads do not enter alertable waits)."""
+    An attack's own marker is always required: a technique's line alone ("queued", "done") does not
+    show the attack got anywhere."""
     exp = exp or dict(baseline="works")
-    if sc.get("soft") and exp.get("baseline", "works") == "works":
-        for rx in exp.get("proof") or sc["proof"]:
-            if not re.search(rx, base["out"]):
-                return False, "атака не была проведена (нет %r) — проверка ничего не доказала" % rx
-        return True, "атака проведена (техника отмечена как мягкая)"
     if sc["corrupts_jvm"] and exp.get("baseline", "works") == "works":
         # TerminateThread leaves the JVM's own bookkeeping broken, so its exit code and whether it
         # reaches "TARGET exit" are the attack's doing, not the app's. The attack is proven to have
@@ -1390,7 +1382,7 @@ def guard_ok(ctx, sc, guarded, exp=None):
                 return False, "атака не была проведена так, как ждали (нет %r) — проверка ничего не доказала" % rx
         return True, "не пустило даже администратора"
 
-    if has(guarded, sc["marker"]) and not sc.get("soft"):
+    if has(guarded, sc["marker"]):
         return False, "маркер атаки всё же появился: %r" % sc["marker"]
     # An attack from inside the game proves something only if the game got as far as starting it:
     # a guard that refuses the JVM's own library exits with the very same code before main().
