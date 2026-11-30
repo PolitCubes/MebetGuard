@@ -49,7 +49,7 @@ public final class MebetBench {
         if (name.equals("list")) {
             List<String> names = new ArrayList<>(List.of("cpu_hash", "cpu_sort", "cpu_math", "alloc_young",
                     "alloc_huge", "threads", "class_load", "jni_deflate", "game_tick", "frame_pacing"));
-            if (ffm() != null) names.addAll(List.of("native_alloc", "file_mmap", "ffm_downcall"));
+            if (ffm() != null) names.addAll(List.of("native_alloc", "file_mmap", "ffm_downcall", "frame_pacing_loads"));
             System.out.println("BENCHES " + String.join(" ", names));
             return;
         }
@@ -57,6 +57,19 @@ public final class MebetBench {
         double measureS = args.length > 2 ? Double.parseDouble(args[2]) : 10;
         if (name.equals("frame_pacing")) {
             framePacing(warmupS, measureS);
+            return;
+        }
+        if (name.equals("frame_pacing_loads")) {
+            // The same game loop while a library is loaded and unloaded every second, as a mod does mid-game:
+            // every load goes through the guard's load gate (a signature check on a cold cache) while
+            // frames are counted. Java 22+ (unloading needs FFM's library lookup in an arena).
+            FRAME_NAME = "frame_pacing_loads";
+            Thread loader = (Thread) ffm().getMethod("backgroundLoads").invoke(null);
+            try {
+                framePacing(warmupS, measureS);
+            } finally {
+                loader.interrupt();
+            }
             return;
         }
         Round r = round(name);
@@ -330,6 +343,8 @@ public final class MebetBench {
     // a hitch (a frame that missed its slot) shows up even if the average does not move: that is
     // where the guard's periodic checks (every 5 s) would hurt a game, if they did. The window is
     // 30 s at least — six rounds of those checks.
+    static String FRAME_NAME = "frame_pacing";  // the BENCH record's name (frame_pacing_loads runs the same loop)
+
     static void framePacing(double warmupS, double measureS) {
         final int w = 1280, h = 720;
         final long budget = 1_000_000_000L / 144;
@@ -378,7 +393,7 @@ public final class MebetBench {
         long sum = 0;
         for (long v : s) sum += v;
         StringBuilder sb = new StringBuilder();
-        sb.append("BENCH {\"name\":\"frame_pacing\",\"frames\":").append(n)
+        sb.append("BENCH {\"name\":\"").append(FRAME_NAME).append("\",\"frames\":").append(n)
           .append(",\"budget_ms\":").append(fmt(budget / 1e6))
           .append(",\"mean_ms\":").append(fmt(sum / 1e6 / n))
           .append(",\"p50_ms\":").append(fmt(s[n / 2] / 1e6))

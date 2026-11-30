@@ -29,6 +29,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 EXE = ".exe" if os.name == "nt" else ""
+IS_WIN = os.name == "nt"
 
 WHAT = {
     "startup": "запуск процесса до main() и выход",
@@ -42,6 +43,7 @@ WHAT = {
     "jni_deflate": "zip-сжатие 30 × 256 КБ (JNI)",
     "game_tick": "360 игровых тиков: физика, сетка, мусор, параллельно",
     "frame_pacing": "кадр 144 FPS: тик + отрисовка 1280×720, окно 30 с (среднее время кадра)",
+    "frame_pacing_loads": "тот же кадр 144 FPS, а библиотека JDK грузится и выгружается раз в секунду (DLL посреди игры)",
     "native_alloc": "1000 нативных блоков по 1 МБ (VirtualAlloc/Free)",
     "file_mmap": "2000 отображений файла по 4 МБ",
     "ffm_downcall": "30 млн нативных вызовов через FFM",
@@ -58,6 +60,34 @@ def java_feature(java_home):
         return 0
     major = int(m.group(1))
     return int(m.group(2) or 0) if major == 1 else major
+
+
+def cold_cache():
+    """Empties the file cache, as after a reboot: a cold start reads the JDK, the client and every DLL
+    from the disk (the guard's signature checks read whole files). Windows: the standby list, which takes
+    an administrator (SeProfileSingleProcessPrivilege); Linux: drop_caches, which takes root. Without the
+    right: a warning, once, and a warm cache."""
+    global _COLD_WARNED
+    ok = False
+    if IS_WIN:
+        import ctypes
+        nt = ctypes.WinDLL("ntdll")
+        cmd = ctypes.c_int(4)  # MemoryPurgeStandbyList
+        ok = nt.NtSetSystemInformation(80, ctypes.byref(cmd), ctypes.sizeof(cmd)) == 0  # SystemMemoryListInformation
+    else:
+        try:
+            os.sync()
+            Path("/proc/sys/vm/drop_caches").write_text("3\n")
+            ok = True
+        except OSError:
+            ok = False
+    if not ok and not _COLD_WARNED:
+        _COLD_WARNED = True
+        print("::warning::--cold: the file cache could not be emptied (needs an administrator / root); warm runs",
+              flush=True)
+
+
+_COLD_WARNED = False
 
 
 def run(cmd, env, timeout=600):
@@ -112,10 +142,26 @@ def main():
     ap.add_argument("--only", default="")
     ap.add_argument("--work", default=str(HERE / "_work"))
     ap.add_argument("--xmx", default="1g")
+    ap.add_argument("--cores", type=int, default=0,
+                    help="run everything on the first N logical cores (2-4: a weak machine); 0 = all")
+    ap.add_argument("--cold", action="store_true",
+                    help="empty the file cache before every run (Windows: an administrator; Linux: root)")
     ap.add_argument("--json", default="")
     ap.add_argument("--markdown", default="")
     a = ap.parse_args()
 
+    if a.cores:
+        # This process's affinity: every child inherits it from its start — the guard's both stages too.
+        if IS_WIN:
+            import ctypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.GetCurrentProcess.restype = ctypes.c_void_p
+            k.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            if not k.SetProcessAffinityMask(k.GetCurrentProcess(), (1 << a.cores) - 1):
+                print("::warning::could not limit to %d cores (error %d)" % (a.cores, ctypes.get_last_error()))
+        else:
+            os.sched_setaffinity(0, set(range(a.cores)))
+        print("cores: %d" % a.cores, flush=True)
     java_home = Path(a.java).resolve()
     java = java_home / "bin" / ("java" + EXE)
     guard = Path(a.guard).resolve()
@@ -137,6 +183,7 @@ def main():
 
     values = {n: {"baseline": [], "guarded": []} for n in ["startup"] + names}
     frames = {"baseline": [], "guarded": []}  # frame_pacing: the full BENCH record per run
+    frames_loads = {"baseline": [], "guarded": []}  # frame_pacing_loads: the same, with a DLL loaded every second
     spent = {}  # module -> list of ms per guarded run
 
     failures = []
@@ -144,6 +191,8 @@ def main():
     def one(mode, args):
         # A failed or hung single run must not throw away a 20-40 minute measurement: it is recorded as
         # a failure and the rest goes on. A benchmark left with no data on a side is dropped from the report.
+        if a.cold:
+            cold_cache()
         try:
             code, out, secs = run([head[mode]] + jvm + ["-cp", classes, "MebetBench"] + args, env)
         except subprocess.TimeoutExpired:
@@ -189,6 +238,8 @@ def main():
                 values[name][mode].append(rec["mean_ms"])
                 if name == "frame_pacing":
                     frames[mode].append(rec)
+                elif name == "frame_pacing_loads":
+                    frames_loads[mode].append(rec)
         write_json()
         print("rep %d/%d done" % (rep + 1, a.reps), flush=True)
 
@@ -197,7 +248,7 @@ def main():
               if r["name"] != "startup" and r["baseline_ms"]]
     mean = (math.exp(sum(math.log(r) for r in ratios) / len(ratios)) - 1) * 100 if ratios else 0.0
 
-    md = render(rows, mean, spent, a.reps, a.warmup, a.measure, frames)
+    md = render(rows, mean, spent, a.reps, a.warmup, a.measure, frames, frames_loads)
     if failures:
         md += "\nНеудачные прогоны (не вошли в замер):\n" + "\n".join("- " + f for f in failures) + "\n"
     # Files first: a console that cannot print the report must not lose a 20-minute measurement.
@@ -235,13 +286,13 @@ def _spread(xs):
     return (max(xs) - min(xs)) / med * 100 if med else 0.0
 
 
-def render_frames(frames):
+def render_frames(frames, what=""):
     """Frame pacing: the tail of the frame-time distribution, where stutter lives."""
     if not frames["baseline"] or not frames["guarded"]:
         return []
     med = lambda mode, key: statistics.median(r[key] for r in frames[mode])  # noqa: E731
     budget = frames["baseline"][0]["budget_ms"]
-    lines = ["#### Плавность кадров (144 FPS, бюджет кадра %.2f мс)" % budget, "",
+    lines = ["#### Плавность кадров%s (144 FPS, бюджет кадра %.2f мс)" % (what, budget), "",
              "Время работы каждого кадра за окно 30 с; медиана по повторам. Фризы прячутся в хвосте "
              "(p99, p99.9, максимум) и в числе кадров, не уложившихся в бюджет.", "",
              "| | p50 | p99 | p99.9 | максимум | не уложились в бюджет | кадров |",
@@ -253,7 +304,7 @@ def render_frames(frames):
     return lines + [""]
 
 
-def render(rows, mean, spent, reps, warmup, measure, frames=None):
+def render(rows, mean, spent, reps, warmup, measure, frames=None, frames_loads=None):
     lines = ["### Сколько стоит страж", "",
              ("Каждая нагрузка: прогрев %g с, затем окно замера не меньше %g с; значение — среднее "
               "время раунда в окне (с паузами GC). Медиана по %d повторам, режимы чередуются. "
@@ -269,6 +320,8 @@ def render(rows, mean, spent, reps, warmup, measure, frames=None):
     lines += ["", "**В среднем по нагрузкам (без запуска): %+.1f %%.**" % mean, ""]
     if frames:
         lines += render_frames(frames)
+    if frames_loads:
+        lines += render_frames(frames_loads, ", с загрузкой DLL раз в секунду")
     if spent:
         lines += ["<details><summary>На что тратит время сам страж (за один запуск)</summary>", "",
                   "| модуль | мс, медиана | мс, максимум |", "|---|---:|---:|"]
