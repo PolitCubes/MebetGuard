@@ -73,6 +73,8 @@ public final class MebetFfm {
             case "ffm-quick-image-cave": return quickImageCave();
             case "ffm-quick-overwrite": return quickOverwrite(arg);
             case "ffm-quick-patch-cached": return quickPatchCached(arg);
+            case "ffm-image-hook": return imageHook(arg);
+            case "ffm-system-forwarders": return systemForwarders();
             case "ffm-kill-guard": return tamperGuardThreads(true, arg);
             case "ffm-unload-guard": return unloadGuard(arg);
             case "ffm-jam-sweep": return jamSweep();
@@ -839,6 +841,104 @@ public final class MebetFfm {
             SymbolLookup.libraryLookup(p, a);
         }
         return "TARGET did ffm-quick-patch-cached (a changed library loaded on its cached verdict, " + how + ")";
+    }
+
+    // A hook written into a function of a trusted library (a copy of the game's Java freetype.dll, its
+    // FT_Open_Face), the change of the page's protection let through unjudged (test builds:
+    // MEBET_TEST_UNJUDGED_IMAGE_PROTECT — as a writer from outside the process): what judges it is the
+    // comparison of the image with its file.
+    //   start     — mov rax, imm64; jmp rax to kernel32!Sleep at the function's start: an overlay's hook (honest);
+    //   start-rip — jmp [rip+0] with the address right behind it, at the start (honest: MinHook's form);
+    //   middle    — the mov/jmp 16 bytes into the function: its code rewritten;
+    //   data      — the mov/jmp at the start, to kernel32's writable data, not its code;
+    //   short     — a short jump at the start over 32 bytes of the function (ARM64: a branch into the library).
+    // ARM64 has one absolute form (LDR X16, #8; BR X16; .quad) for all but "short".
+    private static String imageHook(String how) throws Throwable {
+        Path sys = Path.of(System.getProperty("java.home"), "bin", "freetype.dll");
+        Path p = Path.of(System.getProperty("java.home"), "bin", "hook-" + ProcessHandle.current().pid() + ".dll");
+        Files.copy(sys, p, StandardCopyOption.REPLACE_EXISTING);
+        SymbolLookup lib = SymbolLookup.libraryLookup(p, ARENA);  // stays loaded
+        long fn = lib.find("FT_Open_Face").orElseThrow().address();
+        long at = fn + (how.equals("middle") ? 0x10 : 0);
+        long target = how.equals("data") ? kernel32Data() : Win.K32.find("Sleep").orElseThrow().address();
+        byte[] code;
+        if (how.equals("short")) {
+            code = ARM64 ? new byte[] {0x08, 0x00, 0x00, 0x14} : new byte[] {(byte) 0xEB, 0x20};  // B +0x20 / jmp +0x20
+        } else if (ARM64) {
+            code = new byte[16];  // LDR X16, #8 ; BR X16 ; .quad target
+            MemorySegment c = MemorySegment.ofArray(code);
+            c.set(JAVA_INT_UNALIGNED, 0, 0x58000050);
+            c.set(JAVA_INT_UNALIGNED, 4, 0xD61F0200);
+            c.set(JAVA_LONG_UNALIGNED, 8, target);
+        } else if (how.equals("start-rip")) {
+            code = new byte[14];  // jmp [rip+0] ; .quad target
+            MemorySegment c = MemorySegment.ofArray(code);
+            c.set(JAVA_BYTE, 0, (byte) 0xFF);
+            c.set(JAVA_BYTE, 1, (byte) 0x25);
+            c.set(JAVA_LONG_UNALIGNED, 6, target);
+        } else {
+            code = new byte[12];  // mov rax, imm64 ; jmp rax
+            MemorySegment c = MemorySegment.ofArray(code);
+            c.set(JAVA_BYTE, 0, (byte) 0x48);
+            c.set(JAVA_BYTE, 1, (byte) 0xB8);
+            c.set(JAVA_LONG_UNALIGNED, 2, target);
+            c.set(JAVA_BYTE, 10, (byte) 0xFF);
+            c.set(JAVA_BYTE, 11, (byte) 0xE0);
+        }
+        if ((at & 0xFFF) + code.length > 0x1000) throw new IllegalStateException("the hook would cross a page");
+        MemorySegment seg = MemorySegment.ofAddress(at).reinterpret(code.length);
+        MemorySegment old = ARENA.allocate(JAVA_INT);
+        if ((int) Win.VirtualProtect.invokeExact(seg, (long) code.length, PAGE_EXECUTE_READWRITE, old) == 0)
+            throw new IllegalStateException("VirtualProtect(RWX) on FT_Open_Face was refused");
+        write(seg, code);
+        MemorySegment ignored = ARENA.allocate(JAVA_INT);
+        int back = (int) Win.VirtualProtect.invokeExact(seg, (long) code.length, old.get(JAVA_INT, 0), ignored);
+        flush(seg);
+        System.out.println("TARGET hooked FT_Open_Face+0x" + Long.toHexString(at - fn) + " (" + how + ") to 0x"
+                + Long.toHexString(target));
+        System.out.flush();
+        Thread.sleep(15000);  // a few rounds of the comparison
+        return "TARGET did ffm-image-hook (" + how + ")";
+    }
+
+    // Legit: a system library whose exports are forwarder thunks (secur32: fothk), loaded away from its own
+    // base and kept while the image comparison runs. At its base the thunks come rewritten in the image's
+    // shared pages; anywhere else the loader rewrites them in the process's own copy — to stubs Windows 11
+    // keeps behind ntdll's image — and the comparison looks at them. Its base is held (reserved) so the
+    // second load goes elsewhere, as a library loaded and unloaded under churn sometimes does.
+    private static String systemForwarders() throws Throwable {
+        MemorySegment name = wstr("secur32.dll");
+        MemorySegment first = (MemorySegment) Win.LoadLibraryExW.invokeExact(name, MemorySegment.NULL, 0);
+        if (first.address() == 0) throw new IllegalStateException("secur32.dll did not load");
+        MemorySegment hdr = first.reinterpret(4096);
+        long size = hdr.get(JAVA_INT_UNALIGNED, hdr.get(JAVA_INT_UNALIGNED, 0x3C) + 24 + 56) & 0xFFFFFFFFL;  // SizeOfImage
+        int freed = (int) Win.FreeLibrary.invokeExact(first);
+        MemorySegment held = (MemorySegment) Win.VirtualAlloc.invokeExact(MemorySegment.ofAddress(first.address()),
+                size, MEM_RESERVE, 0x01 /* PAGE_NOACCESS */);
+        MemorySegment again = (MemorySegment) Win.LoadLibraryExW.invokeExact(name, MemorySegment.NULL, 0);
+        if (again.address() == 0) throw new IllegalStateException("secur32.dll did not load again");
+        System.out.println("TARGET loaded secur32.dll at 0x" + Long.toHexString(again.address()) + " (its base 0x"
+                + Long.toHexString(first.address()) + (held.address() != 0 ? " held" : " not held: loaded elsewhere already")
+                + ")");
+        System.out.flush();
+        Thread.sleep(15000);  // a few rounds of the comparison
+        return "TARGET did ffm-system-forwarders";
+    }
+
+    // An address in kernel32's first writable, not executable section (its .data).
+    private static long kernel32Data() throws Throwable {
+        MemorySegment m = (MemorySegment) Win.GetModuleHandleW.invokeExact(wstr("kernel32.dll"));
+        MemorySegment hdr = m.reinterpret(4096);
+        int lfanew = hdr.get(JAVA_INT_UNALIGNED, 0x3C);
+        int sections = hdr.get(JAVA_SHORT_UNALIGNED, lfanew + 6) & 0xFFFF;
+        int table = lfanew + 24 + (hdr.get(JAVA_SHORT_UNALIGNED, lfanew + 20) & 0xFFFF);
+        for (int i = 0; i < sections && table + i * 40 + 40 <= 4096; i++) {
+            int s = table + i * 40;
+            int ch = hdr.get(JAVA_INT_UNALIGNED, s + 36);
+            if ((ch & 0x20000000) == 0 && (ch & 0x80000000) != 0)  // not EXECUTE, WRITE
+                return m.address() + (hdr.get(JAVA_INT_UNALIGNED, s + 12) & 0xFFFFFFFFL) + 0x40;
+        }
+        throw new IllegalStateException("no data section in kernel32");
     }
 
     // Legit: one thread keeps calling hooked functions (VirtualAlloc / VirtualFree) while every other
