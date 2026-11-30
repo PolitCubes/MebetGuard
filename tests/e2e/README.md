@@ -263,6 +263,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `posix_preload` | `LD_PRELOAD` чужой библиотеки | отчёт | — | ⬜ (Linux) |
 | `wine` | запуск под Wine | отчёт | — | ⬜ |
 | `kernel_state` / `driver_names` / `time_check` / `extension_points` | состояние среды | отчёт | — | ⬜ (нужен канал отчётов) |
+| `jvm_launch` | токен сессии через пайп лаунчера: у игры есть, в командной строке процесса нет | не мешать | — | ✅ (Windows) |
 | `jvm_launch` / `splash` / `window_identity` | порядок запуска, заставка, окно | работает как задумано | — | ⬜ (наблюдение) |
 
 Легитимные сценарии (страж не мешает, на всех ОС и архитектурах, где применимо): обычный

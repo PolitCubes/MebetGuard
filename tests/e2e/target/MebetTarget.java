@@ -46,6 +46,15 @@ public class MebetTarget {
         }
         System.out.flush();
 
+        // The session's token (the launcher's --accessToken): whether the game has it, and whether the
+        // process's command line — what any program of the user reads — has it too.
+        for (int i = 0; i + 1 < args.length; i++) {
+            if (!args[i].equals("--accessToken")) continue;
+            String cmdline = ProcessHandle.current().info().commandLine().orElse("");
+            System.out.println("TARGET session token received (" + args[i + 1].length() + " chars), in the command line: "
+                    + (cmdline.contains(args[i + 1]) ? "yes" : "no"));
+        }
+        System.out.flush();
         String cmdFile = System.getProperty("mebet.cmd", "");
         String cmdAction = "";
         if (!cmdFile.isEmpty() && Files.exists(Paths.get(cmdFile))) {

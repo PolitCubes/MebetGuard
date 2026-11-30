@@ -141,6 +141,10 @@ constexpr wchar_t kGameStageVar[] = L"MEBET_GAME_STAGE";
 // The write end of a pipe from the launcher's stage, in the game's environment (its handle value): the
 // reason of a close goes there, and the launcher's stage shows the window after the game has ended.
 constexpr wchar_t kReasonPipeVar[] = L"MEBET_REASON_PIPE";
+// The launcher's session pipe (docs/launcher-integration.md): the read end of an anonymous pipe it made
+// inheritable for this process, in hex. Passed on to the game stage, which reads the session's arguments
+// from it once the guard's layers are on.
+constexpr wchar_t kSessionPipeVar[] = L"MEBET_SESSION_PIPE";
 
 bool reason_to_launcher_stage(const std::wstring& title, const std::wstring& text) {
     wchar_t v[32];
@@ -225,9 +229,19 @@ HANDLE inheritable(DWORD which) {
     } else {
         reason_read = reason_write = nullptr;
     }
-    HANDLE list[4];
+    // The launcher's session pipe goes on to the game, as it came: already inheritable, the same value there.
+    HANDLE session = nullptr;
+    {
+        wchar_t v[32];
+        if (GetEnvironmentVariableW(kSessionPipeVar, v, 32) > 0) {
+            const auto h = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(wcstoull(v, nullptr, 16)));
+            DWORD flags = 0;
+            if (h && GetHandleInformation(h, &flags) && (flags & HANDLE_FLAG_INHERIT)) session = h;
+        }
+    }
+    HANDLE list[5];
     DWORD count = 0;
-    for (HANDLE h : {std_in, std_out, std_err, reason_write})
+    for (HANDLE h : {std_in, std_out, std_err, reason_write, session})
         if (h) list[count++] = h;
     SIZE_T attr_size = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
@@ -268,7 +282,7 @@ HANDLE inheritable(DWORD which) {
                                         nullptr, nullptr, &si.StartupInfo, &pi);
     const DWORD error = GetLastError();
     if (have_list) DeleteProcThreadAttributeList(attrs);
-    for (HANDLE h : {std_in, std_out, std_err, reason_write})
+    for (HANDLE h : {std_in, std_out, std_err, reason_write, session})
         if (h) CloseHandle(h);  // the game has its own copy of the write end: the pipe ends with the game
     SetEnvironmentVariableW(kReasonPipeVar, nullptr);
     if (!started) fail(Reason::internal_error, L"CreateProcess " + std::to_wstring(error));
