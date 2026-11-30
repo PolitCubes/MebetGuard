@@ -1180,6 +1180,18 @@ def _java_dll_elsewhere(ctx):
     return dict(action="load-native " + str(dst))
 
 
+def _low_label_dll(ctx):
+    """A signed library of the game's Java (its copy in the work folder: trusted there) with a low
+    integrity label, as what a sandboxed browser or a low-integrity process writes."""
+    java = _java_copy(ctx)
+    dst = java / "bin" / "low-label" / "sunmscapi.dll"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not dst.exists():
+        shutil.copyfile(java / "bin" / "sunmscapi.dll", dst)
+        subprocess.run(["icacls", str(dst), "/setintegritylevel", "low"], check=True, capture_output=True)
+    return dict(action="load-native " + str(dst), java_home=java)
+
+
 def _system32():
     return Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 
@@ -1436,6 +1448,11 @@ SCENARIOS = [
         guard="close:untrusted_module", marker="TARGET did load-crafted", timeout=60,
         title="DLL с заголовком, указывающим за 4 ГБ (e_lfanew = 0xFFFFFFF0): отказ и закрытие, не зависание",
         build=lambda ctx, native, jar: _crafted_header(ctx)),
+    # A library with a low integrity label (written by a sandboxed or low-integrity process): the process's
+    # image load policy (NoLowMandatoryLabelImages) refuses it in the kernel, signature or not.
+    _sc(id="image_low_label", kind="attack", module="module_trust", os=WIN, ingame=True, guard="neutralize",
+        marker="TARGET did load-native", title="DLL с низкой меткой целостности (её записал процесс из песочницы)",
+        build=lambda ctx, native, jar: _low_label_dll(ctx)),
     # Our Java's publisher outside our Java: a BellSoft DLL copied next to the game is no part of the runtime.
     _sc(id="module_trust_java_elsewhere", kind="attack", module="module_trust", os=WIN, ingame=True,
         guard="close:untrusted_module", marker="TARGET did load-native",

@@ -223,6 +223,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `process_dacl` | программа пользователя открывает главный поток игры в первые мгновения (`THREAD_SET_CONTEXT`) | DACL не пускает | — | ✅ (Windows) |
 | `module_trust` | копия подписанной Microsoft библиотеки вне системных папок | закрыть | 210 | ✅ (Windows) |
 | `module_trust` | DLL с подписью BellSoft вне папки Java игры | закрыть | 210 | ✅ (Windows) |
+| `module_trust` | DLL с низкой меткой целостности (подписанная) | ядро не загружает | — | ✅ (Windows) |
 | `module_trust` | FFM: секция-образ из хэндла, открытого на запись (подмена между проверкой и секцией) | закрыть | 210 | ✅ (Windows x64/arm64) |
 | `module_trust` | проверка подписанной DLL дольше лимита (11 с из 10) | пропустить + отчёт | — | ✅ (Windows) |
 | `module_trust` | проверка неподписанной DLL дольше лимита | закрыть | 220 | ✅ (Windows) |

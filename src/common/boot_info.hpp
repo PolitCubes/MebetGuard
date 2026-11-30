@@ -30,6 +30,7 @@ enum BootHardening : std::uint32_t {
     kBootExtPointsDisabled = 1u << 2,  // ProcessExtensionPointDisablePolicy
     kBootEnvCleared = 1u << 3,         // ТЗ §4 environment list cleared
     kBootVulkanFiltered = 1u << 4,     // VK_LOADER_LAYERS_DISABLE / _ALLOW set
+    kBootImageLoadPolicy = 1u << 5,    // ProcessImageLoadPolicy: no remote, no low-label images
 };
 
 struct BootInfo {
