@@ -363,9 +363,8 @@ static void redirect_block(BYTE *s, size_t *n, ULONG_PTR load, ULONG_PTR path, U
     s[(*n)++] = 0xF0;
     /* One slot: after the three pushes below esp is 16-aligned at the `call`, so the loader is
      * entered with esp % 16 == 12, as a __stdcall caller leaves it. */
-    s[(*n)++] = 0x83;
-    s[(*n)++] = 0xEC;
-    s[(*n)++] = 0x04;
+    /* No extra slot: the entry esp is 12 mod 16 already (shape_context took it so), and the three
+     * pushes plus the call leave the loader on a 0 stack, which is what it wants here. */
     /* The three arguments, right to left as a __stdcall caller pushes them: dwFlags, hFile, path.
      * The path is an immediate — a thread start leaves no register with it, and the address is
      * known here. */
