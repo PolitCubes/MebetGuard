@@ -81,6 +81,15 @@ else()
 endif()
 message(STATUS "Mebet: ${MEBET_OS}/${MEBET_ARCH}, build kind ${MEBET_BUILD_KIND}")
 
+# x86: keep frame pointers (/Oy-) in everything the guard links. Who asked for memory is told by walking
+# the caller's frames (the EBP chain), and with /O2 an x86 compiler omits them. The Visual Studio
+# generator passes /Oy- by itself (an MSBuild default), Ninja does not: an x86 guard built with it could
+# not name the module behind an allocation and closed an honest game at start with foreign_code (215).
+if(MSVC AND MEBET_ARCH STREQUAL "x86")
+    string(APPEND CMAKE_C_FLAGS " /Oy-")
+    string(APPEND CMAKE_CXX_FLAGS " /Oy-")
+endif()
+
 # The JNI/JVMTI calling convention is the machine's (__stdcall on Windows x86), and the headers
 # decide it: a 64-bit JDK's jni.h there declares JNICALL empty (jni_md.h is picked by arch), so an
 # x86 build against a 64-bit JDK produces a __cdecl Agent_OnLoad where the 32-bit JVM calls
