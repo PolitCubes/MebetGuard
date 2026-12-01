@@ -122,7 +122,9 @@ dev-режимном раннере).
 
 Каждая архитектура — на своём железе: Windows x64 и x86 на `windows-2022` (x86 — 32-битный
 процесс под WOW64, чистой 32-битной Windows у GitHub нет), Windows arm64 на `windows-11-arm`,
-Linux arm64 на `ubuntu-24.04-arm`, Mac Intel на `macos-15-intel`, Mac Apple Silicon на `macos-15`.
+Linux arm64 на `ubuntu-24.04-arm`, Mac Intel на `macos-26-intel`, Mac Apple Silicon на `macos-latest` (сейчас macOS 26; GitHub сам
+переводит эту метку на новые версии, а маков на ней у него больше всего — на старом `macos-15` задачи часами
+ждали машину). У Intel-маков метки `latest` нет (только платный `-large`): версия указана явно.
 Для x86 — 32-битная Java 21 от BellSoft: 32-битной Java 25 под Windows не выпускает ни один
 вендор. В CI тесты идут с `--no-skip`: сценарий, который здесь не может выполниться (например,
 нет компилятора для натива), валит джоб, а не пропускается молча.

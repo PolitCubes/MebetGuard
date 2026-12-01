@@ -248,7 +248,7 @@ jobs:
 
   build-macos-binaries:
     name: macos
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -299,7 +299,7 @@ jobs:
   # ========= 2. e2e — every arch of every OS, after the build of the same OS ==========
   # Windows: one call of e2e-windows.yml per group of meaning, so the run's graph reads as
   # "what is being proven" (each group a block; inside it one job per arch x scenario). Linux and
-  # macOS: one matrix each, arm64 on ubuntu-24.04-arm / macos-15, Intel Mac on macos-15-intel.
+  # macOS: one matrix each, arm64 on ubuntu-24.04-arm / macos-latest, Intel Mac on macos-26-intel.
   #
   # The account runs at most 20 jobs at once (GitHub's free plan): the e2e jobs queue for runners,
   # and the longest go first — the awkward-paths group (every scenario again, ~10 min a job) is the
@@ -435,17 +435,17 @@ jobs:
         feature: [clean_launch, thread_churn, jit_hot, ffm_benign,
                   env_hardening_jto, env_hardening_jdk, jvm_agents_javaagent, jvm_agents_agentpath]
         include:
-          - { arch: x64,   runner: macos-15-intel, dir: x86-64-macosx }
-          - { arch: arm64, runner: macos-15,       dir: arm64-macosx }
+          - { arch: x64,   runner: macos-26-intel, dir: x86-64-macosx }
+          - { arch: arm64, runner: macos-latest,       dir: arm64-macosx }
           # The release build — what players get — on the start scenarios (no VM check on macOS).
-          - { arch: x64,   feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-15-intel, dir: x86-64-macosx }
-          - { arch: arm64, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-15, dir: arm64-macosx }
+          - { arch: x64,   feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-26-intel, dir: x86-64-macosx }
+          - { arch: arm64, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-latest, dir: arm64-macosx }
           # Awkward paths (tests/e2e/paths.py): every scenario of the OS again, one job per variant
-          - { arch: arm64, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
+          - { arch: arm64, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -545,8 +545,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x64,   runner: macos-15-intel, dir: x86-64-macosx }
-          - { arch: arm64, runner: macos-15,       dir: arm64-macosx }
+          - { arch: x64,   runner: macos-26-intel, dir: x86-64-macosx }
+          - { arch: arm64, runner: macos-latest,       dir: arm64-macosx }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
