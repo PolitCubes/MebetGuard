@@ -8,7 +8,7 @@
 # 2. e2e — after the build of the same OS; one job per arch x feature. Windows in groups of
 #    meaning (e2e-win-*, each a call of e2e-windows.yml), Linux and macOS one matrix each;
 #    each job on that arch's own hardware runs the attack with the guard and without it
-#    (on Windows 6 tests at a time, see e2e-windows.yml).
+#    (on Windows 4 tests at a time, see e2e-windows.yml).
 # 3. ci-ok — needs only the e2e jobs and fails if any of them failed, was cancelled
 #    or skipped (an e2e is skipped when its build failed), so a failed build fails it too.
 #    perf — after ci-ok, a report only (see perf-windows).
