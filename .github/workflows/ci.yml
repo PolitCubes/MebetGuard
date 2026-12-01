@@ -429,11 +429,11 @@ jobs:
   e2e-macos:
     needs: build-macos-binaries
     name: macos ${{ matrix.arch }} ${{ matrix.feature }}
-    # arm64 on the project's own Macs (self-hosted runners, labels self-hosted/macOS/ARM64): GitHub is
+    # arm64 on the project's own Macs (self-hosted runners, label self-hosted-macos-arm64): GitHub is
     # short of arm64 Macs — its jobs waited 8 minutes on average for one, some never got one. x64 needs
     # an Intel Mac, and ours are arm64: GitHub's (matrix.runner). A pull request from a fork never runs on
     # a machine of ours — the repository is public: GitHub's Macs for it.
-    runs-on: ${{ matrix.arch == 'arm64' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.runner }}
+    runs-on: ${{ matrix.arch == 'arm64' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'self-hosted-macos-arm64' || matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 15 }}
     strategy:
       fail-fast: false
@@ -548,7 +548,7 @@ jobs:
     needs: ci-ok
     name: perf macos ${{ matrix.arch }}
     # arm64 on our own Macs, x64 on GitHub's Intel Mac (see e2e-macos).
-    runs-on: ${{ matrix.arch == 'arm64' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.runner }}
+    runs-on: ${{ matrix.arch == 'arm64' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'self-hosted-macos-arm64' || matrix.runner }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
