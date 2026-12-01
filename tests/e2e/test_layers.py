@@ -39,9 +39,10 @@ def _label(side, variant):
 
 
 @pytest.mark.parametrize("sc,variant,side", CASES, ids=IDS)
-def test_layer(ctx, sc, variant, side):
+def test_layer(ctx, sc, variant, side, request):
     skip = harness.applies(sc, ctx, variant)
     if skip:
+        request.node.user_properties.append(("mebet_verdict", "не может выполниться здесь: " + skip))
         # In CI every selected scenario must really run: a skip there would show green.
         if ctx.no_skip:
             pytest.fail("[%s] не может выполниться здесь: %s" % (sc["id"], skip))
@@ -53,6 +54,9 @@ def test_layer(ctx, sc, variant, side):
         ok, msg = harness.baseline_ok(sc, run, exp)
     else:
         ok, msg = harness.guard_ok(ctx, sc, run, exp)
+    # For the run's report (conftest.py): the verdict in words and the game's exit code.
+    request.node.user_properties.append(("mebet_verdict", msg))
+    request.node.user_properties.append(("mebet_exit", run.get("exit")))
     label = _label(side, variant)
     assert ok, "[%s] %s: %s\n%s" % (sc["id"], label, msg, run["out"])
 

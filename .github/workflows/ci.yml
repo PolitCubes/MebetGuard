@@ -454,10 +454,19 @@ jobs:
         # --timeout, e2e.log and the stacks of a test near its time limit: see e2e-windows.yml.
         env:
           MEBET_E2E_HANG_DIR: ${{ runner.temp }}/e2e-hangs
+          MEBET_RESULTS: ${{ runner.temp }}/e2e-results  # verdicts for e2e-report (below)
+          MEBET_JOB: linux ${{ matrix.arch }} ${{ matrix.feature }}
         run: |
           python tools/ci/tee.py "$RUNNER_TEMP/e2e.log" \
             python -m pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' --timeout 420 \
             --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-results-linux-${{ matrix.arch }}-${{ matrix.feature }}
+          path: ${{ runner.temp }}/e2e-results/
+          if-no-files-found: ignore
+          retention-days: 14
       - uses: actions/upload-artifact@v7
         if: failure() || cancelled()
         with:
@@ -539,10 +548,20 @@ jobs:
         # --timeout, e2e.log and the stacks of a test near its time limit: see e2e-windows.yml.
         env:
           MEBET_E2E_HANG_DIR: ${{ runner.temp }}/e2e-hangs
+          MEBET_RESULTS: ${{ runner.temp }}/e2e-results  # verdicts for e2e-report (below)
+          MEBET_JOB: macos ${{ matrix.arch }} ${{ matrix.feature }}
+          MEBET_BUILD: ${{ matrix.variant || 'dev' }}
         run: |
           "$RUNNER_TEMP/venv/bin/python" tools/ci/tee.py "$RUNNER_TEMP/e2e.log" \
             "$RUNNER_TEMP/venv/bin/pytest" tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' --timeout 420 \
             --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-results-macos-${{ matrix.arch }}-${{ matrix.feature }}
+          path: ${{ runner.temp }}/e2e-results/
+          if-no-files-found: ignore
+          retention-days: 14
       - uses: actions/upload-artifact@v7
         if: failure() || cancelled()
         with:
@@ -712,6 +731,61 @@ jobs:
           name: perf-macos-${{ matrix.arch }}
           path: perf.json
 
+  # ======== e2e-report — every e2e verdict of the run on one page (the run's summary) ========
+  # Each e2e job leaves its tests' verdicts (tests/e2e/conftest.py) in an artifact e2e-results-*; this
+  # job puts them on one page (tools/ci/e2e_report.py): the title says whether everything passed; then
+  # whatever failed, and every e2e job that left no verdict at all (its build failed, it was cancelled,
+  # it never got a runner), each with the link to its log; then a table per Windows group — a row per
+  # scenario, a column per platform, the guard's exit code in the cell — the awkward paths, and every
+  # case "without the guard → with it" in words, collapsed. Red when the page is; ci-ok stays the gate.
+  e2e-report:
+    name: e2e-report
+    if: always()
+    needs: [e2e-win-legit, e2e-win-start, e2e-win-modules, e2e-win-code, e2e-win-outside, e2e-win-extension,
+            e2e-win-guard, e2e-win-paths, e2e-linux, e2e-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci
+      - uses: actions/download-artifact@v8
+        continue-on-error: true  # no artifact at all (every build failed): the page says so
+        with:
+          pattern: e2e-results-*
+          path: results
+      # The run's jobs: the links to their logs, the Windows groups (the page's sections) and the e2e
+      # jobs that left no verdict. Pages of 30 and asked again on a 502 (see ci-ok).
+      - name: the run's jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            if gh api --paginate \
+                "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=30" \
+                --jq '.jobs[] | {name, conclusion, status, html_url}' > jobs.jsonl; then
+              exit 0
+            fi
+            echo "the GitHub API did not answer (attempt $attempt), asking again"
+            sleep 10
+          done
+          echo "::warning::no job list from the GitHub API: the page has no links and no silent jobs"
+          : > jobs.jsonl
+      - name: one page of every e2e verdict
+        run: |
+          mkdir -p results
+          python3 tools/ci/e2e_report.py results --jobs jobs.jsonl --full e2e-report.md \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-report
+          path: e2e-report.md
+          if-no-files-found: ignore
+
   # ======== 3. ci-ok — red if any e2e failed / was cancelled / skipped (= build failed) ======
   ci-ok:
     name: ci-ok
@@ -734,11 +808,12 @@ jobs:
         run: |
           # Pages of 30: a page of 100 of this run's ~150 jobs is answered 502 every time. And the API
           # answers 502 now and then anyway: asked again, never taken for "nothing is wrong".
+          # Not e2e-report: it runs beside this job (still going when this asks) and is a report only.
           ok=""
           for attempt in 1 2 3 4 5 6; do
             if bad=$(gh api --paginate \
                 "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=30" \
-                --jq '.jobs[] | select(.name != "ci-ok" and .name != "sign" and (.name | startswith("perf ") | not))
+                --jq '.jobs[] | select(.name != "ci-ok" and .name != "sign" and .name != "e2e-report" and (.name | startswith("perf ") | not))
                       | select(.conclusion != "success") | "\(.name): \(.conclusion // .status)"'); then
               ok=1
               break

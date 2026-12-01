@@ -179,6 +179,11 @@ jobs:
           PYTHONUTF8: "1"   # the verdict lines are Russian: without it the log shows \uXXXX escapes
           FEATURE: ${{ matrix.feature }}
           MEBET_E2E_HANG_DIR: ${{ runner.temp }}/e2e-hangs  # stacks of a test near its time limit (conftest.py)
+          # Every test's verdict for the run's report (conftest.py → e2e-report in ci.yml): this job by the
+          # end of its name, and the build it ran.
+          MEBET_RESULTS: ${{ runner.temp }}/e2e-results
+          MEBET_JOB: ${{ matrix.arch }} ${{ matrix.feature }}
+          MEBET_BUILD: ${{ env.VARIANT }}
         run: |
           # -k matches substrings: "inject_apc_queue" also ran inject_apc_queue_all, so every id that
           # is a prefix of another ran twice, in two jobs. "and not <id>_" keeps the id itself only.
@@ -199,6 +204,14 @@ jobs:
             --guard "$pwd\guard\$env:DIR\MebetGuard.exe" --java "$env:JAVA_HOME" `
             --untrusted-native "$pwd\fixtures\mebet_fake_cheat.dll" @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # The verdicts, passed or not, for the run's one-page report (e2e-report in ci.yml).
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-results-windows-${{ matrix.arch }}-${{ matrix.feature }}
+          path: ${{ runner.temp }}/e2e-results/
+          if-no-files-found: ignore
+          retention-days: 14
       - name: crash report (faulting module, JVM hs_err, stack)
         if: failure()
         shell: pwsh
