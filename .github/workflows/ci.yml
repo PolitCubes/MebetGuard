@@ -71,14 +71,13 @@ jobs:
           distribution: liberica
           java-version: "17"
           architecture: arm64
-      # The compiler cache: an object compiled before (any branch's run that saved it) is not compiled
-      # again. Its hits and misses are on the run summary.
-      - uses: hendrikmuhs/ccache-action@v1.2.25
+      # The compiler cache: an object compiled before (by a run whose cache this branch can read: its
+      # own, its base's, master's) is not compiled again — sccache keeps each one in the GitHub cache
+      # (SCCACHE_GHA_ENABLED below). The official action, a pinned sccache: another one fetched the
+      # binary with no retry and failed the build on one bad download.
+      - uses: mozilla-actions/sccache-action@v0.0.11
         with:
-          variant: sccache
-          key: windows-msvc
-          max-size: 1G
-          job-summary: "sccache — Windows"
+          version: "v0.19.0"
       # Six builds at once (tools/ci/build-win-all.ps1), each its own process, build folder and output
       # (stage/<kind>/<arch>); each one's log in a group of its own when all have finished.
       - name: build x64, x86, arm64 — prod and dev
@@ -90,7 +89,20 @@ jobs:
           # «Откуда берутся DSN».
           MEBET_ERRORS_DSN: ${{ secrets.GLITCHTIP_ERRORS_DSN }}
           MEBET_REPORTS_DSN: ${{ secrets.GLITCHTIP_REPORTS_DSN }}
+          SCCACHE_GHA_ENABLED: "true"
         run: ./tools/ci/build-win-all.ps1 -Kind release,devtest -Ninja -Launcher sccache
+      # Hits and misses of the compiler cache in this run.
+      - name: compiler cache stats
+        if: always()
+        shell: pwsh
+        run: |
+          $stats = sccache --show-stats | Out-String
+          Write-Host $stats
+          if ($env:GITHUB_STEP_SUMMARY) {
+            $fence = '```'
+            "<details><summary><b>sccache — Windows</b></summary>`n`n$fence`n$stats$fence`n</details>`n" |
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          }
       # Every file is its own arch's (the arch comes from the compiler's environment now, not from -A),
       # and the wrapper imports nothing but kernel32 (ntdll).
       - name: every file is its arch's; the wrapper imports only kernel32

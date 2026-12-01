@@ -36,11 +36,13 @@ $candidates = @()
 # The image's own JAVA_HOME_<version>_<ARCH> variables and a setup-java JDK: JAVA_HOME may be
 # anything, including a 64-bit JDK the image preinstalls in its tool cache.
 $suffix = @{ 'x64' = 'X64'; 'Win32' = 'X86'; 'ARM64' = 'ARM64' }[$Platform]
+# setup-java names arm64 AARCH64 (JAVA_HOME_17_AARCH64, its tool-cache folder aarch64).
+$names = @{ 'x64' = 'X64'; 'Win32' = 'X86'; 'ARM64' = 'ARM64|AARCH64' }[$Platform]
 if ($env:JAVA_HOME) { $candidates += $env:JAVA_HOME }
-$candidates += @(Get-ChildItem env: | Where-Object { $_.Name -match "^JAVA_HOME_\d+_$suffix$" } | ForEach-Object Value)
+$candidates += @(Get-ChildItem env: | Where-Object { $_.Name -match "^JAVA_HOME_\d+_($names)$" } | ForEach-Object Value)
 # The tool cache: "<vendor>\<version>\<arch>".
-$candidates += @(Get-ChildItem "$env:RUNNER_TOOL_CACHE\Java\*" -Directory -ErrorAction Ignore |
-                 ForEach-Object { Join-Path $_.FullName $suffix })
+$candidates += @(Get-ChildItem "$env:RUNNER_TOOL_CACHE\Java*\*\*" -Directory -ErrorAction Ignore |
+                 Where-Object { $_.Name -match "^($names)$" } | ForEach-Object FullName)
 # "<vendor>\<jdk>\include" -> the JDK is the folder holding include.
 $roots = @("$env:ProgramFiles", "${env:ProgramFiles(x86)}") | Where-Object { $_ }
 $candidates += @($roots | ForEach-Object { Get-ChildItem "$_\*\*\include" -ErrorAction Ignore } |
