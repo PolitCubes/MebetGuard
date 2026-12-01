@@ -316,10 +316,20 @@ bool still_there(Settled settled) {
 // the table at the notification, and its thread unmaps the image next. On a busy machine that thread
 // may not run again for longer than the settle window, and a game whose Java loads and unloads its own
 // libraries was closed with hidden_image (CI, 6 tests on 4 cores: management.dll; locally, 4 games on
-// one core: jaas.dll). This long more — only for the very file the loader's record named, told by its
-// id read from the file mapped there now, never by its name: another file put under that name in the
-// meantime gets no more than the settle window.
+// one core: jaas.dll). This long more — and only for the untouched original image, as a cheat would
+// love this time for an image of its own (security review of 0.50.0):
+//   - the very file the loader's record named, told by the id read from the file mapped there now —
+//     never by its name — and only from a record that has an id of its own (claim_unmap_due);
+//   - its image not yet unmapped since the unload (the unmap hook marks it, note_unmapped): one mapped
+//     at that base again after the loader's own unmap — past the hooks, as only a cheat does — is
+//     another mapping, judged as before;
+//   - once per unload, and no more than kUnmapDueBudgetMs for the whole sweep: a cheat holding image
+//     after image cannot stall the walk and every check behind it;
+//   - every executable page still the file's own (image_code_untouched), and the file the same, on
+//     every look: code written into it, or another image put at the base, ends the wait at once.
+// Whatever fails any of it gets the settle window and is judged as before this wait existed.
 constexpr DWORD kUnmapDueMaxMs = 5000;
+constexpr DWORD kUnmapDueBudgetMs = 5000;
 
 template <typename Settled>
 bool still_there_for(DWORD max_ms, Settled settled) {
@@ -330,6 +340,38 @@ bool still_there_for(DWORD max_ms, Settled settled) {
         watchdog::worker_beat();
     }
     return !guard::closing() && !settled();
+}
+
+// Every executable page of the image at `alloc` is the file's own (shared), none written to: a page
+// written to becomes the process's private copy — bit 15 of QueryWorkingSetEx's block, Shared, as
+// image_integrity reads it. False when it cannot be told, or the image is not at `alloc` any more.
+bool image_code_untouched(std::uintptr_t alloc) {
+    const std::size_t extent = win::image_extent(alloc);
+    if (!extent) return false;
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages;
+    for (std::uintptr_t a = alloc; a < alloc + extent;) {
+        MEMORY_BASIC_INFORMATION m{};
+        if (!VirtualQuery(reinterpret_cast<void*>(a), &m, sizeof(m)) ||
+            reinterpret_cast<std::uintptr_t>(m.AllocationBase) != alloc)
+            return false;
+        const std::uintptr_t next = reinterpret_cast<std::uintptr_t>(m.BaseAddress) + m.RegionSize;
+        if (next <= a) return false;
+        if (m.State == MEM_COMMIT && (m.Protect & 0xF0)) {
+            for (std::uintptr_t p = reinterpret_cast<std::uintptr_t>(m.BaseAddress); p < next; p += 0x1000) {
+                PSAPI_WORKING_SET_EX_INFORMATION q{};
+                q.VirtualAddress = reinterpret_cast<void*>(p);
+                pages.push_back(q);
+            }
+        }
+        a = next;
+    }
+    if (pages.empty()) return true;  // nothing in it can run
+    if (!QueryWorkingSetEx(GetCurrentProcess(), pages.data(),
+                           static_cast<DWORD>(pages.size() * sizeof(PSAPI_WORKING_SET_EX_INFORMATION))))
+        return false;
+    for (const auto& q : pages)
+        if (!((q.VirtualAttributes.Flags >> 15) & 1)) return false;
+    return true;
 }
 
 // No image has its base at `alloc` any more.
@@ -476,6 +518,7 @@ void sweep_memory(SweepMode mode) {
     const auto max = reinterpret_cast<std::uintptr_t>(si.lpMaximumApplicationAddress);
     if (addr < 0x10000) addr = 0x10000;
     std::uintptr_t last_image_base = 0;
+    std::uint64_t unmap_due_left = kUnmapDueBudgetMs;  // this sweep's long waits (kUnmapDueMaxMs), all of them
     while (addr < max && !guard::closing()) {
         const std::uint64_t forgotten_before = exec::forget_generation();  // before the look (exec::forgotten_since)
         // A 32-bit process on WOW64: its system calls throw (not return 0) for the last unmapped page
@@ -559,11 +602,35 @@ void sweep_memory(SweepMode mode) {
                     return gone;
                 };
                 bool stays = still_there(settled);
-                if (stays && mapped != INVALID_HANDLE_VALUE) {
-                    // The loader has unloaded this very file from here and not yet unmapped it (kUnmapDueMaxMs).
-                    trust::FileIdentity id{};
-                    if (trust::identity_of(mapped, id) && modules::unloaded_recently_same(alloc, kUnloadedForgetMs, id))
-                        stays = still_there_for(kUnmapDueMaxMs, settled);
+                if (stays && mapped != INVALID_HANDLE_VALUE && unmap_due_left) {
+                    // The loader has unloaded this very file from here and not yet unmapped it: the long
+                    // wait (kUnmapDueMaxMs), on proof read now, after the settle window — the file mapped
+                    // here and the one opened when the image was found are the one the loader named, and
+                    // the image's code is the file's own.
+                    trust::FileIdentity id{}, opened{};
+                    const bool due = mapped_file_id(alloc, id) && trust::identity_of(mapped, opened) &&
+                                     same_file(id, opened) && image_code_untouched(alloc) &&
+                                     modules::claim_unmap_due(alloc, kUnloadedForgetMs, id);
+                    if (due) {
+                        bool changed = false;
+                        const std::uint64_t from = GetTickCount64();
+                        stays = still_there_for(static_cast<DWORD>(std::min<std::uint64_t>(kUnmapDueMaxMs, unmap_due_left)),
+                                                [&] {
+                                                    if (settled()) return true;
+                                                    trust::FileIdentity now{};
+                                                    if (mapped_file_id(alloc, now) && same_file(now, id) &&
+                                                        image_code_untouched(alloc))
+                                                        return false;  // still the untouched original: wait on
+                                                    if ((gone = image_gone(alloc))) return true;  // unmapped meanwhile
+                                                    changed = true;  // another file, or code written: judged now
+                                                    return true;
+                                                });
+                        const std::uint64_t spent = GetTickCount64() - from;
+                        unmap_due_left = spent >= unmap_due_left ? 0 : unmap_due_left - spent;
+                        if (changed) stays = true;  // as without the wait: an unrecorded, unlisted image
+                    } else if ((gone = image_gone(alloc))) {
+                        stays = false;  // unmapped while the proof was being read: the original, gone
+                    }
                 }
                 bool forgiven = !stays && !gone;
                 if (!stays && gone) {

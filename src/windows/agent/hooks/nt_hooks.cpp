@@ -276,7 +276,7 @@ NTSTATUS unmap_view(HANDLE process, PVOID base, Real real) {
     if (tls_ready()) watchdog::check_from_hook();
     if (guard::shutting_down() || !base) return real();
     const auto addr = reinterpret_cast<std::uintptr_t>(base);
-    if (g_test_unmap_delay_ms && execguard::is_current_process(process) && !modules::find(addr)) {
+    if (config::kTestBuild && g_test_unmap_delay_ms && execguard::is_current_process(process) && !modules::find(addr)) {
         MEMORY_BASIC_INFORMATION m{};
         if (VirtualQuery(base, &m, sizeof(m)) && m.Type == MEM_IMAGE && m.AllocationBase == base)
             Sleep(g_test_unmap_delay_ms);  // see g_test_unmap_delay_ms
@@ -286,7 +286,20 @@ NTSTATUS unmap_view(HANDLE process, PVOID base, Real real) {
     // through an address in its middle stayed in the table with its trust.
     std::uintptr_t module_base = 0;
     const bool is_module = modules::find(addr, nullptr, &module_base);
-    if ((!is_module && !exec::find(addr)) || !execguard::is_current_process(process)) return real();
+    if (!execguard::is_current_process(process)) return real();
+    if (!is_module && !exec::find(addr)) {
+        // An image nothing here records: a library the loader is unloading (its record left at the
+        // notification) — or anything else. Its unload record learns that its own image is gone, so an
+        // image mapped at that base afterwards (past the hooks) gets no long wait as one "about to go"
+        // (scans.cpp kUnmapDueMaxMs). By the view's own base, whatever address inside it was passed.
+        MEMORY_BASIC_INFORMATION m{};
+        const std::uintptr_t image = VirtualQuery(base, &m, sizeof(m)) && m.Type == MEM_IMAGE
+                                         ? reinterpret_cast<std::uintptr_t>(m.AllocationBase)
+                                         : 0;
+        const NTSTATUS s = real();
+        if (image && nt::ok(s)) modules::note_unmapped(image);
+        return s;
+    }
     std::uintptr_t begin = 0, end = 0;
     const bool range = execguard::allocation_range(addr, &begin, &end);
     const NTSTATUS s = real();
