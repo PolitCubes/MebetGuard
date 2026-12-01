@@ -429,7 +429,11 @@ jobs:
   e2e-macos:
     needs: build-macos-binaries
     name: macos ${{ matrix.arch }} ${{ matrix.feature }}
-    runs-on: ${{ matrix.runner }}
+    # pool: self — the project's own arm64 Macs (self-hosted runners, labels self-hosted/macOS/ARM64), next
+    # to GitHub's: GitHub is short of arm64 Macs, and its jobs waited 8 minutes on average for one, some
+    # never got one. Never for a pull request from a fork: this repository is public, and a fork's code
+    # must not run on a machine of ours — those go to GitHub's Macs.
+    runs-on: ${{ matrix.pool == 'self' && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 15 }}
     strategy:
       fail-fast: false
@@ -440,15 +444,17 @@ jobs:
         include:
           - { arch: x64,   runner: macos-26-intel, dir: x86-64-macosx }
           - { arch: arm64, runner: macos-latest,       dir: arm64-macosx }
+          - { arch: arm64, feature: jit_hot,    pool: self }
+          - { arch: arm64, feature: ffm_benign, pool: self }
           # The release build — what players get — on the start scenarios (no VM check on macOS).
           - { arch: x64,   feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-26-intel, dir: x86-64-macosx }
-          - { arch: arm64, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-latest, dir: arm64-macosx, pool: self }
           # Awkward paths (tests/e2e/paths.py): every scenario of the OS again, one job per variant
-          - { arch: arm64, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx, pool: self }
+          - { arch: arm64, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx, pool: self }
+          - { arch: arm64, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx, pool: self }
+          - { arch: arm64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx, pool: self }
+          - { arch: arm64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx, pool: self }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -462,10 +468,11 @@ jobs:
       - name: prepare
         run: |
           chmod +x guard/${{ matrix.dir }}/MebetGuard
-          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q --disable-pip-version-check -r tests/e2e/requirements.txt
+          # A venv of this runner's own: several runners on one Mac (pool: self) shared /tmp/venv.
+          python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install -q --disable-pip-version-check -r tests/e2e/requirements.txt
       - name: "attack ${{ matrix.feature }} with the guard and without it"
         run: |
-          /tmp/venv/bin/pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
+          "$RUNNER_TEMP/venv/bin/pytest" tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
             --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
 
   # ======= perf — what the guard costs inside the game: a table in the run summary ==========
