@@ -57,8 +57,16 @@ bool unloaded_recently(std::uintptr_t base, std::uint64_t max_age_ms);
 // the name takes (8.3, a mapped drive, a volume without a letter); a record without an id by the id of
 // the file under its own name.
 bool unloaded_recently_file(std::uintptr_t base, std::uint64_t max_age_ms, const std::wstring& path);
-// ... and `now`, the id read from a file (the one mapped at `base`, say), is that very file.
-bool unloaded_recently_same(std::uintptr_t base, std::uint64_t max_age_ms, const trust::FileIdentity& now);
+// An image was unmapped at `base` (the unmap hook): if the loader had just unloaded a library from
+// there, its own image is gone now — whatever is mapped at that base later is another mapping.
+void note_unmapped(std::uintptr_t base);
+// Test builds: the newest unload from `base` in words, for a failed e2e run to say why.
+std::string describe_unload(std::uintptr_t base);
+// The sweep's long wait for an image the loader is unloading (scans.cpp kUnmapDueMaxMs): a trusted module
+// unloaded from `base` less than `max_ms` ago whose record has a file id, the id `now` (read from the file
+// mapped at `base`) is that very file, and its image has not been unmapped since. `deadline_ms` (tick
+// count) is when that unload is `max_ms` old: the image is waited for until then, however many sweeps.
+bool unmap_due(std::uintptr_t base, std::uint64_t max_ms, const trust::FileIdentity& now, std::uint64_t* deadline_ms);
 
 // Lock-free lookups.
 bool find(std::uintptr_t addr, trust::Trust* t = nullptr, std::uintptr_t* base = nullptr);
