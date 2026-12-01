@@ -5,7 +5,8 @@
 param(
   [Parameter(Mandatory = $true)][ValidateSet('x64', 'Win32', 'ARM64')][string]$Platform,
   [Parameter(Mandatory = $true)][ValidateSet('release', 'test', 'devtest')][string]$Kind,
-  [Parameter(Mandatory = $true)][string]$Dir  # x86-64-mustdie | x86-mustdie | arm64-mustdie
+  [Parameter(Mandatory = $true)][string]$Dir,  # x86-64-mustdie | x86-mustdie | arm64-mustdie
+  [string]$Dist = ''  # output root, dist/<kind> by default; build-win-all.ps1 gives each arch its own
 )
 $ErrorActionPreference = 'Stop'
 $b = "build/$Dir-$Kind"
@@ -51,10 +52,11 @@ if ($LASTEXITCODE) { throw "configure failed" }
 cmake --build $b --config Release --parallel
 if ($LASTEXITCODE) { throw "build failed" }
 
-$out = "dist/$Kind/$Dir"
-New-Item -ItemType Directory -Force $out, "dist/$Kind/symbols" | Out-Null
+$root = if ($Dist) { $Dist } else { "dist/$Kind" }
+$out = "$root/$Dir"
+New-Item -ItemType Directory -Force $out, "$root/symbols" | Out-Null
 Copy-Item "$b/src/windows/Release/MebetGuard.exe", "$b/src/windows/Release/MebetGuard.dll" $out
-Copy-Item "$b/src/windows/Release/*.pdb" "dist/$Kind/symbols"
+Copy-Item "$b/src/windows/Release/*.pdb" "$root/symbols"
 
 $arch = @{ 'x64' = 'x64'; 'Win32' = 'x86'; 'ARM64' = 'arm64' }[$Platform]
 $variant = @{ 'release' = 'prod'; 'devtest' = 'dev' }[$Kind]

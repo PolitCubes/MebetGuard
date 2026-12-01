@@ -3,7 +3,7 @@
 # Copyright (c) 2026 PolitCubes
 # Build and package one Linux/macOS guard variant. One call per build step so every instance is
 # a separate, visible step in the single "linux" / "macos" job.
-#   build-posix.sh <kind> <dir> [extra cmake args...]
+#   build-posix.sh <kind> <dir> [extra cmake args...]   (output: $MEBET_DIST or dist/<kind>, /<dir>)
 set -euo pipefail
 
 KIND="$1"
@@ -17,7 +17,7 @@ B="build/$DIR-$KIND"
 cmake -S . -B "$B" -DCMAKE_BUILD_TYPE=Release -DMEBET_BUILD_KIND="$KIND" -DMEBET_JAVA_HOME="$JAVA_HOME" "$@"
 cmake --build "$B" --parallel
 
-OUT="dist/$KIND/$DIR"
+OUT="${MEBET_DIST:-dist/$KIND}/$DIR"  # MEBET_DIST: another output root (macOS: one per arch)
 mkdir -p "$OUT"
 cp "$B/src/posix/MebetGuard" "$OUT/"
 for lib in libMebetGuard.so libMebetGuard.dylib; do

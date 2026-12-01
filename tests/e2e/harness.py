@@ -1069,6 +1069,15 @@ SCENARIOS = [
         timeout=120, title="Библиотеки самой Java грузятся и выгружаются без остановки (45 с)",
         marker="TARGET did ffm-load-churn",
         build=lambda ctx, native, jar: dict(action="ffm-load-churn 45", iters=2)),
+    # The same churn, with every unmap of an unloaded library held back for 1.5 s (a test build's
+    # MEBET_TEST_UNMAP_DELAY_MS): the loader has announced the library unloaded and dropped it from its
+    # list, its image is still mapped — what a thread descheduled right there leaves on a busy machine
+    # (CI: management.dll closed as a hidden image, 214). A library on its way out is not a hidden one.
+    _sc(id="unload_window", kind="legit", module="hidden_images", os=WIN, needs_ffm=True, guard="allow",
+        timeout=120, title="Библиотеки самой Java выгружаются, а их образ снимается с задержкой 1,5 с",
+        marker="TARGET did ffm-load-churn",
+        build=lambda ctx, native, jar: dict(action="ffm-load-churn 30", iters=2,
+                                            extra_env={"MEBET_TEST_UNMAP_DELAY_MS": "1500"})),
     # A thread that slipped past the hold keeps calling hooks while every other thread, the guard's too,
     # stands: the whole game is held, nobody stopped the guard on its own.
     _sc(id="whole_game_held", kind="legit", module="guard_watchdog", os=WIN, needs_ffm=True, needs_admin=True,
