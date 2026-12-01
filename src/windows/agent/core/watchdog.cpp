@@ -109,6 +109,8 @@ int suspended(HANDLE t) {
 bool ended(HANDLE t) { return t && WaitForSingleObject(t, 0) == WAIT_OBJECT_0; }
 bool stopped(HANDLE t) { return ended(t) || suspended(t) == 1; }
 
+std::uint64_t filetime(FILETIME f) { return (static_cast<std::uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; }
+
 // The hook's second look, patient: right after the whole process was let go again its threads are
 // resumed one after another, and on a busy machine the guard's came up more than 100 ms after the
 // thread in the hook (a Windows ARM64 runner: still suspended at the one look 100 ms later, and an
@@ -120,14 +122,43 @@ bool stopped(HANDLE t) { return ended(t) || suspended(t) == 1; }
 // moment it next called one (process_hold on a Windows ARM64 runner, half a minute into the hold). A
 // cheat that stops the guard's threads leaves the game's running: a game held whole cannot be played,
 // and when it is let go, the guard runs again. Never for a close already pending (see check_from_hook).
-bool thread_ran(HANDLE t) {
-    FILETIME c{}, e{}, k{}, u{};
-    if (!GetThreadTimes(t, &c, &e, &k, &u)) return true;  // cannot tell: do not dismiss it
-    const auto busy = [](FILETIME f) { return (static_cast<std::uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
-    return busy(k) != 0 || busy(u) != 0;
+
+// When the hold began, on the wall clock that thread creation times use: `since` is the last beat of
+// the guard thread(s) found stopped (now_100ns units), 0 = unknown.
+std::uint64_t hold_began_wall(std::uint64_t since) {
+    const std::uint64_t now = now_100ns();
+    if (!since || since > now) return 0;
+    FILETIME wall{};
+    GetSystemTimeAsFileTime(&wall);
+    const std::uint64_t w = filetime(wall);
+    return w > now - since ? w - (now - since) : 0;
 }
 
-bool process_held(HANDLE worker, HANDLE watchdog) {
+// How one thread counts in process_held(). Not at all:
+//   - it has ended, its object still there because somebody keeps a handle (the JVM keeps its two
+//     ArchiveWorkerThread after start): it neither runs nor can be held. Counted as running, two of them
+//     on a busy x64 runner closed an honest game held whole with guard_stalled;
+//   - it was born after the hold began (`hold_wall`, the wall clock of thread creation times; 0 = no
+//     such limit): whoever put the hold on could not hold it — a thread pool's new worker (an ARM64
+//     runner, half a minute into a hold: two of them closed an honest game), a debugger's break-in
+//     thread, a thread the slipped one started. It says nothing about the game's own threads; and a
+//     cheat that has stopped the guard cannot pad the count with threads it makes from then on;
+//   - it has never run: a suspended decoy (CREATE_SUSPENDED) is no proof of a hold.
+// GetThreadTimes cannot tell: it is counted. A thread whose exit code is STILL_ACTIVE is alive to it.
+enum class Vote { none, held, running };
+Vote vote(HANDLE t, std::uint64_t hold_wall) {
+    DWORD code = 0;
+    if (GetExitCodeThread(t, &code) && code != STILL_ACTIVE) return Vote::none;
+    FILETIME c{}, e{}, k{}, u{};
+    if (GetThreadTimes(t, &c, &e, &k, &u)) {
+        if (hold_wall && filetime(c) > hold_wall) return Vote::none;
+        if (filetime(k) == 0 && filetime(u) == 0) return Vote::none;
+    }
+    return suspended(t) == 1 ? Vote::held : Vote::running;
+}
+
+// `since`: the last beat of the guard thread(s) found stopped — the hold began after it.
+bool process_held(HANDLE worker, HANDLE watchdog, std::uint64_t since) {
     // A hold never ends a thread: a killed guard thread is tampering, not a pause.
     if (ended(worker) || (watchdog && ended(watchdog))) return false;
     const auto& a = nt::api();
@@ -137,6 +168,7 @@ bool process_held(HANDLE worker, HANDLE watchdog) {
     // THREAD_QUERY_LIMITED_INFORMATION only: it is all the guard's own thread DACL grants the user, and
     // enough for the suspend count and the times. Asking for more opens no protected thread at all, so
     // an honest game held whole looked like no threads, and was closed with guard_stalled.
+    const std::uint64_t hold_wall = hold_began_wall(since);
     int ran = 0, held = 0;
     HANDLE prev = nullptr;
     for (int n = 0; n < 8192; ++n) {
@@ -147,22 +179,31 @@ bool process_held(HANDLE worker, HANDLE watchdog) {
         prev = next;
         const DWORD id = GetThreadId(next);
         if (id == self || (id && (id == guard_ids[0] || id == guard_ids[1]))) continue;
-        if (!thread_ran(next)) continue;  // a suspended decoy (CREATE_SUSPENDED, never run) is no proof of a hold
+        const Vote v = vote(next, hold_wall);
+        if (v == Vote::none) continue;
         ++ran;
-        if (suspended(next) == 1) ++held;
+        if (v == Vote::held) ++held;
     }
     if (prev) CloseHandle(prev);
     // Most of the threads that have actually run are suspended: the whole game stands. A cheat that
     // suspends only the guard's threads leaves the game's own running, so held stays far below ran,
-    // and suspended decoys it adds to pad the ratio never ran and do not count.
+    // and suspended decoys it adds to pad the ratio never ran (or were born after the guard stopped)
+    // and do not count.
     return ran > 0 && held * 4 >= ran * 3;
+}
+
+// The newer of the two beats: after it, neither guard thread has beaten.
+std::uint64_t last_beat() {
+    const std::uint64_t w = g_beat_worker.load(std::memory_order_relaxed);
+    const std::uint64_t d = g_beat_watchdog.load(std::memory_order_relaxed);
+    return w > d ? w : d;
 }
 
 // Test builds: every thread of the process as process_held() sees it, printed right before the hook
 // closes a game whose guard threads stand — for a failed e2e run to show which threads kept the process
 // from looking held. Stack buffers and the loader list read in place only: with the rest of the process
 // held, anything that takes a lock (the heap, the loader) may wait for ever on a thread that owns it.
-void describe_hold(HANDLE worker, HANDLE watchdog) {
+void describe_hold(HANDLE worker, HANDLE watchdog, std::uint64_t since) {
     if (!config::kTestBuild) return;
     const auto& a = nt::api();
     if (!a.NtGetNextThread || !a.NtQueryInformationThread) return;
@@ -237,6 +278,7 @@ void describe_hold(HANDLE worker, HANDLE watchdog) {
     GetSystemTimeAsFileTime(&now_ft);
     const std::uint64_t now_wall = u64(now_ft);
     const std::uint64_t now = now_100ns();
+    const std::uint64_t hold_wall = hold_began_wall(since);
     const DWORD self = GetCurrentThreadId();
     const DWORD guard_ids[2] = {worker ? GetThreadId(worker) : 0, watchdog ? GetThreadId(watchdog) : 0};
     put("[Mebet] hold: threads as the hook sees them; worker beat ");
@@ -276,14 +318,15 @@ void describe_hold(HANDLE worker, HANDLE watchdog) {
                                                              nullptr)) &&
                            name.s.Buffer && name.s.Length;
         const bool is_guard = id && (id == guard_ids[0] || id == guard_ids[1]);
-        const bool counted = id != self && !is_guard && thread_ran(next);
+        const Vote v = id == self || is_guard ? Vote::none : vote(next, hold_wall);
+        const bool counted = v != Vote::none;
         ran += counted;
-        held += counted && susp == 1;
+        held += v == Vote::held;
         const bool is_ended = got_code && code != STILL_ACTIVE;
         ended_n += is_ended;
         put("[Mebet] hold:   tid ");
         num(id);
-        put(id == self ? " this-hook" : is_guard ? " guard" : counted ? (susp == 1 ? " HELD" : " RUNNING") : " not-counted");
+        put(id == self ? " this-hook" : is_guard ? " guard" : v == Vote::held ? " HELD" : v == Vote::running ? " RUNNING" : " not-counted");
         put(" suspended=");
         num(susp);
         put(!got_code ? " exit=?" : is_ended ? " ENDED" : " alive");
@@ -604,7 +647,8 @@ DWORD WINAPI watchdog_main(void*) {
         // here the trigger was a bare 0.75 s of a suspended worker — a run of the hold with the
         // worker suspended a moment longer than the rest closed an honest game (whole_game_held
         // on a Windows ARM64 runner).
-        if (frozen && !process_held(w, g_watchdog.load(std::memory_order_relaxed))) on_stall("worker thread suspended", true);
+        if (frozen && !process_held(w, g_watchdog.load(std::memory_order_relaxed), g_beat_worker.load(std::memory_order_relaxed)))
+            on_stall("worker thread suspended", true);
         if (guard::close_running()) {
             // The close itself has started. The worker does not beat while the reason window is
             // open, so its silence says nothing now; the close has a time limit instead. It used
@@ -822,8 +866,8 @@ void check_from_hook() {
             // The whole game held (a dump tool, a debugger) and this thread slipped the hold: the
             // condemned process waits for the hold to lift and the close then finishes, as the honest
             // stall path does — it is not run to its end mid-suspend, skipping the reason window.
-            if (process_held(worker, watchdog)) return;
-            if (still_stopped([&] { return stopped(worker); }) && !process_held(worker, watchdog))
+            if (process_held(worker, watchdog, last_beat())) return;
+            if (still_stopped([&] { return stopped(worker); }) && !process_held(worker, watchdog, last_beat()))
                 end_pending_close("guard threads stopped during the close");
             return;
         }
@@ -838,10 +882,10 @@ void check_from_hook() {
     }
     if (!config::closes(config::Module::guard_watchdog)) return;
     if (stopped(worker) && (!watchdog || stopped(watchdog))) {
-        if (process_held(worker, watchdog)) return;  // the whole game stands, this thread slipped the hold
+        if (process_held(worker, watchdog, last_beat())) return;  // the whole game stands, this thread slipped the hold
         if (still_stopped([&] { return stopped(worker) && (!watchdog || stopped(watchdog)) && beats() == seen; }) &&
-            !process_held(worker, watchdog)) {
-            describe_hold(worker, watchdog);
+            !process_held(worker, watchdog, last_beat())) {
+            describe_hold(worker, watchdog, last_beat());
             on_stall("both guard threads silent", false);
         }
         return;
