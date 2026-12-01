@@ -248,7 +248,10 @@ jobs:
 
   build-macos-binaries:
     name: macos
-    runs-on: macos-latest
+    # An Intel Mac: GitHub is short of arm64 Macs (its own notice: "longer queue times" for macOS arm64)
+    # — the build waited there for a runner for many minutes and held up every macOS test. Building
+    # needs no arm64 hardware: clang builds arm64 on Intel just as well; the arm64 e2e runs on arm64.
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -258,7 +261,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      # Both arches on the arm64 runner (clang -arch), both variants, each into stage/<kind>/<arch>.
+      # Both arches on this one runner (clang -arch), both variants, each into stage/<kind>/<arch>.
       - name: build arm64 prod
         env:  # GlitchTip DSNs, prod builds only (see the Windows build)
           MEBET_ERRORS_DSN: ${{ secrets.GLITCHTIP_ERRORS_DSN }}
