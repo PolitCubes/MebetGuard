@@ -201,7 +201,12 @@ jobs:
       - name: tools
         run: |
           command -v git >/dev/null || dnf install -y git
-          /opt/python/cp312-cp312/bin/python -m pip install --no-cache-dir cmake==3.31.6
+          # up to three tries, a minute for each answer: pypi.org timed out on a runner of ours (15 s by default)
+          for i in 1 2 3; do
+            /opt/python/cp312-cp312/bin/python -m pip install --no-cache-dir --timeout 60 cmake==3.31.6 && break
+            [ "$i" = 3 ] && exit 1
+            sleep 10
+          done
           echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v7
         with:
@@ -407,7 +412,26 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+      # The download up to three times, 3 minutes each: on a runner of ours (a Mac at home) GitHub's
+      # artifact service dropped the connection (ECONNRESET, ETIMEDOUT) and failed the job before a test.
       - uses: actions/download-artifact@v8
+        id: get_guard_1
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: bin-linux-${{ matrix.arch }}-dev
+          path: guard
+      - uses: actions/download-artifact@v8
+        id: get_guard_2
+        if: steps.get_guard_1.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: bin-linux-${{ matrix.arch }}-dev
+          path: guard
+      - uses: actions/download-artifact@v8
+        if: steps.get_guard_1.outcome == 'failure' && steps.get_guard_2.outcome == 'failure'
+        timeout-minutes: 3
         with:
           name: bin-linux-${{ matrix.arch }}-dev
           path: guard
@@ -420,11 +444,29 @@ jobs:
       - name: prepare
         run: |
           chmod +x guard/${{ matrix.dir }}/MebetGuard
-          python -m pip install -q --disable-pip-version-check -r tests/e2e/requirements.txt
+          # up to three tries, a minute for each answer: pypi.org timed out on a runner of ours (15 s by default)
+          for i in 1 2 3; do
+            python -m pip install -q --disable-pip-version-check --timeout 60 -r tests/e2e/requirements.txt && break
+            [ "$i" = 3 ] && exit 1
+            sleep 10
+          done
       - name: "attack ${{ matrix.feature }} with the guard and without it"
+        # --timeout, e2e.log and the stacks of a test near its time limit: see e2e-windows.yml.
+        env:
+          MEBET_E2E_HANG_DIR: ${{ runner.temp }}/e2e-hangs
         run: |
-          python -m pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
+          python tools/ci/tee.py "$RUNNER_TEMP/e2e.log" \
+            python -m pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' --timeout 420 \
             --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
+      - uses: actions/upload-artifact@v7
+        if: failure() || cancelled()
+        with:
+          name: e2e-log-linux-${{ matrix.arch }}-${{ matrix.feature }}
+          path: |
+            ${{ runner.temp }}/e2e.log
+            ${{ runner.temp }}/e2e-hangs/
+          if-no-files-found: ignore
+          retention-days: 14
 
   e2e-macos:
     needs: build-macos-binaries
@@ -459,7 +501,26 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+      # The download up to three times, 3 minutes each: on a runner of ours (a Mac at home) GitHub's
+      # artifact service dropped the connection (ECONNRESET, ETIMEDOUT) and failed the job before a test.
       - uses: actions/download-artifact@v8
+        id: get_guard_1
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: bin-macos-${{ matrix.arch }}-${{ matrix.variant || 'dev' }}
+          path: guard
+      - uses: actions/download-artifact@v8
+        id: get_guard_2
+        if: steps.get_guard_1.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: bin-macos-${{ matrix.arch }}-${{ matrix.variant || 'dev' }}
+          path: guard
+      - uses: actions/download-artifact@v8
+        if: steps.get_guard_1.outcome == 'failure' && steps.get_guard_2.outcome == 'failure'
+        timeout-minutes: 3
         with:
           name: bin-macos-${{ matrix.arch }}-${{ matrix.variant || 'dev' }}
           path: guard
@@ -467,11 +528,30 @@ jobs:
         run: |
           chmod +x guard/${{ matrix.dir }}/MebetGuard
           # A venv of this runner's own: several runners on one of our Macs shared /tmp/venv.
-          python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install -q --disable-pip-version-check -r tests/e2e/requirements.txt
+          python3 -m venv "$RUNNER_TEMP/venv"
+          # up to three tries, a minute for each answer: pypi.org timed out on a runner of ours (15 s by default)
+          for i in 1 2 3; do
+            "$RUNNER_TEMP/venv/bin/pip" install -q --disable-pip-version-check --timeout 60 -r tests/e2e/requirements.txt && break
+            [ "$i" = 3 ] && exit 1
+            sleep 10
+          done
       - name: "attack ${{ matrix.feature }} with the guard and without it"
+        # --timeout, e2e.log and the stacks of a test near its time limit: see e2e-windows.yml.
+        env:
+          MEBET_E2E_HANG_DIR: ${{ runner.temp }}/e2e-hangs
         run: |
-          "$RUNNER_TEMP/venv/bin/pytest" tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
+          "$RUNNER_TEMP/venv/bin/python" tools/ci/tee.py "$RUNNER_TEMP/e2e.log" \
+            "$RUNNER_TEMP/venv/bin/pytest" tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' --timeout 420 \
             --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
+      - uses: actions/upload-artifact@v7
+        if: failure() || cancelled()
+        with:
+          name: e2e-log-macos-${{ matrix.arch }}-${{ matrix.feature }}
+          path: |
+            ${{ runner.temp }}/e2e.log
+            ${{ runner.temp }}/e2e-hangs/
+          if-no-files-found: ignore
+          retention-days: 14
 
   # ======= perf — what the guard costs inside the game: a table in the run summary ==========
   # tests/perf/bench.py: the same workloads without the guard and through it, the two alternating.
@@ -502,7 +582,26 @@ jobs:
           distribution: liberica
           java-version: ${{ matrix.java }}
           architecture: ${{ matrix.java_arch }}
+      # The download up to three times, 3 minutes each: on a runner of ours (a Mac at home) GitHub's
+      # artifact service dropped the connection (ECONNRESET, ETIMEDOUT) and failed the job before a test.
       - uses: actions/download-artifact@v8
+        id: get_guard_1
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: bin-windows-${{ matrix.arch }}-dev
+          path: guard
+      - uses: actions/download-artifact@v8
+        id: get_guard_2
+        if: steps.get_guard_1.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: bin-windows-${{ matrix.arch }}-dev
+          path: guard
+      - uses: actions/download-artifact@v8
+        if: steps.get_guard_1.outcome == 'failure' && steps.get_guard_2.outcome == 'failure'
+        timeout-minutes: 3
         with:
           name: bin-windows-${{ matrix.arch }}-dev
           path: guard
@@ -531,7 +630,26 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+      # The download up to three times, 3 minutes each: on a runner of ours (a Mac at home) GitHub's
+      # artifact service dropped the connection (ECONNRESET, ETIMEDOUT) and failed the job before a test.
       - uses: actions/download-artifact@v8
+        id: get_guard_1
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: bin-linux-${{ matrix.arch }}-dev
+          path: guard
+      - uses: actions/download-artifact@v8
+        id: get_guard_2
+        if: steps.get_guard_1.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: bin-linux-${{ matrix.arch }}-dev
+          path: guard
+      - uses: actions/download-artifact@v8
+        if: steps.get_guard_1.outcome == 'failure' && steps.get_guard_2.outcome == 'failure'
+        timeout-minutes: 3
         with:
           name: bin-linux-${{ matrix.arch }}-dev
           path: guard
@@ -562,7 +680,26 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+      # The download up to three times, 3 minutes each: on a runner of ours (a Mac at home) GitHub's
+      # artifact service dropped the connection (ECONNRESET, ETIMEDOUT) and failed the job before a test.
       - uses: actions/download-artifact@v8
+        id: get_guard_1
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: bin-macos-${{ matrix.arch }}-dev
+          path: guard
+      - uses: actions/download-artifact@v8
+        id: get_guard_2
+        if: steps.get_guard_1.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: bin-macos-${{ matrix.arch }}-dev
+          path: guard
+      - uses: actions/download-artifact@v8
+        if: steps.get_guard_1.outcome == 'failure' && steps.get_guard_2.outcome == 'failure'
+        timeout-minutes: 3
         with:
           name: bin-macos-${{ matrix.arch }}-dev
           path: guard

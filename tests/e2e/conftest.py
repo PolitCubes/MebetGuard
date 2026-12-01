@@ -148,3 +148,38 @@ def _exclusive_alone(request):
                 pass
             with _byte_lock(f.fileno(), _ROOM, False):
                 yield
+
+
+@pytest.fixture(autouse=True)
+def _hang_dump(request):
+    """A test still running 20 s before its time limit (--timeout, pytest-timeout) writes the stacks of
+    every thread to a file of its own in MEBET_E2E_HANG_DIR (CI: uploaded with e2e.log when the job fails).
+    pytest-timeout's own dump goes to the test's captured stderr and is lost with the worker it ends; this
+    one is written by faulthandler's own thread, straight to the file — also when the test's thread is
+    stuck in a system call. A test that ends in time leaves no file."""
+    hang_dir = os.environ.get("MEBET_E2E_HANG_DIR")
+    limit = request.config.getoption("timeout", default=None)
+    if not hang_dir or not limit:
+        yield
+        return
+    import faulthandler
+    import re
+
+    os.makedirs(hang_dir, exist_ok=True)
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", request.node.nodeid)[-150:]
+    path = os.path.join(hang_dir, "hang-%s-%s.txt" % (_worker() or "main", name))
+    f = open(path, "w", encoding="utf-8")
+    head = "%s\nstill running after %d s (time limit %d s); the stacks of every thread:\n\n" % (
+        request.node.nodeid, max(1, int(limit) - 20), int(limit))
+    f.write(head)
+    f.flush()
+    start = os.fstat(f.fileno()).st_size  # by size: faulthandler writes to the file itself, not through f
+    faulthandler.dump_traceback_later(max(1.0, float(limit) - 20), file=f)
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+        dumped = os.fstat(f.fileno()).st_size > start
+        f.close()
+        if not dumped:
+            os.remove(path)
