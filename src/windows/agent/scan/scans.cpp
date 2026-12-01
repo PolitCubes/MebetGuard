@@ -632,7 +632,7 @@ void sweep_memory(SweepMode mode) {
                 };
                 bool stays = still_there(settled);
                 // Test builds: why the long wait was or was not given, printed with a close (below).
-                char why[160] = "no long wait asked";
+                char why[400] = "no long wait asked";
                 bool changed = false, deferred = false;
                 if (stays && mapped != INVALID_HANDLE_VALUE) {
                     // The loader has unloaded this very file from here and not yet unmapped it: the long
@@ -677,11 +677,19 @@ void sweep_memory(SweepMode mode) {
                         // hook records it a moment later; a cheat's image put there past the hooks is not, and
                         // stays unrecorded.
                         if (changed) {
+                            const std::wstring then = config::kTestBuild ? win::mapped_file_name(reinterpret_cast<void*>(alloc))
+                                                                         : std::wstring();
                             gone = false;
                             stays = still_there(settled);
                             if (config::kTestBuild) {
+                                MEMORY_BASIC_INFORMATION m{};
+                                const bool q = VirtualQuery(reinterpret_cast<void*>(alloc), &m, sizeof(m)) != 0;
                                 const std::size_t n = std::strlen(why);
-                                std::snprintf(why + n, sizeof(why) - n, "; wait ended: %s", what);
+                                std::snprintf(why + n, sizeof(why) - n,
+                                              "; wait ended: %s (%s); then: recorded %d listed %d pending %d image %d alloc-prot %lx",
+                                              what, to_utf8(win::file_name_of(then)).c_str(), modules::find(alloc),
+                                              loader_knows(alloc), modules::pending_within(alloc, pending_max_ms()),
+                                              q && m.Type == MEM_IMAGE, q ? m.AllocationProtect : 0ul);
                             }
                         } else if (stays && GetTickCount64() < deadline) {
                             deferred = true;  // the budget, not the unload's time, ended the wait: the next sweep
