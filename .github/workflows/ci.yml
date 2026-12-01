@@ -802,7 +802,8 @@ jobs:
             --comment e2e-comment.md \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
       # The short page on the pull request of this run (a pull_request run, or a manual run of a branch
-      # with an open one): the comment the mark at its top finds is updated, else one is made.
+      # with an open one), from github-actions[bot]: its comment with the mark at the top is updated,
+      # else one is made. Only the bot's own: a comment of a person that quotes the mark stays theirs.
       - name: the short page on the pull request
         if: always() && hashFiles('e2e-comment.md') != ''
         continue-on-error: true  # a pull request from a fork: no right to comment; the summary has it all
@@ -821,7 +822,8 @@ jobs:
             exit 0
           fi
           id=$(gh api --paginate "repos/$REPO/issues/$pr/comments" \
-                 --jq '.[] | select(.body | startswith("<!-- mebet-e2e-report -->")) | .id' | head -n 1)
+                 --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- mebet-e2e-report -->"))) | .id' |
+               head -n 1)
           if [ -n "$id" ]; then
             gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@e2e-comment.md > /dev/null
           else
