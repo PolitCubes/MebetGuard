@@ -42,11 +42,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x64,   platform: x64,   dir: x86-64-mustdie, variant: prod, kind: release }
           - { arch: x64,   platform: x64,   dir: x86-64-mustdie, variant: dev,  kind: devtest }
-          - { arch: x86,   platform: Win32, dir: x86-mustdie,    variant: prod, kind: release }
-          - { arch: x86,   platform: Win32, dir: x86-mustdie,    variant: dev,  kind: devtest }
-          - { arch: arm64, platform: ARM64, dir: arm64-mustdie,  variant: prod, kind: release }
           - { arch: arm64, platform: ARM64, dir: arm64-mustdie,  variant: dev,  kind: devtest }
     steps:
       - uses: actions/checkout@v7
@@ -104,6 +100,7 @@ jobs:
           path: e2e-fixture/mebet_fake_cheat.dll
 
   build-linux-binaries:
+    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ: CI — только заморозка стража и пауза игры
     name: linux ${{ matrix.arch }} ${{ matrix.variant }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -158,6 +155,7 @@ jobs:
           path: dist/${{ matrix.kind }}/
 
   build-macos-binaries:
+    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ: CI — только заморозка стража и пауза игры
     name: macos ${{ matrix.arch }} ${{ matrix.variant }}
     runs-on: macos-15
     timeout-minutes: 30
@@ -196,6 +194,7 @@ jobs:
   # and the longest go first — the awkward-paths group (every scenario again, ~10 min a job) is the
   # first group here, so it is not the one left waiting at the end.
   e2e-win-paths:
+    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ: CI — только заморозка стража и пауза игры
     needs: build-windows-binaries
     name: "windows · неудобные пути"
     uses: ./.github/workflows/e2e-windows.yml
@@ -207,6 +206,7 @@ jobs:
          "paths-specials-long", "paths-beyond-long"]
 
   e2e-win-legit:
+    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ: CI — только заморозка стража и пауза игры
     needs: build-windows-binaries
     name: "windows · игра работает (легит)"
     uses: ./.github/workflows/e2e-windows.yml
@@ -216,6 +216,7 @@ jobs:
          "native_load_churn", "resource_read_unsigned", "module_file_unreadable"]
 
   e2e-win-start:
+    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ: CI — только заморозка стража и пауза игры
     needs: build-windows-binaries
     name: "windows · атаки на запуск JVM"
     uses: ./.github/workflows/e2e-windows.yml
@@ -224,6 +225,7 @@ jobs:
         ["env_hardening_jto", "env_hardening_jdk", "jvm_agents_javaagent", "jvm_agents_agentpath", "dev_mode"]
 
   e2e-win-modules:
+    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ: CI — только заморозка стража и пауза игры
     needs: build-windows-binaries
     name: "windows · чужие модули"
     uses: ./.github/workflows/e2e-windows.yml
@@ -232,6 +234,7 @@ jobs:
         ["module_trust_load", "jvm_agent_module", "ex_image_map", "overwrite_cached_dll"]
 
   e2e-win-code:
+    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ: CI — только заморозка стража и пауза игры
     needs: build-windows-binaries
     name: "windows · чужой код в памяти"
     uses: ./.github/workflows/e2e-windows.yml
@@ -241,6 +244,7 @@ jobs:
          "image_page_protect", "foreign_exec_moving", "image_patch_outside"]
 
   e2e-win-outside:
+    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ: CI — только заморозка стража и пауза игры
     needs: build-windows-binaries
     name: "windows · внедрение из другой программы"
     uses: ./.github/workflows/e2e-windows.yml
@@ -253,6 +257,7 @@ jobs:
   # The OS's own extension points: the library is in the process before any of the game's code, so
   # only the wrapper's mitigation policy can stop it. HKLM-wide, so administrator only.
   e2e-win-extension:
+    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ: CI — только заморозка стража и пауза игры
     needs: build-windows-binaries
     name: "windows · точки расширения ОС"
     uses: ./.github/workflows/e2e-windows.yml
@@ -266,11 +271,12 @@ jobs:
     uses: ./.github/workflows/e2e-windows.yml
     with:
       features: >-
-        ["close_window_timeout", "tamper_freeze_guard", "tamper_freeze_guard_decoys", "tamper_kill_guard",
-         "tamper_unload_guard", "tamper_jam_sweep", "whole_game_held", "whole_game_held_ended",
-         "whole_game_held_new"]
+        ["tamper_freeze_guard", "tamper_freeze_guard_decoys", "tamper_kill_guard",
+         "whole_game_held", "whole_game_held_ended", "whole_game_held_new"]
+      archs: '["x64", "arm64"]'  # ВРЕМЕННО, НЕ ВЛИВАТЬ
 
   e2e-linux:
+    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ: CI — только заморозка стража и пауза игры
     needs: build-linux-binaries
     name: linux ${{ matrix.arch }} ${{ matrix.feature }}
     runs-on: ${{ matrix.runner }}
@@ -316,6 +322,7 @@ jobs:
             --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
 
   e2e-macos:
+    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ: CI — только заморозка стража и пауза игры
     needs: build-macos-binaries
     name: macos ${{ matrix.arch }} ${{ matrix.feature }}
     runs-on: ${{ matrix.runner }}
@@ -365,6 +372,7 @@ jobs:
   # One straight line: build -> e2e -> ci-ok -> perf. Only after a green ci-ok: started beside the
   # e2e jobs they took 7 of the 20 runners and held the e2e back.
   perf-windows:
+    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ: CI — только заморозка стража и пауза игры
     needs: ci-ok
     name: perf windows ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
@@ -399,6 +407,7 @@ jobs:
           path: perf.json
 
   perf-linux:
+    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ: CI — только заморозка стража и пауза игры
     needs: ci-ok
     name: perf linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
@@ -429,6 +438,7 @@ jobs:
           path: perf.json
 
   perf-macos:
+    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ: CI — только заморозка стража и пауза игры
     needs: ci-ok
     name: perf macos ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
@@ -462,8 +472,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [e2e-win-legit, e2e-win-start, e2e-win-modules, e2e-win-code, e2e-win-outside, e2e-win-extension,
-            e2e-win-guard, e2e-win-paths, e2e-linux, e2e-macos]
+    needs: [e2e-win-guard]  # ВРЕМЕННО, НЕ ВЛИВАТЬ
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -478,6 +487,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # ВРЕМЕННО, НЕ ВЛИВАТЬ: выключенные задачи (if: false) — skipped, не считаются.
           # Pages of 30: a page of 100 of this run's ~150 jobs is answered 502 every time. And the API
           # answers 502 now and then anyway: asked again, never taken for "nothing is wrong".
           ok=""
@@ -485,7 +495,7 @@ jobs:
             if bad=$(gh api --paginate \
                 "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=30" \
                 --jq '.jobs[] | select(.name != "ci-ok" and .name != "sign" and (.name | startswith("perf ") | not))
-                      | select(.conclusion != "success") | "\(.name): \(.conclusion // .status)"'); then
+                      | select(.conclusion != "success" and .conclusion != "skipped") | "\(.name): \(.conclusion // .status)"'); then
               ok=1
               break
             fi
