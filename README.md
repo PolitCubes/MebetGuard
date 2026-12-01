@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/logo.svg" alt="Mebet Anticheat" width="260"></p>
 
-# Mebet Anticheat (MebetGuard)
+# Babka Anticheat (BabkaGuard)
 
 Нативный страж клиента PolitCubes. Заменяет GravitGuard: **один exe-обёртка** запускает
 JVM вместо `javaw.exe`, **одна библиотека-агент** работает внутри процесса игры. Всё в
