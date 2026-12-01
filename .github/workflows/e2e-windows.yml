@@ -7,8 +7,9 @@
 # runs 32-bit Java 21: no vendor ships a 32-bit Windows Java 25. --no-skip: a scenario that cannot
 # run fails the job.
 #
-# Inside a job the tests run 4 at a time (pytest -n 4: four pytest processes, each with a work folder
-# of its own): the runners have 4 cores and a test mostly waits for its game to live its time out.
+# Inside a job the tests run 6 at a time (pytest -n 6: six pytest processes, each with a work folder
+# of its own): a test mostly waits for its game to live its time out, so the 4 cores of a runner carry
+# more than 4 of them.
 # A scenario that changes the whole machine (harness: exclusive=True — AppCertDlls / AppInit_DLLs)
 # runs alone all the same (conftest.py). The unsigned native comes ready from the dev build job
 # (artifact e2e-fixture-windows-<arch>): it is the same file for every job of an arch.
@@ -140,8 +141,8 @@ jobs:
             $select = if ($Matches[2] -eq 'quick') { $env:PATHS_QUICK } else { $env:PATHS_LONG }
           }
           if ($env:FEATURE -eq 'dev_mode') { $extra = @('--expect-dev-mode') }
-          # -n 4: four tests at a time (see the top of this file); the log shows each as it ends.
-          python -m pytest tests/e2e -n 4 -v -rP --no-header --no-skip -k $select `
+          # -n 6: six tests at a time (see the top of this file); the log shows each as it ends.
+          python -m pytest tests/e2e -n 6 -v -rP --no-header --no-skip -k $select `
             --guard "$pwd\guard\$env:DIR\MebetGuard.exe" --java "$env:JAVA_HOME" `
             --untrusted-native "$pwd\fixtures\mebet_fake_cheat.dll" @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
