@@ -311,6 +311,26 @@ bool still_there(Settled settled) {
     return !guard::closing() && !settled();
 }
 
+// The library the loader has just announced unloaded from this base is still mapped: its record left
+// the table at the notification, and its thread unmaps the image next. On a busy machine that thread
+// may not run again for longer than the settle window, and a game whose Java loads and unloads its own
+// libraries was closed with hidden_image (CI, 6 tests on 4 cores: management.dll; locally, 4 games on
+// one core: jaas.dll). This long more — only for the very file the loader's record named, told by its
+// id read from the file mapped there now, never by its name: another file put under that name in the
+// meantime gets no more than the settle window.
+constexpr DWORD kUnmapDueMaxMs = 5000;
+
+template <typename Settled>
+bool still_there_for(DWORD max_ms, Settled settled) {
+    const std::uint64_t deadline = GetTickCount64() + max_ms;
+    while (GetTickCount64() < deadline) {
+        if (guard::closing() || settled()) return false;
+        Sleep(kInFlightStepMs);
+        watchdog::worker_beat();
+    }
+    return !guard::closing() && !settled();
+}
+
 // No image has its base at `alloc` any more.
 bool image_gone(std::uintptr_t alloc) {
     MEMORY_BASIC_INFORMATION m{};
@@ -525,12 +545,19 @@ void sweep_memory(SweepMode mode) {
                 // long to read.
                 const HANDLE mapped = open_mapped_file(alloc);
                 bool gone = false;
-                const bool stays = still_there([&] {
+                auto settled = [&] {
                     if (modules::find(alloc) || loader_knows(alloc) || modules::pending_within(alloc, pending_max_ms()))
                         return true;
                     gone = image_gone(alloc);
                     return gone;
-                });
+                };
+                bool stays = still_there(settled);
+                if (stays && mapped != INVALID_HANDLE_VALUE) {
+                    // The loader has unloaded this very file from here and not yet unmapped it (kUnmapDueMaxMs).
+                    trust::FileIdentity id{};
+                    if (trust::identity_of(mapped, id) && modules::unloaded_recently_same(alloc, kUnloadedForgetMs, id))
+                        stays = still_there_for(kUnmapDueMaxMs, settled);
+                }
                 bool forgiven = !stays && !gone;
                 if (!stays && gone) {
                     // A file proven to be the mapped one and allowed. Or the library the loader has

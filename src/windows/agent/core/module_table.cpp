@@ -211,19 +211,25 @@ bool unloaded_recently(std::uintptr_t base, std::uint64_t max_age_ms) {
     return newest_unload(base, max_age_ms, &u) && u.trusted;
 }
 
+namespace {
+// The id of the file under `p`, read from the file itself. Outside the lock: an open can take a while.
+bool id_of(const std::wstring& p, trust::FileIdentity& out) {
+    const HANDLE h = p.empty() ? INVALID_HANDLE_VALUE : trust::open_read(p);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const bool ok = trust::identity_of(h, out);
+    CloseHandle(h);
+    return ok;
+}
+}  // namespace
+
 bool unloaded_recently_file(std::uintptr_t base, std::uint64_t max_age_ms, const std::wstring& path) {
-    Unloaded u;
-    if (path.empty() || !newest_unload(base, max_age_ms, &u) || !u.trusted) return false;
-    // Outside the lock: an open can take a while.
-    auto id_of = [](const std::wstring& p, trust::FileIdentity& out) {
-        const HANDLE h = p.empty() ? INVALID_HANDLE_VALUE : trust::open_read(p);
-        if (h == INVALID_HANDLE_VALUE) return false;
-        const bool ok = trust::identity_of(h, out);
-        CloseHandle(h);
-        return ok;
-    };
     trust::FileIdentity now{};
-    if (!id_of(path, now)) return false;
+    return !path.empty() && id_of(path, now) && unloaded_recently_same(base, max_age_ms, now);
+}
+
+bool unloaded_recently_same(std::uintptr_t base, std::uint64_t max_age_ms, const trust::FileIdentity& now) {
+    Unloaded u;
+    if (!newest_unload(base, max_age_ms, &u) || !u.trusted) return false;
     trust::FileIdentity was = u.id;
     // A record without an id (Windows 7, a volume without file ids): the file under its own name, by
     // id too. Its name and the kernel's never compare: the record has the long normalized form, the

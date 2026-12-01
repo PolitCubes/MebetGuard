@@ -57,6 +57,8 @@ bool unloaded_recently(std::uintptr_t base, std::uint64_t max_age_ms);
 // the name takes (8.3, a mapped drive, a volume without a letter); a record without an id by the id of
 // the file under its own name.
 bool unloaded_recently_file(std::uintptr_t base, std::uint64_t max_age_ms, const std::wstring& path);
+// ... and `now`, the id read from a file (the one mapped at `base`, say), is that very file.
+bool unloaded_recently_same(std::uintptr_t base, std::uint64_t max_age_ms, const trust::FileIdentity& now);
 
 // Lock-free lookups.
 bool find(std::uintptr_t addr, trust::Trust* t = nullptr, std::uintptr_t* base = nullptr);
