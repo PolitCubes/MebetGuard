@@ -90,11 +90,12 @@ class Jobs:
                 if line.strip():
                     self.jobs.append(json.loads(line))
         self.by_name = {j["name"]: j for j in self.jobs}
-        self.group = OrderedDict()  # Windows feature -> its group ("чужие модули")
+        # The Windows groups in the order CI lists them ("windows · <group> / <arch> <shard>").
+        self.group_order = []
         for j in self.jobs:
-            m = re.match(r"^windows · (.+?) / \S+ (\S+)$", j["name"])
-            if m and not m.group(2).startswith("paths-"):
-                self.group.setdefault(m.group(2), m.group(1)[:1].upper() + m.group(1)[1:])
+            m = re.match(r"^windows · (.+?) / \S+ \S+$", j["name"])
+            if m and m.group(1) not in self.group_order:
+                self.group_order.append(m.group(1))
 
     def of(self, r):
         """The job a verdict came from: MEBET_JOB is "<arch> <feature>" on Windows (the job's name ends
@@ -199,15 +200,37 @@ def side_text(r):
     return "%s %s" % (ICON.get(r.get("outcome"), "❔"), text(r.get("verdict")))
 
 
-def section_of(scenario, kind, os_set, jobs):
-    if scenario in jobs.group:
-        return jobs.group[scenario]
-    if jobs.group and "windows" not in os_set:
-        return "Только Linux и macOS"
-    return LEGIT_SECTION if kind == "legit" else ATTACK_SECTION
+def title_case(s):
+    return s[:1].upper() + s[1:]
 
 
-def render(rows, jobs, run_url=""):
+def section_of(rows):
+    """A scenario's section: its Windows group (MEBET_GROUP of the job it ran in), else the group of
+    the OS it ran on (Linux / macOS), else by kind (a local run)."""
+    win = [r.get("group") for r in rows if r.get("os") == "windows" and r.get("group")]
+    if win:
+        return title_case(win[0])
+    other = sorted({r.get("group") for r in rows if r.get("group")})
+    if other:
+        return "Только " + " и ".join(other)
+    return LEGIT_SECTION if rows[0].get("kind") == "legit" else ATTACK_SECTION
+
+
+def never_ran(rows, scenarios):
+    """(scenario, its title, OS) for every scenario of harness.py that has no verdict on an OS it is
+    for — dropped from every CI shard, or its job never ran."""
+    seen = {(r.get("scenario"), r.get("os")) for r in rows if r.get("scenario") and not r.get("paths")}
+    out = []
+    for sc in scenarios:
+        for os_ in sc["os"]:
+            if sc.get("dev_mode") and os_ != "windows":
+                continue  # the dev-mode check runs on Windows only
+            if (sc["id"], os_) not in seen:
+                out.append((sc["id"], sc.get("title", ""), os_))
+    return out
+
+
+def render(rows, jobs, run_url="", scenarios=None):
     main = [r for r in rows if not r.get("paths") and r.get("scenario")]
     path_rows = [r for r in rows if r.get("paths")]
     other = [r for r in rows if not r.get("paths") and not r.get("scenario")]
@@ -216,7 +239,8 @@ def render(rows, jobs, run_url=""):
     half = [(k, s) for k, s in all_cases.items() if "check" not in s and len(s) < 2]
     with_rows = {(jobs.of(r) or {}).get("name") for r in rows}
     silent = [j for j in jobs.jobs if is_e2e_job(j["name"]) and j["name"] not in with_rows]
-    bad_total = len(failed) + len(half) + len(silent)
+    lost = never_ran(rows, scenarios) if scenarios else []
+    bad_total = len(failed) + len(half) + len(silent) + len(lost)
 
     out = []
     total = len(rows)
@@ -234,6 +258,10 @@ def render(rows, jobs, run_url=""):
         if silent:
             n = len(silent)
             what.append("%d %s не %s до тестов" % (n, plural(n, "джоб", "джоба", "джобов"), plural(n, "дошёл", "дошли", "дошли")))
+        if lost:
+            n = len(lost)
+            what.append("%d %s нигде не %s" % (n, plural(n, "сценарий", "сценария", "сценариев"),
+                                               plural(n, "запускался", "запускались", "запускались")))
         out.append("## ❌ e2e: " + ", ".join(what))
     else:
         skipped = sum(1 for r in rows if r.get("outcome") == "skipped")
@@ -260,8 +288,14 @@ def render(rows, jobs, run_url=""):
         out += [">", "> Коды закрытия на этой странице: " + legend + "."]
     out.append("")
 
-    if failed or half or silent:
+    if failed or half or silent or lost:
         out += ["### ❌ Что не прошло", ""]
+        if lost:
+            out += ["Сценарии `tests/e2e/harness.py` без единого вердикта на своей ОС — ни в одном джобе CI "
+                    "(убран из всех частей в ci.yml) или их джоб не дошёл до тестов:", ""]
+            for sid, title, os_ in lost:
+                out.append("- `%s` — %s: %s" % (sid, OS_NAME.get(os_, os_), text(title, 140)))
+            out.append("")
         if failed or half:
             out += ["| Сценарий | Где | Права | Без стража | Со стражем |", "|---|---|---|---|---|"]
             seen = set()
@@ -290,10 +324,9 @@ def render(rows, jobs, run_url=""):
     by_scen = OrderedDict()
     for r in main:
         by_scen.setdefault(r["scenario"], []).append(r)
-    sections = OrderedDict((g, []) for g in jobs.group.values())
+    sections = OrderedDict((title_case(g), []) for g in jobs.group_order)
     for sc, rs in by_scen.items():
-        sec = section_of(sc, rs[0].get("kind"), {r.get("os") for r in rs}, jobs)
-        sections.setdefault(sec, []).append(sc)
+        sections.setdefault(section_of(rs), []).append(sc)
     # Legit actions first ("the game works" before "the attacks are stopped"), the rest as CI orders them.
     sections = OrderedDict(sorted(sections.items(), key=lambda kv: not (kv[0] == LEGIT_SECTION or "легит" in kv[0])))
     mcols = sorted({column(r) for r in main}, key=column_order)
@@ -372,11 +405,19 @@ def main():
     ap.add_argument("--jobs", help="jobs.jsonl: the run's jobs from the GitHub API")
     ap.add_argument("--out", help="where to write the page (default: $GITHUB_STEP_SUMMARY, else stdout)")
     ap.add_argument("--full", help="also write the whole page here, details included (for an artifact)")
+    ap.add_argument("--harness", help="tests/e2e: its harness.py's scenarios — the page lists any without "
+                                      "a verdict on an OS it is for")
     ap.add_argument("--run-url", default="")
     a = ap.parse_args()
     rows = load(a.results)
     jobs = Jobs(a.jobs)
-    page, full = render(rows, jobs, a.run_url)
+    scenarios = None
+    if a.harness:
+        sys.path.insert(0, str(Path(a.harness).resolve()))
+        import harness  # noqa: E402  (tests/e2e: standard library only, on any OS)
+        scenarios = [dict(id=s["id"], os=sorted(s["os"]), title=s["title"], dev_mode=s["needs_dev_mode"])
+                     for s in harness.SCENARIOS]
+    page, full = render(rows, jobs, a.run_url, scenarios)
     target = a.out or os.environ.get("GITHUB_STEP_SUMMARY")
     if target:
         with open(target, "a", encoding="utf-8") as f:

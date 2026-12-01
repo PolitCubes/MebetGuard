@@ -35,6 +35,8 @@ def _not_here(item, config):
     params = getattr(item, "callspec", None)
     sc = params.params.get("sc") if params else None
     if sc is not None:
+        if config.getoption("--paths") and sc["id"] not in paths.SCENARIOS:
+            return True  # a folder's name changes nothing in it (paths.py)
         return host not in sc["os"] or (sc["needs_dev_mode"] and not config.getoption("--expect-dev-mode"))
     if item.path.name == "test_paths.py":
         variant = config.getoption("--paths")
@@ -64,7 +66,8 @@ LEVEL = {"user": "пользователь", "admin": "админ", "admin_nodeb
 def _case(item, config):
     java = config.getoption("--java")
     case = dict(os=harness.host_os(), arch=harness.java_arch(java) if java else "",
-                paths=config.getoption("--paths") or "", build=os.environ.get("MEBET_BUILD", "dev"))
+                paths=config.getoption("--paths") or "", build=os.environ.get("MEBET_BUILD", "dev"),
+                group=os.environ.get("MEBET_GROUP", ""))
     params = getattr(item, "callspec", None)
     sc = params.params.get("sc") if params else None
     if sc is None:  # test_paths.py: a check of its own, not a scenario

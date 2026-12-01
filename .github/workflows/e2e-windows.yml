@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 PolitCubes
 #
-# One group of Windows e2e scenarios (called from ci.yml, one call per group of meaning): every
-# arch x feature of the group is its own job, each arch on its own hardware — x64 and x86 (a 32-bit
-# process under WOW64; GitHub has no 32-bit Windows) on windows-2022, arm64 on windows-11-arm. x86
-# runs 32-bit Java 21: no vendor ships a 32-bit Windows Java 25. --no-skip: a scenario that cannot
-# run fails the job.
+# One group of Windows e2e scenarios (called from ci.yml, one call per group of meaning): a job per
+# arch x shard — a shard is a few scenarios of the group, ~4-6 minutes of tests together — each arch
+# on its own hardware: x64 and x86 (a 32-bit process under WOW64; GitHub has no 32-bit Windows) on
+# windows-2022, arm64 on windows-11-arm. x86 runs 32-bit Java 21: no vendor ships a 32-bit Windows
+# Java 25. --no-skip: a scenario that cannot run fails the job.
+#
+# Shards, not a job per scenario: a job spends ~40 s before its first test (checkout, Python, Java,
+# the artifacts, pip) and ~20 s building the test fixtures, while most scenarios take 20-40 s, and
+# the account runs 20 jobs at once — a run of ~130 one-scenario jobs spent a third of its Windows
+# runner time getting ready and queued 12 minutes for runners.
 #
 # Inside a job the tests run 4 at a time (pytest -n 4: four pytest processes, each with a work folder
 # of its own): the runners have 4 cores and a test mostly waits for its game to live its time out.
@@ -20,8 +25,14 @@ name: e2e windows (group)
 on:
   workflow_call:
     inputs:
-      features:
-        description: JSON array of scenario ids (pytest -k), or paths-<variant>-quick|long
+      group:
+        description: the group's name, the section of the run's e2e report
+        type: string
+        required: true
+      shards:
+        description: >-
+          JSON array of {name, features: [scenario ids], variant?: prod, extra?: pytest args,
+          paths?: variant (tests/e2e/paths.py: its own scenarios, features empty)}; name unique in the run
         type: string
         required: true
       archs:
@@ -34,55 +45,32 @@ permissions:
 
 jobs:
   e2e:
-    name: ${{ matrix.arch }} ${{ matrix.feature }}
+    name: ${{ matrix.arch }} ${{ matrix.shard.name }}
     runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
-    timeout-minutes: ${{ startsWith(matrix.feature, 'paths-') && 45 || 25 }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(inputs.archs) }}
-        feature: ${{ fromJSON(inputs.features) }}
-        # 32-bit Windows Java has no Foreign Function linker (and no Java 22+ at all): the FFM
-        # attacks cannot exist there. An exclude that matches nothing in a group is simply unused.
-        exclude:
-          - { arch: x86, feature: ffm_benign }
-          - { arch: x86, feature: native_load_churn }
-          - { arch: x86, feature: unload_window }
-          - { arch: x86, feature: foreign_exec_alloc }
-          - { arch: x86, feature: foreign_exec_protect }
-          - { arch: x86, feature: resource_read_unsigned }
-          - { arch: x86, feature: ex_exec_alloc }
-          - { arch: x86, feature: ex_image_map }
-          - { arch: x86, feature: stale_unmap_exec }
-          - { arch: x86, feature: limited_handle_exec }
-          - { arch: x86, feature: image_page_protect }
-          - { arch: x86, feature: overwrite_cached_dll }
-          - { arch: x86, feature: whole_game_held }
-          - { arch: x86, feature: whole_game_held_ended }
-          - { arch: x86, feature: whole_game_held_new }
-          - { arch: x86, feature: tamper_freeze_guard }
-          - { arch: x86, feature: tamper_kill_guard }
-          - { arch: x86, feature: tamper_unload_guard }
-          - { arch: x86, feature: tamper_jam_sweep }
-          # From a 32-bit process under WOW64 neither a special user APC (NtQueueApcThreadEx) nor a
-          # plain one reaches the JVM's threads: the injector queues, the library never loads, without
-          # the guard as well, so nothing is proven. inject_apc, inject_apc_queue and _all are the
-          # same technique.
-          - { arch: x86, feature: inject_apc }
-          - { arch: x86, feature: inject_apc_queue }
-          - { arch: x86, feature: inject_apc_queue_all }
-          - { arch: x86, feature: inject_apc_special }
-          - { arch: x86, feature: inject_apc_special_all }
+        shard: ${{ fromJSON(inputs.shards) }}
     env:
       JAVA_VERSION: ${{ matrix.arch == 'x86' && '21' || '25' }}
       JAVA_ARCH: ${{ matrix.arch == 'arm64' && 'aarch64' || matrix.arch }}
       DIR: ${{ fromJSON('{"x64":"x86-64-mustdie","x86":"x86-mustdie","arm64":"arm64-mustdie"}')[matrix.arch] }}
-      # The prod build must close on a dev-mode runner (203); everything else runs the devtest build.
-      VARIANT: ${{ matrix.feature == 'dev_mode' && 'prod' || 'dev' }}
-      # Awkward paths (tests/e2e/paths.py): every scenario again, with the guard, a copy of the JDK and
-      # the client folder in folders players have. Two jobs per variant, the long scenarios apart.
-      PATHS_QUICK: "not process_hold and not native_load_churn and not unload_window and not close_window_timeout and not tamper and not module_file_unreadable and not image_page_protect and not overwrite_cached_dll and not foreign_exec_moving and not whole_game_held"
-      PATHS_LONG: "process_hold or native_load_churn or unload_window or close_window_timeout or tamper"
+      # The prod build must close on a dev-mode runner (203: the dev_mode shard); everything else runs
+      # the devtest build.
+      VARIANT: ${{ matrix.shard.variant || 'dev' }}
+      # Scenarios that cannot exist on x86, taken out of an x86 shard. 32-bit Windows Java has no
+      # Foreign Function linker (and no Java 22+ at all): no FFM attacks and nothing built on them.
+      # From a 32-bit process under WOW64 neither a special user APC (NtQueueApcThreadEx) nor a plain
+      # one reaches the JVM's threads: the injector queues, the library never loads, without the guard
+      # as well, so nothing is proven.
+      X86_UNSUPPORTED: >-
+        ffm_benign native_load_churn unload_window foreign_exec_alloc foreign_exec_protect
+        resource_read_unsigned ex_exec_alloc ex_image_map stale_unmap_exec limited_handle_exec
+        image_page_protect overwrite_cached_dll whole_game_held whole_game_held_ended whole_game_held_new
+        tamper_freeze_guard tamper_kill_guard tamper_unload_guard tamper_jam_sweep
+        inject_apc_queue inject_apc_queue_all inject_apc_special inject_apc_special_all
     steps:
       - uses: actions/checkout@v7
         with:
@@ -173,27 +161,39 @@ jobs:
           New-Item -Path $k -Force | Out-Null
           New-ItemProperty -Path $k -Name DumpFolder -Value "$env:RUNNER_TEMP\dumps" -PropertyType ExpandString -Force | Out-Null
           New-ItemProperty -Path $k -Name DumpType -Value 1 -PropertyType DWord -Force | Out-Null
-      - name: "attack ${{ matrix.feature }} with the guard and without it"
+      - name: "attack ${{ matrix.shard.name }} with the guard and without it"
         shell: pwsh
         env:
           PYTHONUTF8: "1"   # the verdict lines are Russian: without it the log shows \uXXXX escapes
-          FEATURE: ${{ matrix.feature }}
+          FEATURES: ${{ join(matrix.shard.features, ' ') }}
+          PATHS: ${{ matrix.shard.paths }}
+          EXTRA: ${{ matrix.shard.extra }}
+          ARCH: ${{ matrix.arch }}
           MEBET_E2E_HANG_DIR: ${{ runner.temp }}/e2e-hangs  # stacks of a test near its time limit (conftest.py)
           # Every test's verdict for the run's report (conftest.py → e2e-report in ci.yml): this job by the
-          # end of its name, and the build it ran.
+          # end of its name, its group, and the build it ran.
           MEBET_RESULTS: ${{ runner.temp }}/e2e-results
-          MEBET_JOB: ${{ matrix.arch }} ${{ matrix.feature }}
+          MEBET_JOB: ${{ matrix.arch }} ${{ matrix.shard.name }}
+          MEBET_GROUP: ${{ inputs.group }}
           MEBET_BUILD: ${{ env.VARIANT }}
         run: |
-          # -k matches substrings: "inject_apc_queue" also ran inject_apc_queue_all, so every id that
-          # is a prefix of another ran twice, in two jobs. "and not <id>_" keeps the id itself only.
-          $select = "$env:FEATURE and not $($env:FEATURE)_"
-          $extra = @()
-          if ($env:FEATURE -match '^paths-(\w+)-(quick|long)$') {
-            $extra = @('--paths', $Matches[1])
-            $select = if ($Matches[2] -eq 'quick') { $env:PATHS_QUICK } else { $env:PATHS_LONG }
+          $features = @($env:FEATURES -split '\s+' | Where-Object { $_ })
+          if ($env:ARCH -eq 'x86') {
+            $no = @($env:X86_UNSUPPORTED -split '\s+')
+            $features = @($features | Where-Object { $no -notcontains $_ })
           }
-          if ($env:FEATURE -eq 'dev_mode') { $extra = @('--expect-dev-mode') }
+          # -k matches substrings: "inject_apc_queue" also runs inject_apc_queue_all. "and not <id>_"
+          # keeps the id itself only.
+          $select = ($features | ForEach-Object { "($_ and not $($_)_)" }) -join ' or '
+          $extra = @()
+          if ($env:EXTRA) { $extra += @($env:EXTRA -split '\s+' | Where-Object { $_ }) }
+          if ($env:PATHS) {
+            # The awkward-paths scenarios are paths.py's own (conftest.py deselects the rest).
+            $extra += @('--paths', $env:PATHS)
+            $select = 'not dev_mode'
+          } elseif (-not $features) {
+            throw "shard ${{ matrix.shard.name }}: no scenario of it runs on $env:ARCH — take the arch out of the shard"
+          }
           # -n 4: four tests at a time (see the top of this file); the log shows each as it ends.
           # --timeout: a test that hangs fails by itself after 7 minutes (the longest takes ~2), with
           # the stacks of every thread, and the job ends with its log — killed for its time, a job lost
@@ -208,7 +208,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: e2e-results-windows-${{ matrix.arch }}-${{ matrix.feature }}
+          name: e2e-results-windows-${{ matrix.arch }}-${{ matrix.shard.name }}
           path: ${{ runner.temp }}/e2e-results/
           if-no-files-found: ignore
           retention-days: 14
@@ -231,14 +231,14 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: crash-windows-${{ matrix.arch }}-${{ matrix.feature }}
+          name: crash-windows-${{ matrix.arch }}-${{ matrix.shard.name }}
           path: ${{ runner.temp }}/dumps
           if-no-files-found: ignore
       # The tests' own output, kept even when the job's log is not (a job killed for its time).
       - uses: actions/upload-artifact@v7
         if: failure() || cancelled()
         with:
-          name: e2e-log-windows-${{ matrix.arch }}-${{ matrix.feature }}
+          name: e2e-log-windows-${{ matrix.arch }}-${{ matrix.shard.name }}
           path: |
             ${{ runner.temp }}/e2e.log
             ${{ runner.temp }}/e2e-hangs/

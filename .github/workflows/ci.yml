@@ -6,12 +6,13 @@
 #    a compiler cache); Linux one per arch, both variants on it. Every arch x variant uploads its own artifact
 #    bin-<os>-<arch>-<variant>. prod = release (every module on); dev = devtest (VM, WSL and
 #    dev-mode modules off, so it runs on a VM / dev-mode CI runner). Both unsigned here.
-# 2. e2e — after the build of the same OS; one job per arch x feature. Windows in groups of
-#    meaning (e2e-win-*, each a call of e2e-windows.yml), Linux and macOS one matrix each;
-#    each job on that arch's own hardware runs the attack with the guard and without it
-#    (on Windows 4 tests at a time, see e2e-windows.yml).
+# 2. e2e — after the build of the same OS, each job on its arch's own hardware, every scenario
+#    without the guard and with it. Windows in groups of meaning (e2e-win-*, each a call of
+#    e2e-windows.yml), a job per arch x shard (a few scenarios, 4 tests at a time); Linux and macOS
+#    a job per arch with every scenario of the OS, and one with all the awkward-path variants.
 # 3. ci-ok — needs only the e2e jobs and fails if any of them failed, was cancelled
 #    or skipped (an e2e is skipped when its build failed), so a failed build fails it too.
+#    e2e-report — beside it: every verdict of the run on one page of the run's summary.
 #    perf — after ci-ok, a report only (see perf-windows).
 # 4. sign — release tags only (skipped on pull requests).
 name: CI
@@ -306,106 +307,97 @@ jobs:
 
   # ========= 2. e2e — every arch of every OS, after the build of the same OS ==========
   # Windows: one call of e2e-windows.yml per group of meaning, so the run's graph reads as
-  # "what is being proven" (each group a block; inside it one job per arch x scenario). Linux and
-  # macOS: one matrix each, arm64 on ubuntu-24.04-arm / macos-latest, Intel Mac on macos-26-intel.
+  # "what is being proven" (each group a block). Inside a group a job per arch x shard: a shard is a
+  # few of its scenarios, ~4-6 minutes of tests together (times from the run of 2026-12-01) — not a
+  # job per scenario, which spent a third of the Windows runner time getting ready (e2e-windows.yml).
+  # Every Windows scenario of tests/e2e/harness.py is in exactly one shard; the e2e report lists any
+  # that ran nowhere. Linux and macOS: a job per arch with every scenario of the OS, and one with
+  # all the awkward-path variants; arm64 on ubuntu-24.04-arm / macos-latest, Intel Mac on macos-26-intel.
   #
-  # The account runs at most 20 jobs at once (GitHub's free plan): the e2e jobs queue for runners,
-  # and the longest go first — the awkward-paths group (every scenario again, ~10 min a job) is the
-  # first group here, so it is not the one left waiting at the end.
-  e2e-win-paths:
+  # The account runs at most 20 jobs at once (GitHub's free plan): the longest groups go first, so
+  # they are not the ones left waiting at the end.
+  e2e-win-guard:
     needs: build-windows-binaries
-    name: "windows · неудобные пути"
+    name: "windows · атаки на сам страж"
     uses: ./.github/workflows/e2e-windows.yml
     with:
-      archs: '["x64"]'
-      features: >-
-        ["paths-cyrillic-quick", "paths-ukrainian-quick", "paths-latin-quick", "paths-specials-quick",
-         "paths-beyond-quick", "paths-cyrillic-long", "paths-ukrainian-long", "paths-latin-long",
-         "paths-specials-long", "paths-beyond-long"]
-
-  e2e-win-legit:
-    needs: build-windows-binaries
-    name: "windows · игра работает (легит)"
-    uses: ./.github/workflows/e2e-windows.yml
-    with:
-      features: >-
-        ["clean_launch", "thread_churn", "jit_hot", "trusted_native_load", "ffm_benign", "process_hold",
-         "native_load_churn", "unload_window", "resource_read_unsigned", "module_file_unreadable"]
-
-  e2e-win-start:
-    needs: build-windows-binaries
-    name: "windows · атаки на запуск JVM"
-    uses: ./.github/workflows/e2e-windows.yml
-    with:
-      features: >-
-        ["env_hardening_jto", "env_hardening_jdk", "jvm_agents_javaagent", "jvm_agents_agentpath", "dev_mode"]
-
-  e2e-win-modules:
-    needs: build-windows-binaries
-    name: "windows · чужие модули"
-    uses: ./.github/workflows/e2e-windows.yml
-    with:
-      features: >-
-        ["module_trust_load", "jvm_agent_module", "ex_image_map", "overwrite_cached_dll"]
-
-  e2e-win-code:
-    needs: build-windows-binaries
-    name: "windows · чужой код в памяти"
-    uses: ./.github/workflows/e2e-windows.yml
-    with:
-      features: >-
-        ["foreign_exec_alloc", "foreign_exec_protect", "ex_exec_alloc", "stale_unmap_exec", "limited_handle_exec",
-         "image_page_protect", "foreign_exec_moving", "image_patch_outside"]
+      group: атаки на сам страж
+      shards: >-
+        [{"name": "guard", "features": ["close_window_timeout", "tamper_freeze_guard", "tamper_kill_guard", "tamper_unload_guard", "tamper_jam_sweep", "whole_game_held", "whole_game_held_ended", "whole_game_held_new"]}]
 
   e2e-win-outside:
     needs: build-windows-binaries
     name: "windows · внедрение из другой программы"
     uses: ./.github/workflows/e2e-windows.yml
     with:
-      features: >-
-        ["process_dacl_open", "process_dacl_read", "inject_remote_thread", "inject_apc_queue",
-         "inject_apc_queue_all", "inject_apc_special", "inject_apc_special_all", "inject_exec_thread",
-         "inject_thread_hijack", "inject_manual_map", "inject_manual_run", "foreign_handle_hold"]
+      group: внедрение из другой программы
+      shards: >-
+        [{"name": "inject-threads", "features": ["process_dacl_open", "process_dacl_read", "inject_remote_thread", "inject_exec_thread", "inject_thread_hijack", "inject_manual_map", "inject_manual_run"]},
+         {"name": "inject-apc", "features": ["inject_apc_queue", "inject_apc_queue_all", "inject_apc_special", "inject_apc_special_all", "foreign_handle_hold"]}]
 
-  # The OS's own extension points: the library is in the process before any of the game's code, so
-  # only the wrapper's mitigation policy can stop it. HKLM-wide, so administrator only.
-  e2e-win-extension:
+  # Awkward paths (tests/e2e/paths.py): the guard, a copy of the JDK and the client folder in folders
+  # players have, and the scenarios a folder's name can change (paths.SCENARIOS) run from there —
+  # without the guard and through it. A job per variant, x64.
+  e2e-win-paths:
     needs: build-windows-binaries
-    name: "windows · точки расширения ОС"
+    name: "windows · неудобные пути"
     uses: ./.github/workflows/e2e-windows.yml
     with:
-      features: >-
-        ["appcert_dll", "appinit_dll"]
+      group: неудобные пути
+      archs: '["x64"]'
+      shards: >-
+        [{"name": "paths-cyrillic", "paths": "cyrillic", "features": []}, {"name": "paths-ukrainian", "paths": "ukrainian", "features": []},
+         {"name": "paths-latin", "paths": "latin", "features": []}, {"name": "paths-specials", "paths": "specials", "features": []},
+         {"name": "paths-beyond", "paths": "beyond", "features": []}]
 
-  e2e-win-guard:
+  e2e-win-legit:
     needs: build-windows-binaries
-    name: "windows · атаки на сам страж"
+    name: "windows · игра работает (легит)"
     uses: ./.github/workflows/e2e-windows.yml
     with:
-      features: >-
-        ["close_window_timeout", "tamper_freeze_guard", "tamper_kill_guard", "tamper_unload_guard",
-         "tamper_jam_sweep", "whole_game_held", "whole_game_held_ended", "whole_game_held_new"]
+      group: игра работает (легит)
+      shards: >-
+        [{"name": "legit", "features": ["clean_launch", "thread_churn", "jit_hot", "trusted_native_load", "ffm_benign", "process_hold", "native_load_churn", "unload_window", "resource_read_unsigned", "module_file_unreadable"]}]
 
+  # The start of the JVM, and the OS's own extension points: there the library is in the process before
+  # any of the game's code, so only the wrapper's mitigation policy can stop it (HKLM-wide, so
+  # administrator only; those two run alone, conftest.py). dev_mode runs the prod build.
+  e2e-win-start:
+    needs: build-windows-binaries
+    name: "windows · атаки на запуск: JVM и точки расширения ОС"
+    uses: ./.github/workflows/e2e-windows.yml
+    with:
+      group: "атаки на запуск: JVM и точки расширения ОС"
+      shards: >-
+        [{"name": "start", "features": ["env_hardening_jto", "env_hardening_jdk", "jvm_agents_javaagent", "jvm_agents_agentpath", "appcert_dll", "appinit_dll"]},
+         {"name": "dev-mode", "features": ["dev_mode"], "variant": "prod", "extra": "--expect-dev-mode"}]
+
+  e2e-win-code:
+    needs: build-windows-binaries
+    name: "windows · чужие модули и чужой код в памяти"
+    uses: ./.github/workflows/e2e-windows.yml
+    with:
+      group: чужие модули и чужой код в памяти
+      shards: >-
+        [{"name": "code", "features": ["module_trust_load", "jvm_agent_module", "ex_image_map", "overwrite_cached_dll", "foreign_exec_alloc", "foreign_exec_protect", "ex_exec_alloc", "stale_unmap_exec", "limited_handle_exec", "image_page_protect", "foreign_exec_moving", "image_patch_outside"]}]
+
+  # Linux and macOS: a job per arch running every scenario of the OS (-k "not dev_mode": harness.py
+  # deselects the ones not for this OS), and one job running all five awkward-path variants one after
+  # another (paths.SCENARIOS) — a few seconds per scenario here, so a job per scenario was mostly its
+  # own setup.
   e2e-linux:
     needs: build-linux-binaries
-    name: linux ${{ matrix.arch }} ${{ matrix.feature }}
+    name: linux ${{ matrix.arch }} ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.timeout || 15 }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64]
-        feature: [clean_launch, thread_churn, jit_hot, ffm_benign,
-                  env_hardening_jto, env_hardening_jdk, jvm_agents_javaagent, jvm_agents_agentpath, preload_foreign]
         include:
-          - { arch: x64,   runner: ubuntu-24.04,     dir: x86-64-linux }
-          - { arch: arm64, runner: ubuntu-24.04-arm, dir: arm64-linux }
-          # Awkward paths (tests/e2e/paths.py): every scenario of the OS again, one job per variant
-          - { arch: x64, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
-          - { arch: x64, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
-          - { arch: x64, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
-          - { arch: x64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
-          - { arch: x64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
+          - { arch: x64,   name: all,   runner: ubuntu-24.04,     dir: x86-64-linux }
+          - { arch: arm64, name: all,   runner: ubuntu-24.04-arm, dir: arm64-linux }
+          - { arch: x64,   name: paths, runner: ubuntu-24.04,     dir: x86-64-linux,
+              paths: "cyrillic ukrainian latin specials beyond" }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -450,27 +442,41 @@ jobs:
             [ "$i" = 3 ] && exit 1
             sleep 10
           done
-      - name: "attack ${{ matrix.feature }} with the guard and without it"
+      - name: "attack ${{ matrix.name }} with the guard and without it"
         # --timeout, e2e.log and the stacks of a test near its time limit: see e2e-windows.yml.
         env:
           MEBET_E2E_HANG_DIR: ${{ runner.temp }}/e2e-hangs
           MEBET_RESULTS: ${{ runner.temp }}/e2e-results  # verdicts for e2e-report (below)
-          MEBET_JOB: linux ${{ matrix.arch }} ${{ matrix.feature }}
+          MEBET_JOB: linux ${{ matrix.arch }} ${{ matrix.name }}
+          MEBET_GROUP: Linux
         run: |
-          python tools/ci/tee.py "$RUNNER_TEMP/e2e.log" \
-            python -m pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' --timeout 420 \
-            --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
+          run() {
+            python tools/ci/tee.py "$RUNNER_TEMP/e2e.log" \
+              python -m pytest tests/e2e -v -rP --no-header --no-skip -k 'not dev_mode' --timeout 420 \
+              --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" "$@"
+          }
+          status=0
+          if [ -n "${{ matrix.paths }}" ]; then
+            for v in ${{ matrix.paths }}; do
+              echo "::group::paths $v"
+              run --paths "$v" || status=1
+              echo "::endgroup::"
+            done
+          else
+            run || status=1
+          fi
+          exit $status
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: e2e-results-linux-${{ matrix.arch }}-${{ matrix.feature }}
+          name: e2e-results-linux-${{ matrix.arch }}-${{ matrix.name }}
           path: ${{ runner.temp }}/e2e-results/
           if-no-files-found: ignore
           retention-days: 14
       - uses: actions/upload-artifact@v7
         if: failure() || cancelled()
         with:
-          name: e2e-log-linux-${{ matrix.arch }}-${{ matrix.feature }}
+          name: e2e-log-linux-${{ matrix.arch }}-${{ matrix.name }}
           path: |
             ${{ runner.temp }}/e2e.log
             ${{ runner.temp }}/e2e-hangs/
@@ -479,45 +485,37 @@ jobs:
 
   e2e-macos:
     needs: build-macos-binaries
-    name: macos ${{ matrix.arch }} ${{ matrix.feature }}
+    name: macos ${{ matrix.arch }} ${{ matrix.name }}
     # arm64 on the project's own Macs (self-hosted runners, label self-hosted-macos-arm64): GitHub is
     # short of arm64 Macs — its jobs waited 8 minutes on average for one, some never got one. x64 needs
     # an Intel Mac, and ours are arm64: GitHub's (matrix.runner). A pull request from a fork never runs on
     # a machine of ours — the repository is public: GitHub's Macs for it.
     runs-on: ${{ matrix.arch == 'arm64' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'self-hosted-macos-arm64' || matrix.runner }}
-    timeout-minutes: ${{ matrix.timeout || 15 }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64]
-        feature: [clean_launch, thread_churn, jit_hot, ffm_benign,
-                  env_hardening_jto, env_hardening_jdk, jvm_agents_javaagent, jvm_agents_agentpath]
         include:
-          - { arch: x64,   runner: macos-26-intel, dir: x86-64-macosx }
-          - { arch: arm64, runner: macos-latest,   dir: arm64-macosx }
-          # The release build — what players get — on the start scenarios (no dev-mode modules off).
-          - { arch: x64,   feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-26-intel, dir: x86-64-macosx }
-          - { arch: arm64, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-latest, dir: arm64-macosx }
-          # Awkward paths (tests/e2e/paths.py), arm64 only.
-          - { arch: arm64, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: x64,   name: all,   runner: macos-26-intel, dir: x86-64-macosx }
+          - { arch: arm64, name: all,   runner: macos-latest,   dir: arm64-macosx }
+          - { arch: arm64, name: paths, runner: macos-latest,   dir: arm64-macosx,
+              paths: "cyrillic ukrainian latin specials beyond" }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "25"
-      # The download up to three times, 3 minutes each: on a runner of ours (a Mac at home) GitHub's
-      # artifact service dropped the connection (ECONNRESET, ETIMEDOUT) and failed the job before a test.
+      # Both builds of the arch (guard/bin-macos-<arch>-dev and -prod): the "all" job also runs the
+      # release build on the start scenarios. The download up to three times, 3 minutes each: on a
+      # runner of ours (a Mac at home) GitHub's artifact service dropped the connection (ECONNRESET,
+      # ETIMEDOUT) and failed the job before a test.
       - uses: actions/download-artifact@v8
         id: get_guard_1
         continue-on-error: true
         timeout-minutes: 3
         with:
-          name: bin-macos-${{ matrix.arch }}-${{ matrix.variant || 'dev' }}
+          pattern: bin-macos-${{ matrix.arch }}-*
           path: guard
       - uses: actions/download-artifact@v8
         id: get_guard_2
@@ -525,17 +523,17 @@ jobs:
         continue-on-error: true
         timeout-minutes: 3
         with:
-          name: bin-macos-${{ matrix.arch }}-${{ matrix.variant || 'dev' }}
+          pattern: bin-macos-${{ matrix.arch }}-*
           path: guard
       - uses: actions/download-artifact@v8
         if: steps.get_guard_1.outcome == 'failure' && steps.get_guard_2.outcome == 'failure'
         timeout-minutes: 3
         with:
-          name: bin-macos-${{ matrix.arch }}-${{ matrix.variant || 'dev' }}
+          pattern: bin-macos-${{ matrix.arch }}-*
           path: guard
       - name: prepare
         run: |
-          chmod +x guard/${{ matrix.dir }}/MebetGuard
+          chmod +x guard/bin-macos-${{ matrix.arch }}-*/${{ matrix.dir }}/MebetGuard
           # A venv of this runner's own: several runners on one of our Macs shared /tmp/venv.
           python3 -m venv "$RUNNER_TEMP/venv"
           # up to three tries, a minute for each answer: pypi.org timed out on a runner of ours (15 s by default)
@@ -544,28 +542,45 @@ jobs:
             [ "$i" = 3 ] && exit 1
             sleep 10
           done
-      - name: "attack ${{ matrix.feature }} with the guard and without it"
+      - name: "attack ${{ matrix.name }} with the guard and without it"
         # --timeout, e2e.log and the stacks of a test near its time limit: see e2e-windows.yml.
         env:
           MEBET_E2E_HANG_DIR: ${{ runner.temp }}/e2e-hangs
           MEBET_RESULTS: ${{ runner.temp }}/e2e-results  # verdicts for e2e-report (below)
-          MEBET_JOB: macos ${{ matrix.arch }} ${{ matrix.feature }}
-          MEBET_BUILD: ${{ matrix.variant || 'dev' }}
+          MEBET_JOB: macos ${{ matrix.arch }} ${{ matrix.name }}
+          MEBET_GROUP: macOS
         run: |
-          "$RUNNER_TEMP/venv/bin/python" tools/ci/tee.py "$RUNNER_TEMP/e2e.log" \
-            "$RUNNER_TEMP/venv/bin/pytest" tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' --timeout 420 \
-            --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
+          run() {
+            "$RUNNER_TEMP/venv/bin/python" tools/ci/tee.py "$RUNNER_TEMP/e2e.log" \
+              "$RUNNER_TEMP/venv/bin/pytest" tests/e2e -v -rP --no-header --no-skip --timeout 420 --java "$JAVA_HOME" "$@"
+          }
+          guard() { echo "$PWD/guard/bin-macos-${{ matrix.arch }}-$1/${{ matrix.dir }}/MebetGuard"; }
+          status=0
+          if [ -n "${{ matrix.paths }}" ]; then
+            for v in ${{ matrix.paths }}; do
+              echo "::group::paths $v"
+              run -k 'not dev_mode' --guard "$(guard dev)" --paths "$v" || status=1
+              echo "::endgroup::"
+            done
+          else
+            run -k 'not dev_mode' --guard "$(guard dev)" || status=1
+            # The release build — what players get — on the start scenarios (no dev-mode modules off).
+            echo "::group::prod build"
+            MEBET_BUILD=prod run -k 'clean_launch or env_hardening or jvm_agents' --guard "$(guard prod)" || status=1
+            echo "::endgroup::"
+          fi
+          exit $status
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: e2e-results-macos-${{ matrix.arch }}-${{ matrix.feature }}
+          name: e2e-results-macos-${{ matrix.arch }}-${{ matrix.name }}
           path: ${{ runner.temp }}/e2e-results/
           if-no-files-found: ignore
           retention-days: 14
       - uses: actions/upload-artifact@v7
         if: failure() || cancelled()
         with:
-          name: e2e-log-macos-${{ matrix.arch }}-${{ matrix.feature }}
+          name: e2e-log-macos-${{ matrix.arch }}-${{ matrix.name }}
           path: |
             ${{ runner.temp }}/e2e.log
             ${{ runner.temp }}/e2e-hangs/
@@ -741,7 +756,7 @@ jobs:
   e2e-report:
     name: e2e-report
     if: always()
-    needs: [e2e-win-legit, e2e-win-start, e2e-win-modules, e2e-win-code, e2e-win-outside, e2e-win-extension,
+    needs: [e2e-win-legit, e2e-win-start, e2e-win-code, e2e-win-outside,
             e2e-win-guard, e2e-win-paths, e2e-linux, e2e-macos]
     runs-on: ubuntu-24.04
     permissions:
@@ -751,7 +766,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          sparse-checkout: tools/ci
+          sparse-checkout: |
+            tools/ci
+            tests/e2e
       - uses: actions/download-artifact@v8
         continue-on-error: true  # no artifact at all (every build failed): the page says so
         with:
@@ -777,7 +794,8 @@ jobs:
       - name: one page of every e2e verdict
         run: |
           mkdir -p results
-          python3 tools/ci/e2e_report.py results --jobs jobs.jsonl --full e2e-report.md \
+          # --harness: every scenario of tests/e2e/harness.py and its OSes — the page lists any without a verdict.
+          python3 tools/ci/e2e_report.py results --jobs jobs.jsonl --harness tests/e2e --full e2e-report.md \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
       - uses: actions/upload-artifact@v7
         if: always()
@@ -790,7 +808,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [e2e-win-legit, e2e-win-start, e2e-win-modules, e2e-win-code, e2e-win-outside, e2e-win-extension,
+    needs: [e2e-win-legit, e2e-win-start, e2e-win-code, e2e-win-outside,
             e2e-win-guard, e2e-win-paths, e2e-linux, e2e-macos]
     runs-on: ubuntu-24.04
     permissions:
