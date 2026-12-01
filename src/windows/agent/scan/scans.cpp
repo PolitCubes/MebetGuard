@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <thread>
@@ -595,17 +596,25 @@ void sweep_memory(SweepMode mode) {
                     return gone;
                 };
                 bool stays = still_there(settled);
+                // Test builds: why the long wait was or was not given, printed with a close (below).
+                char why[160] = "no long wait asked";
+                bool changed = false;
                 if (stays && mapped != INVALID_HANDLE_VALUE && unmap_due_left) {
                     // The loader has unloaded this very file from here and not yet unmapped it: the long
                     // wait (kUnmapDueMaxMs), on proof read now, after the settle window — the file mapped
                     // here and the one opened when the image was found are the one the loader named, and
                     // the image's code is the file's own.
                     trust::FileIdentity id{}, opened{};
-                    const bool due = mapped_file_id(alloc, id) && trust::identity_of(mapped, opened) &&
-                                     same_file(id, opened) && image_code_untouched(alloc) &&
-                                     modules::claim_unmap_due(alloc, kUnloadedForgetMs, id);
+                    const bool id_read = mapped_file_id(alloc, id);
+                    const bool opened_read = id_read && trust::identity_of(mapped, opened);
+                    const bool same = opened_read && same_file(id, opened);
+                    const bool untouched = same && image_code_untouched(alloc);
+                    const bool due = untouched && modules::claim_unmap_due(alloc, kUnloadedForgetMs, id);
+                    if (config::kTestBuild)
+                        std::snprintf(why, sizeof(why), "id %d opened %d same %d untouched %d claimed %d budget %llu ms",
+                                      id_read, opened_read, same, untouched, due,
+                                      static_cast<unsigned long long>(unmap_due_left));
                     if (due) {
-                        bool changed = false;
                         const std::uint64_t from = GetTickCount64();
                         stays = still_there_for(static_cast<DWORD>(std::min<std::uint64_t>(kUnmapDueMaxMs, unmap_due_left)),
                                                 [&] {
@@ -641,6 +650,14 @@ void sweep_memory(SweepMode mode) {
                 }
                 if (mapped != INVALID_HANDLE_VALUE) CloseHandle(mapped);
                 if (forgiven) continue;
+                if (config::kTestBuild) {  // test builds: why this image was not let go, so a failed e2e run says why
+                    if (!mapped || mapped == INVALID_HANDLE_VALUE) std::snprintf(why, sizeof(why), "its file not proven");
+                    else if (!unmap_due_left && std::strcmp(why, "no long wait asked") == 0)
+                        std::snprintf(why, sizeof(why), "the sweep's long-wait budget is spent");
+                    std::fprintf(stderr, "[Mebet] hidden image %s: stays %d gone %d changed %d; %s\n",
+                                 to_utf8(found).c_str(), stays, gone, changed, why);
+                    std::fflush(stderr);
+                }
             }
             close_hidden_image(alloc, found);
             continue;
