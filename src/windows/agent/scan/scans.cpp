@@ -639,21 +639,36 @@ void sweep_memory(SweepMode mode) {
                     if (due && !unmap_due_left) {
                         deferred = true;  // the sweep's budget is spent: left to the next sweep (kUnmapDueBudgetMs)
                     } else if (due) {
+                        const char* what = "";
                         const std::uint64_t from = GetTickCount64();
                         stays = still_there_for(static_cast<DWORD>(std::min<std::uint64_t>(kUnmapDueMaxMs, unmap_due_left)),
                                                 [&] {
                                                     if (settled()) return true;
                                                     trust::FileIdentity now{};
-                                                    if (mapped_file_id(alloc, now) && same_file(now, id) &&
-                                                        code_state(alloc) == code)
+                                                    const bool read = mapped_file_id(alloc, now);
+                                                    const bool kept = read && same_file(now, id);
+                                                    if (kept && code_state(alloc) == code)
                                                         return false;  // still the original, as it was: wait on
                                                     if ((gone = image_gone(alloc))) return true;  // unmapped meanwhile
-                                                    changed = true;  // another file, or code written: judged now
+                                                    what = !read ? "file unreadable" : !kept ? "another file" : "code changed";
+                                                    changed = true;  // not the original any more: no more of this wait
                                                     return true;
                                                 });
                         const std::uint64_t spent = GetTickCount64() - from;
                         unmap_due_left = spent >= unmap_due_left ? 0 : unmap_due_left - spent;
-                        if (changed) stays = true;  // as without the wait: an unrecorded, unlisted image
+                        // Not the original any more: what is at the base now is judged as any find is — the
+                        // settle window, a hooked call still recording it. The loader unmapping the library and
+                        // another one (the game's churn) mapped at the same base at once is honest, and its map
+                        // hook records it a moment later; a cheat's image put there past the hooks is not, and
+                        // stays unrecorded.
+                        if (changed) {
+                            gone = false;
+                            stays = still_there(settled);
+                            if (config::kTestBuild) {
+                                const std::size_t n = std::strlen(why);
+                                std::snprintf(why + n, sizeof(why) - n, "; wait ended: %s", what);
+                            }
+                        }
                     } else if ((gone = image_gone(alloc))) {
                         stays = false;  // unmapped while the proof was being read: the original, gone
                     }
