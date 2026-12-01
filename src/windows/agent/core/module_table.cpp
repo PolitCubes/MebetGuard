@@ -249,7 +249,7 @@ void note_unmapped(std::uintptr_t base) {
     ReleaseSRWLockExclusive(&n.lock);
 }
 
-bool claim_unmap_due(std::uintptr_t base, std::uint64_t max_age_ms, const trust::FileIdentity& now) {
+bool claim_unmap_due(std::uintptr_t base, std::uint64_t max_age_ms, const trust::FileIdentity& now, bool take) {
     // Only the newest unload from the base counts, and only with a file id of its own: the name-based
     // fallback above is no proof on a volume whose ids are slots (FAT: a file deleted and another made
     // under the same name takes the same id), and a long wait is granted on proof alone.
@@ -263,7 +263,7 @@ bool claim_unmap_due(std::uintptr_t base, std::uint64_t max_age_ms, const trust:
             newest = &u;
     if (newest && newest->trusted && newest->id_known && !newest->unmapped && !newest->claimed &&
         same_id(now, newest->id)) {
-        newest->claimed = true;
+        if (take) newest->claimed = true;
         granted = true;
     }
     ReleaseSRWLockExclusive(&n.lock);
