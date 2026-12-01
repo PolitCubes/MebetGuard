@@ -359,12 +359,10 @@ jobs:
   # ======= perf — what the guard costs: a report in the run summary, not part of ci-ok =======
   # tests/perf/bench.py: every workload gets 3 s of warm-up and at least 10 s measured, without
   # the guard and through it, the two alternating, 3 reps; the table shows the overhead in %.
-  # After ci-ok: ~20 min a job, so started beside the e2e jobs they took 7 of the 20 runners the
-  # whole time and held the e2e back. Run whatever ci-ok says (the table is useful either way), as
-  # long as their OS's build is there; not on a cancelled run.
+  # One straight line: build -> e2e -> ci-ok -> perf. Only after a green ci-ok: ~20 min a job, and
+  # started beside the e2e jobs they took 7 of the 20 runners the whole time and held the e2e back.
   perf-windows:
-    needs: [build-windows-binaries, ci-ok]
-    if: ${{ !cancelled() && needs.build-windows-binaries.result == 'success' }}
+    needs: ci-ok
     name: perf windows ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -398,8 +396,7 @@ jobs:
           path: perf.json
 
   perf-linux:
-    needs: [build-linux-binaries, ci-ok]
-    if: ${{ !cancelled() && needs.build-linux-binaries.result == 'success' }}
+    needs: ci-ok
     name: perf linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -429,8 +426,7 @@ jobs:
           path: perf.json
 
   perf-macos:
-    needs: [build-macos-binaries, ci-ok]
-    if: ${{ !cancelled() && needs.build-macos-binaries.result == 'success' }}
+    needs: ci-ok
     name: perf macos ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45

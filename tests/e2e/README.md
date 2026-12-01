@@ -82,7 +82,7 @@ python tests/e2e/run.py --guard <MebetGuard> --java <JAVA_HOME> [--only id,id]
             (пропущена = упала её сборка) — его требует правило ветки master. Каждое задание сборки
             и e2e он спрашивает у API по отдельности: отмену внутри матрицы (GitHub так и не дал
             раннер) needs.*.result не видит
-   perf     после ci-ok, в ci-ok не входит (tests/perf/README.md)
+   perf     только после зелёного ci-ok: сборка → e2e → ci-ok → perf (tests/perf/README.md)
 4. sign     только на тегах v* (на pull request всегда skipped)
 ```
 
