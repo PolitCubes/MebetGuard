@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 PolitCubes
 #
-# 1. Build — two machines per OS (build-windows-binaries / build-linux-binaries /
-#    build-macos-binaries): Windows and macOS one per variant, every arch on it (cross-compiled);
-#    Linux one per arch, both variants on it. Every arch x variant uploads its own artifact
+# 1. Build — build-windows-binaries / build-linux-binaries / build-macos-binaries: one machine for
+#    Windows and one for macOS, every arch and both variants on it (cross-compiled; Windows through
+#    a compiler cache); Linux one per arch, both variants on it. Every arch x variant uploads its own artifact
 #    bin-<os>-<arch>-<variant>. prod = release (every module on); dev = devtest (VM, WSL and
 #    dev-mode modules off, so it runs on a VM / dev-mode CI runner). Both unsigned here.
 # 2. e2e — after the build of the same OS; one job per arch x feature. Windows in groups of
@@ -35,23 +35,18 @@ permissions:
 
 jobs:
   # =================================== 1. build ===================================
-  # Two machines per OS. Windows and macOS: one per variant (prod / dev), each building every arch —
-  # MSVC and Apple clang both cross-compile, so all arches build on one runner. Linux: one per arch
-  # (x64 / arm64), each building both variants — the build is checked by starting it inside the
-  # manylinux container, which only runs on its own arch. It was one job per arch x variant (14):
-  # every one of them waited for a runner of its own, and a macOS one GitHub never gave a runner
-  # (capacity) failed the whole run after 18 minutes in the queue. Each arch x variant still uploads
-  # its own artifact, bin-<os>-<arch>-<variant>, with the same layout as before.
+  # One machine for Windows and one for macOS, each building every arch and both variants (prod /
+  # dev) — MSVC and Apple clang cross-compile, so all arches build on one runner; on Windows the six
+  # builds run at once, through Ninja and a compiler cache (sccache, kept in the GitHub cache between
+  # runs). Linux: one per arch (x64 / arm64), each building both variants — the build is checked by
+  # starting it inside the manylinux container, which only runs on its own arch. It was one job per
+  # arch x variant (14): every one of them waited for a runner of its own, and a macOS one GitHub never
+  # gave a runner (capacity) failed the whole run after 18 minutes in the queue. Each arch x variant
+  # still uploads its own artifact, bin-<os>-<arch>-<variant>, with the same layout as before.
   build-windows-binaries:
-    name: windows ${{ matrix.variant }}
+    name: windows
     runs-on: windows-2022
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { variant: prod, kind: release }
-          - { variant: dev,  kind: devtest }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -76,49 +71,90 @@ jobs:
           distribution: liberica
           java-version: "17"
           architecture: arm64
-      # The three arches at once, each its own process, build folder and output (stage/<arch>): a
-      # configure and a link are single-threaded, so one build's leaves cores for another's compile.
-      # Each one's log is shown in a group of its own when all three have finished.
-      - name: build x64, x86, arm64
+      # The compiler cache: an object compiled before (by a run whose cache this branch can read: its
+      # own, its base's, master's) is not compiled again — sccache keeps each one in the GitHub cache
+      # (SCCACHE_GHA_ENABLED below). The official action, a pinned sccache: another one fetched the
+      # binary with no retry and failed the build on one bad download.
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: "v0.19.0"
+      # Six builds at once (tools/ci/build-win-all.ps1), each its own process, build folder and output
+      # (stage/<kind>/<arch>); each one's log in a group of its own when all have finished.
+      - name: build x64, x86, arm64 — prod and dev
         shell: pwsh
         env:
-          # GlitchTip DSNs from the repository secrets, prod (release) builds only: dev builds are
-          # never shipped and report nothing. Empty on fork PRs (no secrets): the build then has no
-          # DSN and both channels stay silent. docs/reports.md «Откуда берутся DSN».
-          MEBET_ERRORS_DSN: ${{ matrix.kind == 'release' && secrets.GLITCHTIP_ERRORS_DSN || '' }}
-          MEBET_REPORTS_DSN: ${{ matrix.kind == 'release' && secrets.GLITCHTIP_REPORTS_DSN || '' }}
-          MSBUILDDISABLENODEREUSE: "1"  # three builds at once: none waits on another's MSBuild nodes
-        run: ./tools/ci/build-win-all.ps1 -Kind ${{ matrix.kind }}
-      - name: wrapper imports only kernel32
+          # GlitchTip DSNs from the repository secrets; build-win.ps1 keeps them for the prod (release)
+          # builds only: dev builds are never shipped and report nothing. Empty on fork PRs (no
+          # secrets): the build then has no DSN and both channels stay silent. docs/reports.md
+          # «Откуда берутся DSN».
+          MEBET_ERRORS_DSN: ${{ secrets.GLITCHTIP_ERRORS_DSN }}
+          MEBET_REPORTS_DSN: ${{ secrets.GLITCHTIP_REPORTS_DSN }}
+          SCCACHE_GHA_ENABLED: "true"
+        run: ./tools/ci/build-win-all.ps1 -Kind release,devtest -Ninja -Launcher sccache
+      # Hits and misses of the compiler cache in this run.
+      - name: compiler cache stats
+        if: always()
         shell: pwsh
         run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $stats = sccache --show-stats | Out-String
+          Write-Host $stats
+          if ($env:GITHUB_STEP_SUMMARY) {
+            $fence = '```'
+            "<details><summary><b>sccache — Windows</b></summary>`n`n$fence`n$stats$fence`n</details>`n" |
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          }
+      # Every file is its own arch's (the arch comes from the compiler's environment now, not from -A),
+      # and the wrapper imports nothing but kernel32 (ntdll).
+      - name: every file is its arch's; the wrapper imports only kernel32
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           $dumpbin = Get-ChildItem -Recurse -Filter dumpbin.exe "$vs\VC\Tools\MSVC" | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
-          foreach ($dir in 'x86-64-mustdie', 'x86-mustdie', 'arm64-mustdie') {
-            $deps = & $dumpbin.FullName /dependents build\$dir-${{ matrix.kind }}\src\windows\Release\MebetGuard.exe | Out-String
-            $static = ($deps -split 'Image has the following delay load dependencies:')[0]
-            $names = [regex]::Matches($static, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value.ToLower() }
-            $bad = $names | Where-Object { $_ -notin @('kernel32.dll', 'ntdll.dll') }
-            if ($bad) { throw "$dir wrapper imports more than kernel32: $($bad -join ', ')" }
-            Write-Host "$dir wrapper imports: $($names -join ', ')"
+          $want = @{ x64 = 'x64'; x86 = 'x86'; arm64 = 'ARM64' }
+          $dirs = @{ x64 = 'x86-64-mustdie'; x86 = 'x86-mustdie'; arm64 = 'arm64-mustdie' }
+          foreach ($kind in 'release', 'devtest') {
+            foreach ($arch in 'x64', 'x86', 'arm64') {
+              $d = "stage\$kind\$arch\$($dirs[$arch])"
+              foreach ($f in 'MebetGuard.exe', 'MebetGuard.dll') {
+                $h = & $dumpbin.FullName /headers "$d\$f" | Out-String
+                if ($h -notmatch "machine \($($want[$arch])\)") { throw "$d\$f is not $($want[$arch])" }
+              }
+              $deps = & $dumpbin.FullName /dependents "$d\MebetGuard.exe" | Out-String
+              $static = ($deps -split 'Image has the following delay load dependencies:')[0]
+              $names = [regex]::Matches($static, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value.ToLower() }
+              $bad = $names | Where-Object { $_ -notin @('kernel32.dll', 'ntdll.dll') }
+              if ($bad) { throw "$d wrapper imports more than kernel32: $($bad -join ', ')" }
+              Write-Host "$kind $arch`: $($want[$arch]), wrapper imports $($names -join ', ')"
+            }
           }
       - uses: actions/upload-artifact@v7
         with:
-          name: bin-windows-x64-${{ matrix.variant }}
-          path: stage/x64/
+          name: bin-windows-x64-prod
+          path: stage/release/x64/
       - uses: actions/upload-artifact@v7
         with:
-          name: bin-windows-x86-${{ matrix.variant }}
-          path: stage/x86/
+          name: bin-windows-x86-prod
+          path: stage/release/x86/
       - uses: actions/upload-artifact@v7
         with:
-          name: bin-windows-arm64-${{ matrix.variant }}
-          path: stage/arm64/
+          name: bin-windows-arm64-prod
+          path: stage/release/arm64/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-windows-x64-dev
+          path: stage/devtest/x64/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-windows-x86-dev
+          path: stage/devtest/x86/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-windows-arm64-dev
+          path: stage/devtest/arm64/
       # The unsigned native the Windows e2e jobs load as "a cheat's library" (marker only): the same
       # file for every e2e job of the arch, so it is built here once, not in each of them. Not part of
       # the build's artifact — a test file, never shipped.
       - name: e2e fixtures (unsigned native, marker only)
-        if: matrix.variant == 'dev'
         shell: pwsh
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
@@ -129,17 +165,14 @@ jobs:
             if (-not (Test-Path "$out\mebet_fake_cheat.dll")) { throw "fixture $($a.arch) not built" }
           }
       - uses: actions/upload-artifact@v7
-        if: matrix.variant == 'dev'
         with:
           name: e2e-fixture-windows-x64
           path: e2e-fixture/x64/mebet_fake_cheat.dll
       - uses: actions/upload-artifact@v7
-        if: matrix.variant == 'dev'
         with:
           name: e2e-fixture-windows-x86
           path: e2e-fixture/x86/mebet_fake_cheat.dll
       - uses: actions/upload-artifact@v7
-        if: matrix.variant == 'dev'
         with:
           name: e2e-fixture-windows-arm64
           path: e2e-fixture/arm64/mebet_fake_cheat.dll
@@ -159,9 +192,15 @@ jobs:
           - { arch: x64,   runner: ubuntu-24.04,     machine: x86_64,  dir: x86-64-linux }
           - { arch: arm64, runner: ubuntu-24.04-arm, machine: aarch64, dir: arm64-linux }
     steps:
+      # Java 17 for the JNI headers and the start check below: a JDK from setup-java, not dnf — the
+      # package mirrors behind dnf took anywhere from 40 s to 400 s for the same install.
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
       - name: tools
         run: |
-          dnf install -y java-17-openjdk-devel git
+          command -v git >/dev/null || dnf install -y git
           /opt/python/cp312-cp312/bin/python -m pip install --no-cache-dir cmake==3.31.6
           echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v7
@@ -208,15 +247,12 @@ jobs:
           path: dist/devtest/
 
   build-macos-binaries:
-    name: macos ${{ matrix.variant }}
-    runs-on: macos-15
+    name: macos
+    # An Intel Mac: GitHub is short of arm64 Macs (its own notice: "longer queue times" for macOS arm64)
+    # — the build waited there for a runner for many minutes and held up every macOS test. Building
+    # needs no arm64 hardware: clang builds arm64 on Intel just as well; the arm64 e2e runs on arm64.
+    runs-on: macos-26-intel
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { variant: prod, kind: release }
-          - { variant: dev,  kind: devtest }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -225,32 +261,48 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      # Both arches on the arm64 runner (clang -arch), each into stage/<arch>.
-      - name: build arm64
+      # Both arches on this one runner (clang -arch), both variants, each into stage/<kind>/<arch>.
+      - name: build arm64 prod
         env:  # GlitchTip DSNs, prod builds only (see the Windows build)
-          MEBET_ERRORS_DSN: ${{ matrix.kind == 'release' && secrets.GLITCHTIP_ERRORS_DSN || '' }}
-          MEBET_REPORTS_DSN: ${{ matrix.kind == 'release' && secrets.GLITCHTIP_REPORTS_DSN || '' }}
-          MEBET_DIST: stage/arm64
-        run: bash tools/ci/build-posix.sh ${{ matrix.kind }} arm64-macosx -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
-      - name: build x64
+          MEBET_ERRORS_DSN: ${{ secrets.GLITCHTIP_ERRORS_DSN }}
+          MEBET_REPORTS_DSN: ${{ secrets.GLITCHTIP_REPORTS_DSN }}
+          MEBET_DIST: stage/release/arm64
+        run: bash tools/ci/build-posix.sh release arm64-macosx -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+      - name: build x64 prod
+        env:  # GlitchTip DSNs, prod builds only (see the Windows build)
+          MEBET_ERRORS_DSN: ${{ secrets.GLITCHTIP_ERRORS_DSN }}
+          MEBET_REPORTS_DSN: ${{ secrets.GLITCHTIP_REPORTS_DSN }}
+          MEBET_DIST: stage/release/x64
+        run: bash tools/ci/build-posix.sh release x86-64-macosx -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+      - name: build arm64 dev
         env:
-          MEBET_ERRORS_DSN: ${{ matrix.kind == 'release' && secrets.GLITCHTIP_ERRORS_DSN || '' }}
-          MEBET_REPORTS_DSN: ${{ matrix.kind == 'release' && secrets.GLITCHTIP_REPORTS_DSN || '' }}
-          MEBET_DIST: stage/x64
-        run: bash tools/ci/build-posix.sh ${{ matrix.kind }} x86-64-macosx -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          MEBET_DIST: stage/devtest/arm64
+        run: bash tools/ci/build-posix.sh devtest arm64-macosx -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+      - name: build x64 dev
+        env:
+          MEBET_DIST: stage/devtest/x64
+        run: bash tools/ci/build-posix.sh devtest x86-64-macosx -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
       - uses: actions/upload-artifact@v7
         with:
-          name: bin-macos-arm64-${{ matrix.variant }}
-          path: stage/arm64/
+          name: bin-macos-arm64-prod
+          path: stage/release/arm64/
       - uses: actions/upload-artifact@v7
         with:
-          name: bin-macos-x64-${{ matrix.variant }}
-          path: stage/x64/
+          name: bin-macos-x64-prod
+          path: stage/release/x64/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-macos-arm64-dev
+          path: stage/devtest/arm64/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-macos-x64-dev
+          path: stage/devtest/x64/
 
   # ========= 2. e2e — every arch of every OS, after the build of the same OS ==========
   # Windows: one call of e2e-windows.yml per group of meaning, so the run's graph reads as
   # "what is being proven" (each group a block; inside it one job per arch x scenario). Linux and
-  # macOS: one matrix each, arm64 on ubuntu-24.04-arm / macos-15, Intel Mac on macos-15-intel.
+  # macOS: one matrix each, arm64 on ubuntu-24.04-arm / macos-latest, Intel Mac on macos-26-intel.
   #
   # The account runs at most 20 jobs at once (GitHub's free plan): the e2e jobs queue for runners,
   # and the longest go first — the awkward-paths group (every scenario again, ~10 min a job) is the
@@ -377,7 +429,11 @@ jobs:
   e2e-macos:
     needs: build-macos-binaries
     name: macos ${{ matrix.arch }} ${{ matrix.feature }}
-    runs-on: ${{ matrix.runner }}
+    # arm64 on the project's own Macs (self-hosted runners, label self-hosted-macos-arm64): GitHub is
+    # short of arm64 Macs — its jobs waited 8 minutes on average for one, some never got one. x64 needs
+    # an Intel Mac, and ours are arm64: GitHub's (matrix.runner). A pull request from a fork never runs on
+    # a machine of ours — the repository is public: GitHub's Macs for it.
+    runs-on: ${{ matrix.arch == 'arm64' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'self-hosted-macos-arm64' || matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 15 }}
     strategy:
       fail-fast: false
@@ -386,17 +442,17 @@ jobs:
         feature: [clean_launch, thread_churn, jit_hot, ffm_benign,
                   env_hardening_jto, env_hardening_jdk, jvm_agents_javaagent, jvm_agents_agentpath]
         include:
-          - { arch: x64,   runner: macos-15-intel, dir: x86-64-macosx }
-          - { arch: arm64, runner: macos-15,       dir: arm64-macosx }
-          # The release build — what players get — on the start scenarios (no VM check on macOS).
-          - { arch: x64,   feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-15-intel, dir: x86-64-macosx }
-          - { arch: arm64, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-15, dir: arm64-macosx }
-          # Awkward paths (tests/e2e/paths.py): every scenario of the OS again, one job per variant
-          - { arch: arm64, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
-          - { arch: arm64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
+          - { arch: x64,   runner: macos-26-intel, dir: x86-64-macosx }
+          - { arch: arm64, runner: macos-latest,   dir: arm64-macosx }
+          # The release build — what players get — on the start scenarios (no dev-mode modules off).
+          - { arch: x64,   feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-26-intel, dir: x86-64-macosx }
+          - { arch: arm64, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-latest, dir: arm64-macosx }
+          # Awkward paths (tests/e2e/paths.py), arm64 only.
+          - { arch: arm64, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -410,10 +466,11 @@ jobs:
       - name: prepare
         run: |
           chmod +x guard/${{ matrix.dir }}/MebetGuard
-          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q --disable-pip-version-check -r tests/e2e/requirements.txt
+          # A venv of this runner's own: several runners on one of our Macs shared /tmp/venv.
+          python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install -q --disable-pip-version-check -r tests/e2e/requirements.txt
       - name: "attack ${{ matrix.feature }} with the guard and without it"
         run: |
-          /tmp/venv/bin/pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
+          "$RUNNER_TEMP/venv/bin/pytest" tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
             --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
 
   # ======= perf — what the guard costs inside the game: a table in the run summary ==========
@@ -490,14 +547,15 @@ jobs:
   perf-macos:
     needs: ci-ok
     name: perf macos ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
+    # arm64 on our own Macs, x64 on GitHub's Intel Mac (see e2e-macos).
+    runs-on: ${{ matrix.arch == 'arm64' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'self-hosted-macos-arm64' || matrix.runner }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { arch: x64,   runner: macos-15-intel, dir: x86-64-macosx }
-          - { arch: arm64, runner: macos-15,       dir: arm64-macosx }
+          - { arch: x64,   runner: macos-26-intel, dir: x86-64-macosx }
+          - { arch: arm64, runner: macos-latest,   dir: arm64-macosx }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
