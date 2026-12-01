@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 PolitCubes
+import contextlib
+import ctypes
+import os
 from pathlib import Path
 
 import pytest
@@ -45,20 +48,42 @@ def pytest_collection_modifyitems(config, items):
         items[:] = [i for i in items if i not in drop]
 
 
+def _base_work(config):
+    """--work, or tests/e2e/_work: the run's own folder, shared by all of its test processes."""
+    work = config.getoption("--work")
+    return Path(work).resolve() if work else harness.HERE / "_work"
+
+
+def _worker():
+    """The pytest-xdist worker this process is (gw0, gw1, ...), or None in a plain run."""
+    return os.environ.get("PYTEST_XDIST_WORKER")
+
+
 @pytest.fixture(scope="session")
 def ctx(request):
     guard = request.config.getoption("--guard")
     java = request.config.getoption("--java")
     if not guard or not java:
         pytest.fail("нужны --guard <MebetGuard> и --java <JAVA_HOME>")
-    work, native = request.config.getoption("--work"), request.config.getoption("--untrusted-native")
+    native = request.config.getoption("--untrusted-native")
+    # Under pytest -n every worker has a work folder of its own (<work>/gw0, ...): its own fixtures,
+    # its own action files and, with --paths, its own copies of the guard and the JDK — the tests
+    # beside it never touch what it runs with. A plain run works in <work> itself, as before.
+    work = _base_work(request.config)
+    if _worker():
+        work = work / _worker()
+    # Made before anything resolves it: Windows resolves a folder that is not there yet to a \\?\ path
+    # when its parent appears meanwhile (another worker making _work), and plain java takes such a -cp
+    # or -javaagent for nothing (ClassNotFoundException: MebetTarget, "appending to system class path
+    # failed").
+    work.mkdir(parents=True, exist_ok=True)
+    work = work.resolve()
     layout = None
     variant = request.config.getoption("--paths")
     if variant:
         if not Path(guard).exists() or not Path(java).exists():
             pytest.fail("нет стража или java: %s, %s" % (guard, java))
-        root = Path(work).resolve() / "paths" if work else harness.HERE / "_work" / "paths"
-        layout = paths.relocate(variant, harness.host_os(), guard, java, root, native)
+        layout = paths.relocate(variant, harness.host_os(), guard, java, work / "paths", native)
         print("\n--paths %s:\n%s" % (variant, layout.describe()))
         guard, java, work, native = layout.guard, layout.java, layout.work, layout.native
     c = harness.Ctx(guard, java, work, native)
@@ -72,3 +97,54 @@ def ctx(request):
     c.expect_dev_mode = request.config.getoption("--expect-dev-mode")
     harness.build_fixtures(c)
     return c
+
+
+# ---- exclusive scenarios under pytest -n ----------------------------------------------------------
+# A scenario marked exclusive (harness: exclusive=True) changes the machine for every process on it,
+# so under pytest -n its test runs alone: it waits until the tests running beside it are done, and
+# no new one starts until it is over. Two byte locks on one file in the run's work folder, shared by
+# the workers (Windows LockFileEx; only Windows has exclusive scenarios, elsewhere this is a no-op):
+#   GATE   held only for a moment by an ordinary test on its way in; held by an exclusive test from
+#          the moment it waits, so tests that come later queue behind it instead of starving it;
+#   ROOM   shared by every ordinary test while it runs, exclusive for an exclusive one.
+
+_GATE, _ROOM = 0, 1
+
+
+class _Overlapped(ctypes.Structure):
+    _fields_ = [("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+                ("Offset", ctypes.c_ulong), ("OffsetHigh", ctypes.c_ulong), ("hEvent", ctypes.c_void_p)]
+
+
+@contextlib.contextmanager
+def _byte_lock(fd, offset, exclusive):
+    import msvcrt
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(fd))
+    where = _Overlapped(Offset=offset)
+    if not k32.LockFileEx(handle, 2 if exclusive else 0, 0, 1, 0, ctypes.byref(where)):  # 2: EXCLUSIVE
+        raise OSError("LockFileEx: Windows error %d" % ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        k32.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(_Overlapped(Offset=offset)))
+
+
+@pytest.fixture(autouse=True)
+def _exclusive_alone(request):
+    params = getattr(request.node, "callspec", None)
+    sc = params.params.get("sc") if params else None
+    if not _worker() or os.name != "nt":
+        yield
+        return
+    base = _base_work(request.config)
+    base.mkdir(parents=True, exist_ok=True)
+    with open(base / "exclusive.lock", "a+b") as f:
+        if sc is not None and sc.get("exclusive"):
+            with _byte_lock(f.fileno(), _GATE, True), _byte_lock(f.fileno(), _ROOM, True):
+                yield
+        else:
+            with _byte_lock(f.fileno(), _GATE, True):
+                pass
+            with _byte_lock(f.fileno(), _ROOM, False):
+                yield

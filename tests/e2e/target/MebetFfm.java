@@ -45,7 +45,8 @@ public final class MebetFfm {
 
     private static final int MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000;
     private static final int PAGE_READWRITE = 0x04, PAGE_EXECUTE_READ = 0x20, PAGE_EXECUTE_READWRITE = 0x40;
-    private static final int THREAD_TERMINATE = 0x0001, THREAD_SUSPEND_RESUME = 0x0002, THREAD_QUERY_INFORMATION = 0x0040;
+    private static final int THREAD_TERMINATE = 0x0001, THREAD_SUSPEND_RESUME = 0x0002, THREAD_QUERY_INFORMATION = 0x0040,
+            THREAD_QUERY_LIMITED_INFORMATION = 0x0800;
     private static final int PAGE_READONLY = 0x02, SEC_IMAGE = 0x1000000, FILE_MAP_READ = 0x4;
     private static final int GENERIC_READ = 0x80000000, GENERIC_EXECUTE = 0x20000000, FILE_SHARE_READ = 0x1, OPEN_EXISTING = 3;
     private static final int SECTION_QUERY = 0x1, SECTION_MAP_READ = 0x4, SECTION_MAP_EXECUTE = 0x8;
@@ -439,16 +440,47 @@ public final class MebetFfm {
 
     // Legit: one thread keeps calling hooked functions (VirtualAlloc / VirtualFree) while every other
     // thread of the game, the guard's too, is held from outside (the scenario's probe) — what a thread
-    // that slipped past NtSuspendProcess does while the whole game stands.
+    // that slipped past NtSuspendProcess does while the whole game stands. After the seconds:
+    //   ended=N — first, N threads each work for a moment and end, their handles left open: thread
+    //             objects of threads that no longer run, as the JVM leaves its ArchiveWorkerThread
+    //             (CDS) after start and a native library leaves the handles of its finished workers;
+    //   new=N   — 5 s into the hold, N more threads start and work alongside the spinner: threads
+    //             born while the game is held (a thread pool's new worker, a debugger's break-in
+    //             thread) — whoever put the hold on could not hold them.
     private static String hookSpinner(String arg) throws Throwable {
-        final long end = System.nanoTime() + Long.parseLong(arg) * 1_000_000_000L;
+        String[] parts = arg.trim().split("\\s+");
+        final long end = System.nanoTime() + Long.parseLong(parts[0]) * 1_000_000_000L;
+        int endedN = 0, newN = 0;
+        for (int i = 1; i < parts.length; i++) {
+            if (parts[i].startsWith("ended=")) endedN = Integer.parseInt(parts[i].substring(6));
+            else if (parts[i].startsWith("new=")) newN = Integer.parseInt(parts[i].substring(4));
+            else throw new IllegalArgumentException("ffm-hook-spinner: " + parts[i]);
+        }
         final AtomicLong calls = new AtomicLong();
         final AtomicReference<Throwable> failed = new AtomicReference<>();
-        Thread t = new Thread(() -> {
+        final List<MemorySegment> kept = new ArrayList<>();  // the handles of the ended threads, open to the end
+        for (int i = 0; i < endedN; i++) {
+            Thread w = new Thread(() -> {
+                try {
+                    int tid = (int) Win.GetCurrentThreadId.invokeExact();
+                    MemorySegment h = (MemorySegment) Win.OpenThread.invokeExact(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+                    if (h.address() == 0) throw new IllegalStateException("OpenThread of its own thread failed");
+                    synchronized (kept) {
+                        kept.add(h);
+                    }
+                    busy(150);  // some processor time: a thread that has run, not one that never did
+                } catch (Throwable e) {
+                    failed.set(e);
+                }
+            }, "mebet-ended-" + i);
+            w.start();
+            w.join();
+        }
+        if (failed.get() != null) throw failed.get();
+        final int helpers = newN;
+        final List<Thread> born = new ArrayList<>();
+        Runnable spin = () -> {
             try {
-                int tid = (int) Win.GetCurrentThreadId.invokeExact();
-                System.out.println("TARGET spinner tid=" + tid);
-                System.out.flush();
                 while (System.nanoTime() < end) {
                     MemorySegment m = (MemorySegment) Win.VirtualAlloc.invokeExact(MemorySegment.NULL, 65536L,
                             MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -461,11 +493,57 @@ public final class MebetFfm {
             } catch (Throwable e) {
                 failed.set(e);
             }
+        };
+        Thread t = new Thread(() -> {
+            try {
+                int tid = (int) Win.GetCurrentThreadId.invokeExact();
+                System.out.println("TARGET spinner tid=" + tid + (kept.isEmpty() ? "" : " (" + kept.size() + " ended threads kept)"));
+                System.out.flush();
+                final long bornAt = System.nanoTime() + 5_000_000_000L;
+                while (System.nanoTime() < end) {
+                    if (born.size() < helpers && System.nanoTime() >= bornAt) {
+                        for (int i = 0; i < helpers; i++) {
+                            Thread b = new Thread(() -> {
+                                busy(50);
+                                spin.run();
+                            }, "mebet-born-" + i);
+                            b.start();
+                            born.add(b);
+                        }
+                    }
+                    MemorySegment m = (MemorySegment) Win.VirtualAlloc.invokeExact(MemorySegment.NULL, 65536L,
+                            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    if (m.address() != 0) {
+                        int freed = (int) Win.VirtualFree.invokeExact(m, 0L, MEM_RELEASE);
+                    }
+                    calls.incrementAndGet();
+                    Thread.sleep(2);
+                }
+                for (Thread b : born) b.join();
+            } catch (Throwable e) {
+                failed.set(e);
+            }
         }, "mebet-spinner");
         t.start();
         t.join();
+        for (MemorySegment h : kept) {
+            int closed = (int) Win.CloseHandle.invokeExact(h);
+        }
         if (failed.get() != null) throw failed.get();
-        return "TARGET did ffm-hook-spinner (" + calls.get() + " hooked calls)";
+        return "TARGET did ffm-hook-spinner (" + calls.get() + " hooked calls"
+                + (endedN > 0 ? ", " + endedN + " ended threads kept" : "")
+                + (helpers > 0 ? ", " + born.size() + " threads born in the hold" : "") + ")";
+    }
+
+    private static volatile long sink;
+
+    // Processor time on this thread: a loop that only stops on the clock.
+    private static void busy(long ms) {
+        long until = System.nanoTime() + ms * 1_000_000L, x = 1;
+        while (System.nanoTime() < until) {
+            for (int i = 0; i < 10_000; i++) x = x * 6364136223846793005L + 1442695040888963407L;
+        }
+        sink = x;
     }
 
     // ---- Legit: the resources of an unsigned file (its icon, its version), as a file dialog reads

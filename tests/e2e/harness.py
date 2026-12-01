@@ -958,6 +958,10 @@ def _sc(**kw):
     kw.setdefault("needs_admin", False)    # the test itself must run as an administrator (its probe)
     kw.setdefault("corrupts_jvm", False)   # the attack breaks the JVM (TerminateThread): no clean exit
     kw.setdefault("stop_after_probe", False)  # baseline: the game runs until the probe is done (launch)
+    # exclusive: the scenario changes the machine for every process on it (an HKLM value the OS reads
+    # at each start), so no other test may run beside it. CI runs a job's tests several at a time
+    # (pytest -n, conftest.py); an exclusive one waits until it is the only test running.
+    kw.setdefault("exclusive", False)
     return kw
 
 
@@ -1065,12 +1069,33 @@ SCENARIOS = [
         timeout=120, title="Библиотеки самой Java грузятся и выгружаются без остановки (45 с)",
         marker="TARGET did ffm-load-churn",
         build=lambda ctx, native, jar: dict(action="ffm-load-churn 45", iters=2)),
+    # The same churn, with every unmap of an unloaded library held back for 1.5 s (a test build's
+    # MEBET_TEST_UNMAP_DELAY_MS): the loader has announced the library unloaded and dropped it from its
+    # list, its image is still mapped — what a thread descheduled right there leaves on a busy machine
+    # (CI: management.dll closed as a hidden image, 214). A library on its way out is not a hidden one.
+    _sc(id="unload_window", kind="legit", module="hidden_images", os=WIN, needs_ffm=True, guard="allow",
+        timeout=120, title="Библиотеки самой Java выгружаются, а их образ снимается с задержкой 1,5 с",
+        marker="TARGET did ffm-load-churn",
+        build=lambda ctx, native, jar: dict(action="ffm-load-churn 30", iters=2,
+                                            extra_env={"MEBET_TEST_UNMAP_DELAY_MS": "1500"})),
     # A thread that slipped past the hold keeps calling hooks while every other thread, the guard's too,
     # stands: the whole game is held, nobody stopped the guard on its own.
     _sc(id="whole_game_held", kind="legit", module="guard_watchdog", os=WIN, needs_ffm=True, needs_admin=True,
         guard="allow", timeout=120, probe="hold_all_but_spinner", marker="PROBE held",
         title="Пауза всей игры, кроме одного потока, зовущего хуки (%d с), и продолжение" % HOLD_SECONDS,
         build=lambda ctx, native, jar: dict(action="ffm-hook-spinner 50", iters=2)),
+    # The same hold in a process with thread objects of threads that have ended (their handles still open):
+    # they neither run nor can be held — the JVM leaves two ArchiveWorkerThread like that after start.
+    _sc(id="whole_game_held_ended", kind="legit", module="guard_watchdog", os=WIN, needs_ffm=True, needs_admin=True,
+        guard="allow", timeout=120, probe="hold_all_but_spinner", marker="PROBE held",
+        title="Пауза всей игры, в которой есть завершившиеся потоки (их дескрипторы открыты)",
+        build=lambda ctx, native, jar: dict(action="ffm-hook-spinner 50 ended=12", iters=2)),
+    # The same hold, and threads that start while it lasts (a thread pool's new worker, a debugger's
+    # break-in thread): whoever held the game could not hold them, they say nothing about its threads.
+    _sc(id="whole_game_held_new", kind="legit", module="guard_watchdog", os=WIN, needs_ffm=True, needs_admin=True,
+        guard="allow", timeout=120, probe="hold_all_but_spinner", marker="PROBE held",
+        title="Пауза всей игры, а во время неё в игре появляются новые потоки",
+        build=lambda ctx, native, jar: dict(action="ffm-hook-spinner 50 new=4", iters=2)),
     # A library loaded fine whose file can no longer be opened (permissions changed, a share dropped):
     # it was judged when it loaded.
     _sc(id="module_file_unreadable", kind="legit", module="module_trust", os=WIN, guard="allow", timeout=60,
@@ -1299,15 +1324,16 @@ SCENARIOS = [
     # library into the game (AppInit_DLLs only while Secure Boot is off — skipped where it is on):
     # a runner where it does not cannot check anything, and the baseline fails there. Through the
     # guard the library must not be in the game (_extension_expect). Only lines from the game count,
-    # never the helper's own (attack_seen).
-    _sc(id="appcert_dll", kind="attack", module="extension_point_disable", os=WIN, needs_admin=True,
+    # never the helper's own (attack_seen). Exclusive: while the value is set, the OS puts the library
+    # into every process that starts, a game of another test running beside it too.
+    _sc(id="appcert_dll", kind="attack", module="extension_point_disable", os=WIN, needs_admin=True, exclusive=True,
         guard="close:untrusted_module|neutralize", probe="extension:appcert", timeout=150,
         marker="ATTACK injected library loaded (an extension point)",
         proof=[r"PROBE extension appcert \(game pid [1-9]\d*", r"TARGET action: spawn"],
         expect=_extension_expect("appcert"),
         title="AppCertDlls: библиотеку грузит система в игру, когда та запускает программу",
         build=lambda ctx, native, jar: dict(action="spawn", iters=40)),
-    _sc(id="appinit_dll", kind="attack", module="extension_point_disable", os=WIN, needs_admin=True,
+    _sc(id="appinit_dll", kind="attack", module="extension_point_disable", os=WIN, needs_admin=True, exclusive=True,
         guard="close:untrusted_module|neutralize", probe="extension:appinit", timeout=150,
         marker="ATTACK injected library loaded (an extension point)",
         proof=[r"PROBE extension appinit \(game pid [1-9]\d*"], expect=_extension_expect("appinit"),
