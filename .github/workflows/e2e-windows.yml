@@ -57,6 +57,8 @@ jobs:
           - { arch: x86, feature: image_page_protect }
           - { arch: x86, feature: overwrite_cached_dll }
           - { arch: x86, feature: whole_game_held }
+          - { arch: x86, feature: whole_game_held_ended }
+          - { arch: x86, feature: whole_game_held_new }
           - { arch: x86, feature: tamper_freeze_guard }
           - { arch: x86, feature: tamper_kill_guard }
           - { arch: x86, feature: tamper_unload_guard }

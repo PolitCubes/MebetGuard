@@ -267,7 +267,7 @@ jobs:
     with:
       features: >-
         ["close_window_timeout", "tamper_freeze_guard", "tamper_kill_guard", "tamper_unload_guard",
-         "tamper_jam_sweep", "whole_game_held"]
+         "tamper_jam_sweep", "whole_game_held", "whole_game_held_ended", "whole_game_held_new"]
 
   e2e-linux:
     needs: build-linux-binaries

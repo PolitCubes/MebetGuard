@@ -158,6 +158,166 @@ bool process_held(HANDLE worker, HANDLE watchdog) {
     return ran > 0 && held * 4 >= ran * 3;
 }
 
+// Test builds: every thread of the process as process_held() sees it, printed right before the hook
+// closes a game whose guard threads stand — for a failed e2e run to show which threads kept the process
+// from looking held. Stack buffers and the loader list read in place only: with the rest of the process
+// held, anything that takes a lock (the heap, the loader) may wait for ever on a thread that owns it.
+void describe_hold(HANDLE worker, HANDLE watchdog) {
+    if (!config::kTestBuild) return;
+    const auto& a = nt::api();
+    if (!a.NtGetNextThread || !a.NtQueryInformationThread) return;
+    const HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    if (!err || err == INVALID_HANDLE_VALUE) return;
+    char line[512];
+    std::size_t n = 0;
+    auto put = [&](const char* s) {
+        while (*s && n + 2 < sizeof(line)) line[n++] = *s++;
+    };
+    auto putw = [&](const wchar_t* s, std::size_t len) {
+        for (std::size_t i = 0; i < len && n + 2 < sizeof(line); ++i)
+            line[n++] = s[i] >= 32 && s[i] < 127 ? static_cast<char>(s[i]) : '?';
+    };
+    auto num = [&](long long v) {
+        if (v < 0) {
+            put("-");
+            v = -v;
+        }
+        char d[24];
+        int k = 0;
+        do {
+            d[k++] = static_cast<char>('0' + v % 10);
+            v /= 10;
+        } while (v && k < 23);
+        while (k && n + 2 < sizeof(line)) line[n++] = d[--k];
+    };
+    auto hex = [&](std::uint64_t v) {
+        char d[20];
+        int k = 0;
+        do {
+            d[k++] = "0123456789abcdef"[v & 15];
+            v >>= 4;
+        } while (v && k < 19);
+        put("0x");
+        while (k && n + 2 < sizeof(line)) line[n++] = d[--k];
+    };
+    auto flush = [&] {
+        line[n++] = '\n';
+        DWORD w = 0;
+        WriteFile(err, line, static_cast<DWORD>(n), &w, nullptr);
+        n = 0;
+    };
+    auto u64 = [](FILETIME f) { return (static_cast<std::uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+    // The module a start address is in, from the loader's own list (no lock: everything else stands).
+    auto where = [&](std::uintptr_t addr) {
+        const PEB* peb = NtCurrentTeb()->ProcessEnvironmentBlock;
+        if (addr && peb && peb->Ldr) {
+            const LIST_ENTRY* head = &peb->Ldr->InMemoryOrderModuleList;
+            int seen = 0;
+            for (const LIST_ENTRY* e = head->Flink; e && e != head && seen < 4096; e = e->Flink, ++seen) {
+                const auto* m = CONTAINING_RECORD(e, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
+                const auto base = reinterpret_cast<std::uintptr_t>(m->DllBase);
+                // SizeOfImage: the ULONG after EntryPoint (winternl.h calls them Reserved3).
+                const auto size = static_cast<std::uintptr_t>(reinterpret_cast<ULONG_PTR>(m->Reserved3[1]) & 0xFFFFFFFFu);
+                if (addr < base || addr - base >= size) continue;
+                const UNICODE_STRING& full = m->FullDllName;
+                const std::size_t len = full.Buffer ? full.Length / sizeof(wchar_t) : 0;
+                std::size_t from = 0;
+                for (std::size_t i = 0; i < len; ++i)
+                    if (full.Buffer[i] == L'\\') from = i + 1;
+                putw(full.Buffer + from, len - from);
+                put("+");
+                hex(addr - base);
+                return;
+            }
+        }
+        hex(addr);
+    };
+
+    FILETIME now_ft{};
+    GetSystemTimeAsFileTime(&now_ft);
+    const std::uint64_t now_wall = u64(now_ft);
+    const std::uint64_t now = now_100ns();
+    const DWORD self = GetCurrentThreadId();
+    const DWORD guard_ids[2] = {worker ? GetThreadId(worker) : 0, watchdog ? GetThreadId(watchdog) : 0};
+    put("[Mebet] hold: threads as the hook sees them; worker beat ");
+    num(static_cast<long long>((now - g_beat_worker.load(std::memory_order_relaxed)) / kMs));
+    put(" ms ago, watchdog beat ");
+    num(static_cast<long long>((now - g_beat_watchdog.load(std::memory_order_relaxed)) / kMs));
+    put(" ms ago");
+    flush();
+    int ran = 0, held = 0, ended_n = 0, total = 0;
+    HANDLE prev = nullptr;
+    NTSTATUS last = 0;
+    for (int i = 0; i < 8192; ++i) {
+        HANDLE next = nullptr;
+        last = a.NtGetNextThread(nt::current_process(), prev, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &next);
+        if (!nt::ok(last) || !next) break;
+        if (prev) CloseHandle(prev);
+        prev = next;
+        ++total;
+        const DWORD id = GetThreadId(next);
+        FILETIME c{}, e{}, k{}, u{};
+        const bool times = GetThreadTimes(next, &c, &e, &k, &u) != 0;
+        ULONG64 cycles = 0;
+        QueryThreadCycleTime(next, &cycles);
+        DWORD code = 0;
+        const bool got_code = GetExitCodeThread(next, &code) != 0;
+        const int susp = suspended(next);
+        PVOID start = nullptr;
+        if (HANDLE q = OpenThread(THREAD_QUERY_INFORMATION, FALSE, id)) {
+            a.NtQueryInformationThread(q, nt::kThreadQuerySetWin32StartAddress, &start, sizeof(start), nullptr);
+            CloseHandle(q);
+        }
+        struct {
+            UNICODE_STRING s;
+            wchar_t buf[64];
+        } name{};
+        const bool named = nt::ok(a.NtQueryInformationThread(next, 38 /* ThreadNameInformation */, &name, sizeof(name),
+                                                             nullptr)) &&
+                           name.s.Buffer && name.s.Length;
+        const bool is_guard = id && (id == guard_ids[0] || id == guard_ids[1]);
+        const bool counted = id != self && !is_guard && thread_ran(next);
+        ran += counted;
+        held += counted && susp == 1;
+        const bool is_ended = got_code && code != STILL_ACTIVE;
+        ended_n += is_ended;
+        put("[Mebet] hold:   tid ");
+        num(id);
+        put(id == self ? " this-hook" : is_guard ? " guard" : counted ? (susp == 1 ? " HELD" : " RUNNING") : " not-counted");
+        put(" suspended=");
+        num(susp);
+        put(!got_code ? " exit=?" : is_ended ? " ENDED" : " alive");
+        put(" cpu=");
+        num(times ? static_cast<long long>((u64(k) + u64(u)) / kMs) : -1);
+        put("ms cycles=");
+        num(static_cast<long long>(cycles));
+        put(" born ");
+        num(times ? static_cast<long long>((now_wall - u64(c)) / kMs) : -1);
+        put("ms ago start ");
+        where(reinterpret_cast<std::uintptr_t>(start));
+        if (named) {
+            put(" '");
+            putw(name.s.Buffer, name.s.Length / sizeof(wchar_t));
+            put("'");
+        }
+        flush();
+    }
+    if (prev) CloseHandle(prev);
+    put("[Mebet] hold: ");
+    num(total);
+    put(" threads, counted ");
+    num(ran);
+    put(", held ");
+    num(held);
+    put(", ended ");
+    num(ended_n);
+    put(" -> ");
+    put(ran > 0 && held * 4 >= ran * 3 ? "held" : "NOT held");
+    put("; the enumeration stopped with ");
+    hex(static_cast<std::uint32_t>(last));
+    flush();
+}
+
 template <typename Still>
 bool still_stopped(Still still) {
     for (DWORD waited = 0; waited < kHookSecondLookMaxMs; waited += kHookSecondLookStepMs) {
@@ -680,8 +840,10 @@ void check_from_hook() {
     if (stopped(worker) && (!watchdog || stopped(watchdog))) {
         if (process_held(worker, watchdog)) return;  // the whole game stands, this thread slipped the hold
         if (still_stopped([&] { return stopped(worker) && (!watchdog || stopped(watchdog)) && beats() == seen; }) &&
-            !process_held(worker, watchdog))
+            !process_held(worker, watchdog)) {
+            describe_hold(worker, watchdog);
             on_stall("both guard threads silent", false);
+        }
         return;
     }
     // Neither ended nor visibly suspended (before Windows 8.1 the suspend count cannot be asked
