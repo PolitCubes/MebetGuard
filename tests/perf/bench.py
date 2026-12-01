@@ -5,7 +5,9 @@
 
     python tests/perf/bench.py --guard <MebetGuard> --java <JAVA_HOME>
                                [--reps 3] [--warmup 3] [--measure 10] [--only a,b]
+                               [--part compute|memory|native] [--label <platform>]
                                [--json out.json] [--markdown out.md]
+    python tests/perf/bench.py --merge part.json ...   (parts -> one report per platform)
 
 Every benchmark runs in its own JVM: a warm-up window (JIT), then a measured window of at least
 --measure seconds (10 by default) whose mean round time is the result. The two modes alternate
@@ -45,6 +47,17 @@ WHAT = {
     "native_alloc": "1000 нативных блоков по 1 МБ (VirtualAlloc/Free)",
     "file_mmap": "2000 отображений файла по 4 МБ",
     "ffm_downcall": "30 млн нативных вызовов через FFM",
+}
+
+
+# CI measures these parts on separate machines at once (ci.yml perf-*), then joins them (--merge) into
+# the one table it had: every benchmark is in exactly one part, start-up in the memory one. A
+# difference is measured on one machine all the same — each benchmark without the guard and through
+# it alternate there. A benchmark that is in no part fails the run rather than go unmeasured.
+PARTS = {
+    "compute": ("вычисления и игра", ["cpu_hash", "cpu_sort", "cpu_math", "game_tick", "frame_pacing"]),
+    "memory": ("память, потоки, классы", ["startup", "alloc_young", "alloc_huge", "threads", "class_load"]),
+    "native": ("нативное", ["jni_deflate", "native_alloc", "file_mmap", "ffm_downcall"]),
 }
 
 
@@ -103,18 +116,25 @@ def main():
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
-    ap.add_argument("--guard", required=True)
-    ap.add_argument("--java", required=True)
+    ap.add_argument("--guard")
+    ap.add_argument("--java")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--warmup", type=float, default=3.0, help="warm-up window, s")
     ap.add_argument("--measure", type=float, default=10.0, help="measured window, s (at least)")
     ap.add_argument("--startup-reps", type=int, default=10)
     ap.add_argument("--only", default="")
+    ap.add_argument("--part", choices=sorted(PARTS), help="measure one part (PARTS); no run summary of its own")
+    ap.add_argument("--label", default="", help="the platform, for the joined report (windows x64, ...)")
+    ap.add_argument("--merge", nargs="+", metavar="JSON", help="join the parts' --json files into the report")
     ap.add_argument("--work", default=str(HERE / "_work"))
     ap.add_argument("--xmx", default="1g")
     ap.add_argument("--json", default="")
     ap.add_argument("--markdown", default="")
     a = ap.parse_args()
+    if a.merge:
+        return merge(a.merge, a.markdown)
+    if not a.guard or not a.java:
+        ap.error("--guard and --java are required (or --merge)")
 
     java_home = Path(a.java).resolve()
     java = java_home / "bin" / ("java" + EXE)
@@ -132,10 +152,18 @@ def main():
 
     _, out, _ = run([java] + jvm + ["-cp", classes, "MebetBench", "list"], env)
     names = re.search(r"BENCHES (.*)", out).group(1).split()
+    with_startup = True
+    if a.part:
+        parted = {n for _, ns in PARTS.values() for n in ns}
+        lost = [n for n in names if n not in parted]
+        if lost:
+            sys.exit("bench.py: in no part of PARTS, so never measured in CI: %s" % ", ".join(lost))
+        names = [n for n in names if n in PARTS[a.part][1]]
+        with_startup = "startup" in PARTS[a.part][1]
     if a.only:
         names = [n for n in names if n in set(a.only.split(","))]
 
-    values = {n: {"baseline": [], "guarded": []} for n in ["startup"] + names}
+    values = {n: {"baseline": [], "guarded": []} for n in (["startup"] if with_startup else []) + names}
     frames = {"baseline": [], "guarded": []}  # frame_pacing: the full BENCH record per run
     spent = {}  # module -> list of ms per guarded run
 
@@ -163,11 +191,13 @@ def main():
         if not a.json:
             return
         rows_now = _rows(values, frames=None)
-        Path(a.json).write_text(json.dumps(dict(rows=rows_now, guard_spent_ms=spent, failures=failures),
+        Path(a.json).write_text(json.dumps(dict(rows=rows_now, guard_spent_ms=spent, failures=failures, frames=frames,
+                                                label=a.label, part=a.part, reps=a.reps, warmup=a.warmup,
+                                                measure=a.measure),
                                            ensure_ascii=False, indent=2), encoding="utf-8")
 
     # Start-up: the whole process, timed outside.
-    for i in range(a.startup_reps):
+    for i in range(a.startup_reps if with_startup else 0):
         for mode in (("baseline", "guarded") if i % 2 == 0 else ("guarded", "baseline")):
             _, secs = one(mode, ["startup"])
             if secs is not None:
@@ -193,22 +223,65 @@ def main():
         print("rep %d/%d done" % (rep + 1, a.reps), flush=True)
 
     rows = _rows(values, frames=None)
-    ratios = [r["guarded_ms"] / r["baseline_ms"] for r in rows
-              if r["name"] != "startup" and r["baseline_ms"]]
-    mean = (math.exp(sum(math.log(r) for r in ratios) / len(ratios)) - 1) * 100 if ratios else 0.0
+    mean = _mean_overhead(rows)
 
-    md = render(rows, mean, spent, a.reps, a.warmup, a.measure, frames)
+    md = render(rows, mean, spent, a.reps, a.warmup, a.measure, frames, a.label)
     if failures:
         md += "\nНеудачные прогоны (не вошли в замер):\n" + "\n".join("- " + f for f in failures) + "\n"
     # Files first: a console that cannot print the report must not lose a 20-minute measurement.
     if a.markdown:
         Path(a.markdown).write_text(md, encoding="utf-8")
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
+    if os.environ.get("GITHUB_STEP_SUMMARY") and not a.part:  # a part's table is the joined report's
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
             f.write(md + "\n")
     if a.json:
         Path(a.json).write_text(json.dumps(dict(rows=rows, mean_overhead_pct=mean, guard_spent_ms=spent,
-                                                 failures=failures), ensure_ascii=False, indent=2), encoding="utf-8")
+                                                 failures=failures, frames=frames, label=a.label, part=a.part,
+                                                 reps=a.reps, warmup=a.warmup, measure=a.measure),
+                                            ensure_ascii=False, indent=2), encoding="utf-8")
+    print(md)
+
+
+def _mean_overhead(rows):
+    """The geometric mean of guarded/baseline over the workloads (start-up apart), in %."""
+    ratios = [r["guarded_ms"] / r["baseline_ms"] for r in rows if r["name"] != "startup" and r["baseline_ms"]]
+    return (math.exp(sum(math.log(r) for r in ratios) / len(ratios)) - 1) * 100 if ratios else 0.0
+
+
+def merge(paths, markdown=""):
+    """The parts' --json files (any platforms, any order) joined: one report per platform, as one run of
+    every part would have made it; a part that is missing is named, not silently left out."""
+    by_label = {}
+    for p in paths:
+        d = json.loads(Path(p).read_text(encoding="utf-8"))
+        by_label.setdefault(d.get("label") or Path(p).parent.name, []).append(d)
+    order = list(WHAT)
+    out = []
+    for label in sorted(by_label):
+        parts = by_label[label]
+        rows = sorted((r for d in parts for r in d["rows"]),
+                      key=lambda r: order.index(r["name"]) if r["name"] in order else len(order))
+        spent, frames, failures = {}, {"baseline": [], "guarded": []}, []
+        for d in parts:
+            for k, v in d.get("guard_spent_ms", {}).items():
+                spent.setdefault(k, []).extend(v)
+            for mode in frames:
+                frames[mode].extend((d.get("frames") or {}).get(mode, []))
+            failures += d.get("failures", [])
+        missing = sorted(set(PARTS) - {d.get("part") for d in parts})
+        failures += ["нет части «%s»: её джоб не дал результата" % PARTS[m][0] for m in missing]
+        first = parts[0]
+        md = render(rows, _mean_overhead(rows), spent, first.get("reps", 3), first.get("warmup", 3.0),
+                    first.get("measure", 10.0), frames, label)
+        if failures:
+            md += "\nНеудачные прогоны (не вошли в замер):\n" + "\n".join("- " + f for f in failures) + "\n"
+        out.append(md)
+    md = "\n".join(out)
+    if markdown:
+        Path(markdown).write_text(md, encoding="utf-8")
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+            f.write(md + "\n")
     print(md)
 
 
@@ -253,8 +326,8 @@ def render_frames(frames):
     return lines + [""]
 
 
-def render(rows, mean, spent, reps, warmup, measure, frames=None):
-    lines = ["### Сколько стоит страж", "",
+def render(rows, mean, spent, reps, warmup, measure, frames=None, label=""):
+    lines = ["### Сколько стоит страж" + (" — " + label if label else ""), "",
              ("Каждая нагрузка: прогрев %g с, затем окно замера не меньше %g с; значение — среднее "
               "время раунда в окне (с паузами GC). Медиана по %d повторам, режимы чередуются. "
               "«Шум» — разброс между повторами.") % (warmup, measure, reps), "",
