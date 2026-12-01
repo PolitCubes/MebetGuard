@@ -3,11 +3,13 @@
 #include "core/module_table.hpp"
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <map>
 
 #include "core/range_set.hpp"
 #include "core/win_util.hpp"
+#include "strings.hpp"
 
 namespace mebet::modules {
 
@@ -44,7 +46,6 @@ struct Unloaded {
     trust::FileIdentity id{};
     bool id_known = false;
     bool unmapped = false;  // its image went through the unmap hook since (note_unmapped)
-    bool claimed = false;   // the sweep's long wait for it was granted (claim_unmap_due)
 };
 constexpr std::size_t kUnloadedKept = 32;
 
@@ -241,6 +242,15 @@ bool unloaded_recently_file(std::uintptr_t base, std::uint64_t max_age_ms, const
     return same_id(now, was);
 }
 
+std::string describe_unload(std::uintptr_t base) {
+    Unloaded u;
+    if (!newest_unload(base, ~0ull, &u)) return "no unload from this base";
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "unload %llu ms ago, trusted %d id %d unmapped %d: ",
+                  static_cast<unsigned long long>(GetTickCount64() - u.at_ms), u.trusted, u.id_known, u.unmapped);
+    return buf + to_utf8(u.path);
+}
+
 void note_unmapped(std::uintptr_t base) {
     Names& n = names();
     AcquireSRWLockExclusive(&n.lock);
@@ -249,25 +259,23 @@ void note_unmapped(std::uintptr_t base) {
     ReleaseSRWLockExclusive(&n.lock);
 }
 
-bool claim_unmap_due(std::uintptr_t base, std::uint64_t max_age_ms, const trust::FileIdentity& now) {
+bool unmap_due(std::uintptr_t base, std::uint64_t max_ms, const trust::FileIdentity& now, std::uint64_t* deadline_ms) {
     // Only the newest unload from the base counts, and only with a file id of its own: the name-based
     // fallback above is no proof on a volume whose ids are slots (FAT: a file deleted and another made
     // under the same name takes the same id), and a long wait is granted on proof alone.
     Names& n = names();
-    bool granted = false;
-    AcquireSRWLockExclusive(&n.lock);
+    bool due = false;
+    AcquireSRWLockShared(&n.lock);
     const std::uint64_t t = GetTickCount64();
-    Unloaded* newest = nullptr;
-    for (Unloaded& u : n.unloaded)
-        if (u.base == base && u.at_ms && t - u.at_ms <= max_age_ms && (!newest || u.at_ms >= newest->at_ms))
-            newest = &u;
-    if (newest && newest->trusted && newest->id_known && !newest->unmapped && !newest->claimed &&
-        same_id(now, newest->id)) {
-        newest->claimed = true;
-        granted = true;
+    const Unloaded* newest = nullptr;
+    for (const Unloaded& u : n.unloaded)
+        if (u.base == base && u.at_ms && t - u.at_ms < max_ms && (!newest || u.at_ms >= newest->at_ms)) newest = &u;
+    if (newest && newest->trusted && newest->id_known && !newest->unmapped && same_id(now, newest->id)) {
+        if (deadline_ms) *deadline_ms = newest->at_ms + max_ms;
+        due = true;
     }
-    ReleaseSRWLockExclusive(&n.lock);
-    return granted;
+    ReleaseSRWLockShared(&n.lock);
+    return due;
 }
 
 void prove_identity(std::uintptr_t base, std::uint64_t serial, const trust::FileIdentity& id) {
