@@ -49,7 +49,7 @@ jobs:
           - { arch: arm64, platform: ARM64, dir: arm64-mustdie,  variant: prod, kind: release }
           - { arch: arm64, platform: ARM64, dir: arm64-mustdie,  variant: dev,  kind: devtest }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       # The JDK of the arch, for jni.h and jvmti.h. Liberica, not the image's default 64-bit JDK:
@@ -57,7 +57,7 @@ jobs:
       # the x86 build started to need a 32-bit one), and Liberica is the only distribution with a
       # 32-bit Windows Java at all. setup-java puts it in JAVA_HOME and JAVA_HOME_<version>_<ARCH>,
       # both of which build-win.ps1 looks at.
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: liberica
           java-version: ${{ matrix.arch == 'x86' && '21' || '17' }}
@@ -81,7 +81,7 @@ jobs:
           $names = [regex]::Matches($static, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value.ToLower() }
           $bad = $names | Where-Object { $_ -notin @('kernel32.dll', 'ntdll.dll') }
           if ($bad) { throw "wrapper imports more than kernel32: $($bad -join ', ')" }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bin-windows-${{ matrix.arch }}-${{ matrix.variant }}
           path: dist/${{ matrix.kind }}/
@@ -97,7 +97,7 @@ jobs:
           New-Item -ItemType Directory -Force e2e-fixture | Out-Null
           cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" $vc && cl /nologo /LD tests\e2e\attacks\native\mebet_fake_cheat.c /Fo:e2e-fixture\ /Fe:e2e-fixture\mebet_fake_cheat.dll"
           if (-not (Test-Path e2e-fixture\mebet_fake_cheat.dll)) { throw "fixture not built" }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.variant == 'dev'
         with:
           name: e2e-fixture-windows-${{ matrix.arch }}
@@ -125,7 +125,7 @@ jobs:
           dnf install -y java-17-openjdk-devel git
           /opt/python/cp312-cp312/bin/python -m pip install --no-cache-dir cmake==3.31.6
           echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: build
@@ -152,7 +152,7 @@ jobs:
           dist/${{ matrix.kind }}/${{ matrix.dir }}/MebetGuard -XX:+DisableAttachMechanism -Dmebet.reports=false \
             -Dmebet.errors=false -cp tests/out MebetSmoke | tee smoke.out
           grep -q mebet-smoke-ok smoke.out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bin-linux-${{ matrix.arch }}-${{ matrix.variant }}
           path: dist/${{ matrix.kind }}/
@@ -170,10 +170,10 @@ jobs:
           - { arch: arm64, dir: arm64-macosx,  osx: arm64,  variant: prod, kind: release }
           - { arch: arm64, dir: arm64-macosx,  osx: arm64,  variant: dev,  kind: devtest }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "25"
@@ -182,7 +182,7 @@ jobs:
           MEBET_ERRORS_DSN: ${{ matrix.kind == 'release' && secrets.GLITCHTIP_ERRORS_DSN || '' }}
           MEBET_REPORTS_DSN: ${{ matrix.kind == 'release' && secrets.GLITCHTIP_REPORTS_DSN || '' }}
         run: bash tools/ci/build-posix.sh ${{ matrix.kind }} ${{ matrix.dir }} -DCMAKE_OSX_ARCHITECTURES=${{ matrix.osx }} -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bin-macos-${{ matrix.arch }}-${{ matrix.variant }}
           path: dist/${{ matrix.kind }}/
@@ -290,17 +290,17 @@ jobs:
           - { arch: x64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
           - { arch: x64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: ubuntu-24.04, dir: x86-64-linux }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "25"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: bin-linux-${{ matrix.arch }}-dev
           path: guard
       # pytest from pip (cached), not apt: an apt-get update alone took longer than most of the tests.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -338,12 +338,12 @@ jobs:
           - { arch: arm64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
           - { arch: arm64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: macos-15, dir: arm64-macosx }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "25"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: bin-macos-${{ matrix.arch }}-${{ matrix.variant || 'dev' }}
           path: guard
@@ -376,23 +376,23 @@ jobs:
           - { arch: x86,   runner: windows-2022,   java: "21", java_arch: x86,     dir: x86-mustdie }
           - { arch: arm64, runner: windows-11-arm, java: "25", java_arch: aarch64, dir: arm64-mustdie }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: liberica
           java-version: ${{ matrix.java }}
           architecture: ${{ matrix.java_arch }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: bin-windows-${{ matrix.arch }}-dev
           path: guard
       - name: "perf: the same workloads without the guard and through it"
         shell: pwsh
         run: python tests/perf/bench.py --guard "$pwd\guard\${{ matrix.dir }}\MebetGuard.exe" --java "$env:JAVA_HOME" --json perf.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: perf-windows-${{ matrix.arch }}
           path: perf.json
@@ -410,12 +410,12 @@ jobs:
           - { arch: x64,   runner: ubuntu-24.04,     dir: x86-64-linux }
           - { arch: arm64, runner: ubuntu-24.04-arm, dir: arm64-linux }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "25"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: bin-linux-${{ matrix.arch }}-dev
           path: guard
@@ -423,7 +423,7 @@ jobs:
         run: |
           chmod +x guard/${{ matrix.dir }}/MebetGuard
           python3 tests/perf/bench.py --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" --json perf.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: perf-linux-${{ matrix.arch }}
           path: perf.json
@@ -441,12 +441,12 @@ jobs:
           - { arch: x64,   runner: macos-15-intel, dir: x86-64-macosx }
           - { arch: arm64, runner: macos-15,       dir: arm64-macosx }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "25"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: bin-macos-${{ matrix.arch }}-dev
           path: guard
@@ -454,7 +454,7 @@ jobs:
         run: |
           chmod +x guard/${{ matrix.dir }}/MebetGuard
           python3 tests/perf/bench.py --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" --json perf.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: perf-macos-${{ matrix.arch }}
           path: perf.json

@@ -82,29 +82,29 @@ jobs:
       PATHS_QUICK: "not process_hold and not native_load_churn and not close_window_timeout and not tamper and not module_file_unreadable and not image_page_protect and not overwrite_cached_dll and not foreign_exec_moving and not whole_game_held"
       PATHS_LONG: "process_hold or native_load_churn or close_window_timeout or tamper"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false  # nothing here pushes: no token left in .git, nothing to clean up
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: tests/e2e/requirements.txt
       # Liberica (BellSoft): the guard trusts the game Java's publisher, so the JVM's own DLLs
       # pass the load gate (Temurin's would be closed as untrusted modules, 210).
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: liberica
           java-version: ${{ env.JAVA_VERSION }}
           architecture: ${{ env.JAVA_ARCH }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: bin-windows-${{ matrix.arch }}-${{ env.VARIANT }}
           path: guard
       # The unsigned native (mebet_fake_cheat.dll, marker only), built once per arch by the dev build
       # job. The injector, its marker and the extension-point helper are built by the harness itself
       # (tests/e2e/harness.py) for the game's own Java.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: e2e-fixture-windows-${{ matrix.arch }}
           path: fixtures
@@ -162,7 +162,7 @@ jobs:
             $sym = "$pwd\guard\symbols;srv*$env:RUNNER_TEMP\sym*https://msdl.microsoft.com/download/symbols"
             & $cdb.FullName -z $dumps[0].FullName -y $sym -c '.ecxr; kn 40; q' 2>&1 | Select-Object -Last 70
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: crash-windows-${{ matrix.arch }}-${{ matrix.feature }}
