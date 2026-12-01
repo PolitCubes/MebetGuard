@@ -728,7 +728,11 @@ void sweep_memory(SweepMode mode) {
                 if (mapped != INVALID_HANDLE_VALUE) CloseHandle(mapped);
                 if (forgiven) continue;
                 if (config::kTestBuild) {  // test builds: why this image was not let go, so a failed e2e run says why
-                    if (mapped == INVALID_HANDLE_VALUE) std::snprintf(why, sizeof(why), "its file not proven");
+                    if (mapped == INVALID_HANDLE_VALUE)
+                        std::snprintf(why, sizeof(why), "its file not proven; %s; by name %d, allowed %d",
+                                      modules::describe_unload(alloc).c_str(),
+                                      !found.empty() && modules::unloaded_recently_file(alloc, kUnloadedForgetMs, found),
+                                      !found.empty() && trust::decide_path(found).verdict.allowed);
                     std::fprintf(stderr, "[Mebet] hidden image %s: stays %d gone %d changed %d; %s\n",
                                  to_utf8(found).c_str(), stays, gone, changed, why);
                     std::fflush(stderr);

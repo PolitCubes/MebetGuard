@@ -60,6 +60,8 @@ bool unloaded_recently_file(std::uintptr_t base, std::uint64_t max_age_ms, const
 // An image was unmapped at `base` (the unmap hook): if the loader had just unloaded a library from
 // there, its own image is gone now — whatever is mapped at that base later is another mapping.
 void note_unmapped(std::uintptr_t base);
+// Test builds: the newest unload from `base` in words, for a failed e2e run to say why.
+std::string describe_unload(std::uintptr_t base);
 // The sweep's long wait for an image the loader is unloading (scans.cpp kUnmapDueMaxMs): a trusted module
 // unloaded from `base` less than `max_ms` ago whose record has a file id, the id `now` (read from the file
 // mapped at `base`) is that very file, and its image has not been unmapped since. `deadline_ms` (tick

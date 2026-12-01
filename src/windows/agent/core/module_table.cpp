@@ -3,11 +3,13 @@
 #include "core/module_table.hpp"
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <map>
 
 #include "core/range_set.hpp"
 #include "core/win_util.hpp"
+#include "strings.hpp"
 
 namespace mebet::modules {
 
@@ -238,6 +240,15 @@ bool unloaded_recently_file(std::uintptr_t base, std::uint64_t max_age_ms, const
     // kernel's keeps 8.3 components ("JOHNDO~1"), and the same file did not match itself.
     if (!u.id_known && !id_of(u.path, was)) return false;
     return same_id(now, was);
+}
+
+std::string describe_unload(std::uintptr_t base) {
+    Unloaded u;
+    if (!newest_unload(base, ~0ull, &u)) return "no unload from this base";
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "unload %llu ms ago, trusted %d id %d unmapped %d: ",
+                  static_cast<unsigned long long>(GetTickCount64() - u.at_ms), u.trusted, u.id_known, u.unmapped);
+    return buf + to_utf8(u.path);
 }
 
 void note_unmapped(std::uintptr_t base) {
