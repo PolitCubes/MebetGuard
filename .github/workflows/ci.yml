@@ -180,9 +180,15 @@ jobs:
           - { arch: x64,   runner: ubuntu-24.04,     machine: x86_64,  dir: x86-64-linux }
           - { arch: arm64, runner: ubuntu-24.04-arm, machine: aarch64, dir: arm64-linux }
     steps:
+      # Java 17 for the JNI headers and the start check below: a JDK from setup-java, not dnf — the
+      # package mirrors behind dnf took anywhere from 40 s to 400 s for the same install.
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
       - name: tools
         run: |
-          dnf install -y java-17-openjdk-devel git
+          command -v git >/dev/null || dnf install -y git
           /opt/python/cp312-cp312/bin/python -m pip install --no-cache-dir cmake==3.31.6
           echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v7
