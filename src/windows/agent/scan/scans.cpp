@@ -319,17 +319,18 @@ bool still_there(Settled settled) {
 // one core: jaas.dll). This long more — and only for the original image, as a cheat would love this time
 // for an image of its own (security review of 0.50.0):
 //   - the very file the loader's record named, told by the id read from the file mapped there now —
-//     never by its name — and only from a record that has an id of its own (claim_unmap_due);
+//     never by its name — and only from a record that has an id of its own (unmap_due);
 //   - its image not yet unmapped since the unload (the unmap hook marks it, note_unmapped): one mapped
 //     at that base again after the loader's own unmap — past the hooks, as only a cheat does — is
 //     another mapping, judged as before;
-//   - once per unload;
+//   - for no more than kUnmapDueMaxMs from the loader's unload notification in all, however many
+//     sweeps it takes;
 //   - on every look, the file the same and the code as it was when the wait began (CodeState): a page
 //     of code written meanwhile, or another image put at the base, ends the wait at once;
 //   - no more than kUnmapDueBudgetMs of such waits in a whole sweep, so a cheat holding image after
-//     image cannot stall the walk and every check behind it. An image that would get the wait when
-//     the budget is spent is left to the next sweep, not closed: its unload is older than
-//     kUnloadedForgetMs by then, so if it is still mapped, it gets no long wait and is judged as before.
+//     image cannot stall the walk and every check behind it. An image still within its time when the
+//     budget is spent is left to the next sweep (a second away: quick_memory_look), not closed; one
+//     still mapped when its time is up is judged as before.
 // Whatever fails the proof gets the settle window and is judged as before this wait existed.
 constexpr DWORD kUnmapDueMaxMs = 5000;
 constexpr DWORD kUnmapDueBudgetMs = 5000;
@@ -401,6 +402,18 @@ bool image_gone(std::uintptr_t alloc) {
     MEMORY_BASIC_INFORMATION m{};
     return !VirtualQuery(reinterpret_cast<void*>(alloc), &m, sizeof(m)) || m.Type != MEM_IMAGE ||
            reinterpret_cast<std::uintptr_t>(m.AllocationBase) != alloc;
+}
+
+// No image of code has its base at `alloc` any more: none at all, or only one mapped for its resources
+// (SEC_IMAGE_NO_EXECUTE, LoadLibraryEx AS_IMAGE_RESOURCE — GetFileVersionInfo maps one, and the trust
+// engine and the report cards call it), which can run nothing and is never recorded (nt_hooks
+// view_kind). Told by the view's allocation protection, which a page's protection does not change: an
+// image of code whose pages were made non-executable is still one. CI: a library unloaded, and the
+// guard's own version-info read put a resource view at the same base — the hidden image "stayed".
+bool code_image_gone(std::uintptr_t alloc) {
+    MEMORY_BASIC_INFORMATION m{};
+    return image_gone(alloc) || (VirtualQuery(reinterpret_cast<void*>(alloc), &m, sizeof(m)) &&
+                                 !execguard::executable(m.AllocationProtect));
 }
 
 // Volume and file id of the file mapped at `alloc` (not size and time: those its owner can change
@@ -614,7 +627,7 @@ void sweep_memory(SweepMode mode) {
                 auto settled = [&] {
                     if (modules::find(alloc) || loader_knows(alloc) || modules::pending_within(alloc, pending_max_ms()))
                         return true;
-                    gone = image_gone(alloc);
+                    gone = code_image_gone(alloc);
                     return gone;
                 };
                 bool stays = still_there(settled);
@@ -631,29 +644,31 @@ void sweep_memory(SweepMode mode) {
                     const bool opened_read = id_read && trust::identity_of(mapped, opened);
                     const bool same = opened_read && same_file(id, opened);
                     const CodeState code = same ? code_state(alloc) : CodeState{};
-                    const bool due = code.ok && modules::claim_unmap_due(alloc, kUnloadedForgetMs, id, unmap_due_left > 0);
+                    std::uint64_t deadline = 0;
+                    const bool due = code.ok && modules::unmap_due(alloc, kUnmapDueMaxMs, id, &deadline);
+                    const std::uint64_t t = GetTickCount64();
+                    const std::uint64_t left = deadline > t ? deadline - t : 0;  // of this unload's time
                     if (config::kTestBuild)
-                        std::snprintf(why, sizeof(why), "id %d opened %d same %d code %d due %d budget %llu ms",
-                                      id_read, opened_read, same, code.ok, due,
+                        std::snprintf(why, sizeof(why), "id %d opened %d same %d code %d due %d left %llu ms budget %llu ms",
+                                      id_read, opened_read, same, code.ok, due, static_cast<unsigned long long>(left),
                                       static_cast<unsigned long long>(unmap_due_left));
-                    if (due && !unmap_due_left) {
+                    if (due && left && !unmap_due_left) {
                         deferred = true;  // the sweep's budget is spent: left to the next sweep (kUnmapDueBudgetMs)
-                    } else if (due) {
+                    } else if (due && left) {
                         const char* what = "";
+                        const std::uint64_t wait = std::min(left, unmap_due_left);
                         const std::uint64_t from = GetTickCount64();
-                        stays = still_there_for(static_cast<DWORD>(std::min<std::uint64_t>(kUnmapDueMaxMs, unmap_due_left)),
-                                                [&] {
-                                                    if (settled()) return true;
-                                                    trust::FileIdentity now{};
-                                                    const bool read = mapped_file_id(alloc, now);
-                                                    const bool kept = read && same_file(now, id);
-                                                    if (kept && code_state(alloc) == code)
-                                                        return false;  // still the original, as it was: wait on
-                                                    if ((gone = image_gone(alloc))) return true;  // unmapped meanwhile
-                                                    what = !read ? "file unreadable" : !kept ? "another file" : "code changed";
-                                                    changed = true;  // not the original any more: no more of this wait
-                                                    return true;
-                                                });
+                        stays = still_there_for(static_cast<DWORD>(wait), [&] {
+                            if (settled()) return true;
+                            trust::FileIdentity now{};
+                            const bool read = mapped_file_id(alloc, now);
+                            const bool kept = read && same_file(now, id);
+                            if (kept && code_state(alloc) == code) return false;  // still the original, as it was
+                            if ((gone = code_image_gone(alloc))) return true;   // unmapped meanwhile
+                            what = !read ? "file unreadable" : !kept ? "another file" : "code changed";
+                            changed = true;  // not the original any more: no more of this wait
+                            return true;
+                        });
                         const std::uint64_t spent = GetTickCount64() - from;
                         unmap_due_left = spent >= unmap_due_left ? 0 : unmap_due_left - spent;
                         // Not the original any more: what is at the base now is judged as any find is — the
@@ -668,8 +683,10 @@ void sweep_memory(SweepMode mode) {
                                 const std::size_t n = std::strlen(why);
                                 std::snprintf(why + n, sizeof(why) - n, "; wait ended: %s", what);
                             }
+                        } else if (stays && GetTickCount64() < deadline) {
+                            deferred = true;  // the budget, not the unload's time, ended the wait: the next sweep
                         }
-                    } else if ((gone = image_gone(alloc))) {
+                    } else if ((gone = code_image_gone(alloc))) {
                         stays = false;  // unmapped while the proof was being read: the original, gone
                     }
                 }
