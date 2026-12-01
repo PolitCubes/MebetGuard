@@ -164,6 +164,107 @@ Vote vote(HANDLE t, std::uint64_t hold_wall) {
     return suspended(t) == 1 ? Vote::held : Vote::running;
 }
 
+// The proof of a hold that decoys cannot give: the game does not run. Suspended threads that have run
+// are cheap to make — a cheat makes a few hundred before it freezes the guard, lets each work a moment and
+// suspends them; they outnumber the game's own, the count in process_held() found the game held while it
+// played on, and the guard stayed frozen for good (tamper_freeze_guard_decoys). What a cheat cannot have is
+// a game that is played and stands still. So for kActivityWindowMs the threads that were there before the
+// hold began (alive, not suspended, not the guard's, not the caller) are watched, and the whole game
+// stands only if at most one of them runs meanwhile: a thread the holder missed (whole_game_held: the one
+// left running). A thread runs if its cycle count grows by kActiveCycles — QueryThreadCycleTime is exact,
+// unlike the 15.6 ms clock of GetThreadTimes, and a suspended thread does not grow at all. A game being
+// played runs more than one: its render loop, the network, the JVM's own (safepoints, the collector).
+constexpr DWORD kActivityWindowMs = 500;
+constexpr ULONG64 kActiveCycles = 100000;
+constexpr int kActivityMax = 8192;
+struct Activity {
+    DWORD tid;
+    ULONG64 cycles;
+};
+// One look at a time (g_activity_busy): 128 KB is no load for the stack of a hook. A look that ended less
+// than a window ago is taken as it is by the threads that waited for it — during a hold every slipped
+// thread asks at every hooked call.
+Activity g_activity[kActivityMax];
+std::atomic<bool> g_activity_busy{false};
+std::uint64_t g_activity_at = 0;      // now_100ns when the last look ended; under g_activity_busy
+int g_activity_runners = 0;           // its answer; under g_activity_busy
+std::atomic<int> g_activity_seen{-1};  // the last answer, for describe_hold
+
+// Alive, born before the hold (`hold_wall`, 0 = no limit), not the caller's, not the guard's.
+bool may_run(HANDLE t, DWORD id, DWORD self, const DWORD (&guard_ids)[2], std::uint64_t hold_wall) {
+    if (!id || id == self || id == guard_ids[0] || id == guard_ids[1]) return false;
+    DWORD code = 0;
+    if (GetExitCodeThread(t, &code) && code != STILL_ACTIVE) return false;
+    FILETIME c{}, e{}, k{}, u{};
+    return !(hold_wall && GetThreadTimes(t, &c, &e, &k, &u) && filetime(c) > hold_wall);
+}
+
+// How many of the threads that may run (above) did run over one window; more than kActivityMax of them
+// counts as many: they cannot all be watched, and an honest game has nowhere near that.
+int runners(HANDLE worker, HANDLE watchdog, std::uint64_t hold_wall) {
+    const auto& a = nt::api();
+    if (!a.NtGetNextThread) return kActivityMax;
+    // A look takes one window; waiting ten of them means its thread is held up (suspended inside it):
+    // nothing can be told then.
+    for (DWORD waited = 0; g_activity_busy.exchange(true, std::memory_order_acquire); waited += 5) {
+        if (waited >= 10 * kActivityWindowMs) return kActivityMax;
+        Sleep(5);
+    }
+    struct Release {
+        ~Release() { g_activity_busy.store(false, std::memory_order_release); }
+    } release;
+    if (g_activity_at && now_100ns() - g_activity_at < kActivityWindowMs * kMs) return g_activity_runners;
+    const DWORD self = GetCurrentThreadId();
+    const DWORD guard_ids[2] = {worker ? GetThreadId(worker) : 0, watchdog ? GetThreadId(watchdog) : 0};
+    auto each = [&](auto&& fn) {
+        HANDLE prev = nullptr;
+        for (int n = 0; n < 8192; ++n) {
+            HANDLE next = nullptr;
+            if (!nt::ok(a.NtGetNextThread(nt::current_process(), prev, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &next)) ||
+                !next)
+                break;
+            if (prev) CloseHandle(prev);
+            prev = next;
+            const DWORD id = GetThreadId(next);
+            if (!may_run(next, id, self, guard_ids, hold_wall)) continue;
+            ULONG64 cycles = 0;
+            if (!QueryThreadCycleTime(next, &cycles)) continue;
+            if (!fn(next, id, cycles)) break;
+        }
+        if (prev) CloseHandle(prev);
+    };
+    int watched = 0;
+    bool overflow = false;
+    // Suspended ones are left out: they do not run now (the decoys among them, the game's own held).
+    each([&](HANDLE t, DWORD id, ULONG64 cycles) {
+        if (suspended(t) == 1) return true;
+        if (watched == kActivityMax) {
+            overflow = true;
+            return false;
+        }
+        g_activity[watched++] = Activity{id, cycles};
+        return true;
+    });
+    int ran = 0;
+    if (!overflow && watched) {
+        Sleep(kActivityWindowMs);
+        int hint = 0;  // the threads come in the same order both times
+        each([&](HANDLE, DWORD id, ULONG64 cycles) {
+            int i = hint < watched && g_activity[hint].tid == id ? hint : -1;
+            for (int j = 0; i < 0 && j < watched; ++j)
+                if (g_activity[j].tid == id) i = j;
+            if (i < 0) return true;
+            hint = i + 1;
+            if (cycles - g_activity[i].cycles >= kActiveCycles) ++ran;
+            return true;
+        });
+    }
+    g_activity_runners = overflow ? kActivityMax : ran;
+    g_activity_at = now_100ns();
+    g_activity_seen.store(g_activity_runners, std::memory_order_relaxed);
+    return g_activity_runners;
+}
+
 // `since`: the last beat of the guard thread(s) found stopped — the hold began after it.
 bool process_held(HANDLE worker, HANDLE watchdog, std::uint64_t since) {
     // A hold never ends a thread: a killed guard thread is tampering, not a pause.
@@ -192,11 +293,13 @@ bool process_held(HANDLE worker, HANDLE watchdog, std::uint64_t since) {
         if (v == Vote::held) ++held;
     }
     if (prev) CloseHandle(prev);
-    // Most of the threads that have actually run are suspended: the whole game stands. A cheat that
-    // suspends only the guard's threads leaves the game's own running, so held stays far below ran,
-    // and suspended decoys it adds to pad the ratio never ran (or were born after the guard stopped)
-    // and do not count.
-    return ran > 0 && held * 4 >= ran * 3;
+    // Most of the threads that have actually run are suspended: the whole game may stand. A cheat that
+    // suspends only the guard's threads leaves the game's own running, so held stays far below ran.
+    // Suspended decoys that never ran or were born after the guard stopped do not count; those that ran
+    // before can pad the ratio, so then the game is watched for a moment: it stands only if at most one
+    // of its threads runs (runners()).
+    if (ran == 0 || held * 4 < ran * 3) return false;
+    return runners(worker, watchdog, hold_wall) <= 1;
 }
 
 // The newer of the two beats: after it, neither guard thread has beaten.
@@ -362,7 +465,9 @@ void describe_hold(HANDLE worker, HANDLE watchdog, std::uint64_t since) {
     put(", ended ");
     num(ended_n);
     put(" -> ");
-    put(ran > 0 && held * 4 >= ran * 3 ? "held" : "NOT held");
+    put(ran > 0 && held * 4 >= ran * 3 ? "held by count" : "NOT held by count");
+    put("; threads that ran in the last look: ");
+    num(g_activity_seen.load(std::memory_order_relaxed));
     put("; the enumeration stopped with ");
     hex(static_cast<std::uint32_t>(last));
     flush();

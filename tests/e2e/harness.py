@@ -2100,6 +2100,13 @@ SCENARIOS = [
         needs_ffm=True, guard="close:guard_stalled", timeout=60, expect=_tamper_threads("froze"),
         title="Заморозить потоки стража, затем загрузить чужой натив", marker="TARGET did ffm-freeze-guard",
         build=lambda ctx, native, jar: dict(action="ffm-freeze-guard " + str(native), iters=2)),
+    # The same by a cheat that first makes the game look held whole: hundreds of its own threads that have
+    # run, then suspended (and more made suspended), while the game's render and network loops go on.
+    _sc(id="tamper_freeze_guard_decoys", kind="attack", module="guard_watchdog", os=WIN, needs_native=True, ingame=True,
+        needs_ffm=True, guard="close:guard_stalled", timeout=90, expect=_tamper_threads("froze"),
+        title="Заморозить потоки стража, прикрывшись сотнями приостановленных потоков-приманок, и загрузить чужой натив",
+        marker="TARGET did ffm-freeze-guard-decoys",
+        build=lambda ctx, native, jar: dict(action="ffm-freeze-guard-decoys " + str(native), iters=2)),
     _sc(id="tamper_kill_guard", kind="attack", module="guard_watchdog", os=WIN, needs_native=True, ingame=True,
         needs_ffm=True, guard="close:guard_stalled", timeout=60, expect=_tamper_threads("killed"),
         title="Убить потоки стража, затем загрузить чужой натив", marker="TARGET did ffm-kill-guard",
