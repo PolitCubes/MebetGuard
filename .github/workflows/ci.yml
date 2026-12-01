@@ -428,33 +428,41 @@ jobs:
 
   e2e-macos:
     needs: build-macos-binaries
-    name: macos ${{ matrix.arch }} ${{ matrix.feature }}
-    # pool: self — the project's own arm64 Macs (self-hosted runners, labels self-hosted/macOS/ARM64), next
-    # to GitHub's: GitHub is short of arm64 Macs, and its jobs waited 8 minutes on average for one, some
-    # never got one. Never for a pull request from a fork: this repository is public, and a fork's code
-    # must not run on a machine of ours — those go to GitHub's Macs.
-    runs-on: ${{ matrix.pool == 'self' && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.runner }}
+    name: macos ${{ matrix.arch }} ${{ matrix.feature }}${{ (matrix.pool == 'self' && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)) && ' · свой мак' || '' }}
+    # Every arm64 job twice: on GitHub's Macs and on the project's own (pool: self — self-hosted runners,
+    # labels self-hosted/macOS/ARM64): GitHub is short of arm64 Macs (its jobs waited 8 minutes on average,
+    # some never got one), and the same test on two machines side by side shows what each of them takes.
+    # x64 needs an Intel Mac, and ours are arm64: GitHub's only. A pull request from a fork never runs on
+    # a machine of ours — this repository is public: its "own Mac" copy goes to GitHub's Macs too.
+    runs-on: ${{ (matrix.pool == 'self' && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)) && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 15 }}
     strategy:
       fail-fast: false
       matrix:
         arch: [x64, arm64]
+        pool: [github, self]
         feature: [clean_launch, thread_churn, jit_hot, ffm_benign,
                   env_hardening_jto, env_hardening_jdk, jvm_agents_javaagent, jvm_agents_agentpath]
+        exclude:
+          - { arch: x64, pool: self }  # an Intel Mac: GitHub's only
         include:
           - { arch: x64,   runner: macos-26-intel, dir: x86-64-macosx }
-          - { arch: arm64, runner: macos-latest,       dir: arm64-macosx }
-          - { arch: arm64, feature: jit_hot,    pool: self }
-          - { arch: arm64, feature: ffm_benign, pool: self }
-          # The release build — what players get — on the start scenarios (no VM check on macOS).
-          - { arch: x64,   feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-26-intel, dir: x86-64-macosx }
-          - { arch: arm64, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-latest, dir: arm64-macosx, pool: self }
-          # Awkward paths (tests/e2e/paths.py): every scenario of the OS again, one job per variant
-          - { arch: arm64, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx, pool: self }
-          - { arch: arm64, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx, pool: self }
-          - { arch: arm64, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx, pool: self }
-          - { arch: arm64, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx, pool: self }
-          - { arch: arm64, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx, pool: self }
+          - { arch: arm64, runner: macos-latest,   dir: arm64-macosx }
+          # The release build — what players get — on the start scenarios (no dev-mode modules off).
+          - { arch: x64,   pool: github, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-26-intel, dir: x86-64-macosx }
+          - { arch: arm64, pool: github, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, pool: self, feature: prod-start, variant: prod, select: "clean_launch or env_hardening or jvm_agents", runner: macos-latest, dir: arm64-macosx }
+          # Awkward paths (tests/e2e/paths.py), arm64 only.
+          - { arch: arm64, pool: github, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, pool: self, feature: paths-cyrillic, extra: "--paths cyrillic", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, pool: github, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, pool: self, feature: paths-ukrainian, extra: "--paths ukrainian", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, pool: github, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, pool: self, feature: paths-latin, extra: "--paths latin", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, pool: github, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, pool: self, feature: paths-specials, extra: "--paths specials", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, pool: github, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
+          - { arch: arm64, pool: self, feature: paths-beyond, extra: "--paths beyond", select: "not dev_mode", runner: macos-latest, dir: arm64-macosx }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -548,15 +556,17 @@ jobs:
 
   perf-macos:
     needs: ci-ok
-    name: perf macos ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
+    name: perf macos ${{ matrix.arch }}${{ (matrix.pool == 'self' && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)) && ' · свой мак' || '' }}
+    # arm64 on GitHub's Mac and on the project's own (see e2e-macos); x64 on GitHub's Intel Mac only.
+    runs-on: ${{ (matrix.pool == 'self' && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)) && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.runner }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { arch: x64,   runner: macos-26-intel, dir: x86-64-macosx }
-          - { arch: arm64, runner: macos-latest,       dir: arm64-macosx }
+          - { arch: x64,   pool: github, runner: macos-26-intel, dir: x86-64-macosx }
+          - { arch: arm64, pool: github, runner: macos-latest,   dir: arm64-macosx }
+          - { arch: arm64, pool: self,   runner: macos-latest,   dir: arm64-macosx }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -573,7 +583,7 @@ jobs:
           python3 tests/perf/bench.py --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" --json perf.json
       - uses: actions/upload-artifact@v7
         with:
-          name: perf-macos-${{ matrix.arch }}
+          name: perf-macos-${{ matrix.arch }}-${{ matrix.pool }}
           path: perf.json
 
   # ======== 3. ci-ok — red if any e2e failed / was cancelled / skipped (= build failed) ======
