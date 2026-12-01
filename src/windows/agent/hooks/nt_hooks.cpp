@@ -7,12 +7,15 @@
 #include <detours.h>
 
 #include <cstring>
+#include <cwchar>
 #include <vector>
 
+#include "config.hpp"
 #include "core/exec_table.hpp"
 #include "core/guard.hpp"
 #include "core/module_table.hpp"
 #include "core/watchdog.hpp"
+#include "core/win_util.hpp"
 #include "hooks/exec_guard.hpp"
 #include "hooks/load_gate.hpp"
 #include "strings.hpp"
@@ -35,6 +38,13 @@ nt::NtCreateSectionExFn real_NtCreateSectionEx = nullptr;
 nt::NtMapViewOfSectionExFn real_NtMapViewOfSectionEx = nullptr;
 nt::NtUnmapViewOfSectionExFn real_NtUnmapViewOfSectionEx = nullptr;
 nt::NtAllocateVirtualMemoryExFn real_NtAllocateVirtualMemoryEx = nullptr;
+
+// Test builds: MEBET_TEST_UNMAP_DELAY_MS=<ms> holds back the unmap of a library the loader is unloading
+// (an image whose record its unload notification has already dropped) for that long. The image then
+// stays mapped, unrecorded and unlisted — the window a thread descheduled between the loader's unload
+// notification and its unmap leaves on a busy machine, made long and certain (e2e unload_window).
+// Read once at install; release builds never read it (config::kTestBuild in the condition itself).
+DWORD g_test_unmap_delay_ms = 0;
 
 // Canary tokens: an argument pointer only the self-check passes (ТЗ §7 «канарейка»).
 // With our hook in place the call never reaches the kernel; without it the kernel sees
@@ -248,6 +258,11 @@ NTSTATUS unmap_view(HANDLE process, PVOID base, Real real) {
     if (tls_ready()) watchdog::check_from_hook();
     if (guard::shutting_down() || !base) return real();
     const auto addr = reinterpret_cast<std::uintptr_t>(base);
+    if (config::kTestBuild && g_test_unmap_delay_ms && execguard::is_current_process(process) && !modules::find(addr)) {
+        MEMORY_BASIC_INFORMATION m{};
+        if (VirtualQuery(base, &m, sizeof(m)) && m.Type == MEM_IMAGE && m.AllocationBase == base)
+            Sleep(g_test_unmap_delay_ms);  // see g_test_unmap_delay_ms
+    }
     // The kernel takes any address inside the view, so the module is found by range and
     // forgotten by its own base: forgotten by the address the caller passed, a view unmapped
     // through an address in its middle stayed in the table with its trust.
@@ -444,6 +459,10 @@ void allow_trampoline_regions() {
 }  // namespace
 
 bool install(std::string* failed) {
+    if (config::kTestBuild) {
+        const std::wstring delay = win::env(L"MEBET_TEST_UNMAP_DELAY_MS");
+        g_test_unmap_delay_ms = delay.empty() ? 0 : static_cast<DWORD>(std::wcstoul(delay.c_str(), nullptr, 10));
+    }
     const auto& a = nt::api();
     real_NtCreateSection = a.NtCreateSection;
     real_NtMapViewOfSection = a.NtMapViewOfSection;
