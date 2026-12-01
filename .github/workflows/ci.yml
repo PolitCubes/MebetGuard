@@ -426,55 +426,14 @@ jobs:
           python -m pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
             --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
 
-  # Which Macs the arm64 jobs run on: the project's own (self-hosted, labels self-hosted/macOS/ARM64)
-  # when one of them is online, GitHub's otherwise. GitHub is short of arm64 Macs — its jobs waited
-  # 8 minutes on average for one, some never got one. GitHub has no "whichever runner is free first":
-  # several labels in runs-on must all match, and a self-hosted runner given a GitHub label no longer
-  # gets its jobs. So it is decided here, once, at the start of the run. Listing the organisation's
-  # runners needs a token of its own (RUNNERS_TOKEN: a fine-grained token, "Self-hosted runners:
-  # read"); without it, our Macs. A pull request from a fork never runs on a machine of ours (the
-  # repository is public): GitHub's Macs.
-  pick-mac:
-    name: which Macs
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      pool: ${{ steps.pick.outputs.pool }}
-    steps:
-      - id: pick
-        env:
-          GH_TOKEN: ${{ secrets.RUNNERS_TOKEN }}
-          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
-          ORG: ${{ github.repository_owner }}
-        run: |
-          if [ "$FORK" = "true" ]; then
-            echo "pool=github" >> "$GITHUB_OUTPUT"
-            echo "::notice::a pull request from a fork: GitHub's Macs"
-            exit 0
-          fi
-          if [ -z "$GH_TOKEN" ]; then
-            echo "pool=self" >> "$GITHUB_OUTPUT"
-            echo "::notice::no RUNNERS_TOKEN to see whether our Macs are online: our Macs"
-            exit 0
-          fi
-          if ! online=$(gh api "orgs/$ORG/actions/runners" --paginate --jq '.runners[]
-                 | select(.status == "online")
-                 | select([.labels[].name] as $l | ($l | index("self-hosted")) and ($l | index("macOS")) and ($l | index("ARM64")))
-                 | .name'); then
-            echo "pool=github" >> "$GITHUB_OUTPUT"
-            echo "::warning::the organisation's runners could not be listed with RUNNERS_TOKEN: GitHub's Macs"
-            exit 0
-          fi
-          n=$(printf '{'OWN': 'fromJSON(\'["self-hosted", "macOS", "ARM64"]\')'}\n' "$online" | grep -c . || true)
-          if [ "$n" -gt 0 ]; then pool=self; else pool=github; fi
-          echo "pool=$pool" >> "$GITHUB_OUTPUT"
-          echo "::notice::our arm64 Macs online: $n ($(echo $online | tr '\n' ' ')) -> $pool"
-
   e2e-macos:
-    needs: [build-macos-binaries, pick-mac]
-    name: macos ${{ matrix.arch }} ${{ matrix.feature }}${{ matrix.arch == 'arm64' && needs.pick-mac.outputs.pool == 'self' && ' · свой мак' || '' }}
-    # arm64: where pick-mac decided; x64 needs an Intel Mac, and ours are arm64 — GitHub's.
-    runs-on: ${{ matrix.arch == 'arm64' && needs.pick-mac.outputs.pool == 'self' && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.runner }}
+    needs: build-macos-binaries
+    name: macos ${{ matrix.arch }} ${{ matrix.feature }}
+    # arm64 on the project's own Macs (self-hosted runners, labels self-hosted/macOS/ARM64): GitHub is
+    # short of arm64 Macs — its jobs waited 8 minutes on average for one, some never got one. x64 needs
+    # an Intel Mac, and ours are arm64: GitHub's (matrix.runner). A pull request from a fork never runs on
+    # a machine of ours — the repository is public: GitHub's Macs for it.
+    runs-on: ${{ matrix.arch == 'arm64' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 15 }}
     strategy:
       fail-fast: false
@@ -586,10 +545,10 @@ jobs:
           path: perf.json
 
   perf-macos:
-    needs: [ci-ok, pick-mac]
-    name: perf macos ${{ matrix.arch }}${{ matrix.arch == 'arm64' && needs.pick-mac.outputs.pool == 'self' && ' · свой мак' || '' }}
-    # arm64 where pick-mac decided (see there); x64 on GitHub's Intel Mac.
-    runs-on: ${{ matrix.arch == 'arm64' && needs.pick-mac.outputs.pool == 'self' && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.runner }}
+    needs: ci-ok
+    name: perf macos ${{ matrix.arch }}
+    # arm64 on our own Macs, x64 on GitHub's Intel Mac (see e2e-macos).
+    runs-on: ${{ matrix.arch == 'arm64' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.runner }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
