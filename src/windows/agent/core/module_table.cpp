@@ -43,6 +43,8 @@ struct Unloaded {
     std::wstring path;  // the file the record named
     trust::FileIdentity id{};
     bool id_known = false;
+    bool unmapped = false;  // its image went through the unmap hook since (note_unmapped)
+    bool claimed = false;   // the sweep's long wait for it was granted (claim_unmap_due)
 };
 constexpr std::size_t kUnloadedKept = 32;
 
@@ -220,22 +222,52 @@ bool id_of(const std::wstring& p, trust::FileIdentity& out) {
     CloseHandle(h);
     return ok;
 }
+
+bool same_id(const trust::FileIdentity& a, const trust::FileIdentity& b) {
+    return a.volume == b.volume && std::memcmp(a.file_id, b.file_id, sizeof(a.file_id)) == 0;
+}
 }  // namespace
 
 bool unloaded_recently_file(std::uintptr_t base, std::uint64_t max_age_ms, const std::wstring& path) {
-    trust::FileIdentity now{};
-    return !path.empty() && id_of(path, now) && unloaded_recently_same(base, max_age_ms, now);
-}
-
-bool unloaded_recently_same(std::uintptr_t base, std::uint64_t max_age_ms, const trust::FileIdentity& now) {
     Unloaded u;
-    if (!newest_unload(base, max_age_ms, &u) || !u.trusted) return false;
+    if (path.empty() || !newest_unload(base, max_age_ms, &u) || !u.trusted) return false;
+    trust::FileIdentity now{};
+    if (!id_of(path, now)) return false;
     trust::FileIdentity was = u.id;
     // A record without an id (Windows 7, a volume without file ids): the file under its own name, by
     // id too. Its name and the kernel's never compare: the record has the long normalized form, the
     // kernel's keeps 8.3 components ("JOHNDO~1"), and the same file did not match itself.
     if (!u.id_known && !id_of(u.path, was)) return false;
-    return now.volume == was.volume && std::memcmp(now.file_id, was.file_id, sizeof(now.file_id)) == 0;
+    return same_id(now, was);
+}
+
+void note_unmapped(std::uintptr_t base) {
+    Names& n = names();
+    AcquireSRWLockExclusive(&n.lock);
+    for (Unloaded& u : n.unloaded)
+        if (u.base == base) u.unmapped = true;
+    ReleaseSRWLockExclusive(&n.lock);
+}
+
+bool claim_unmap_due(std::uintptr_t base, std::uint64_t max_age_ms, const trust::FileIdentity& now) {
+    // Only the newest unload from the base counts, and only with a file id of its own: the name-based
+    // fallback above is no proof on a volume whose ids are slots (FAT: a file deleted and another made
+    // under the same name takes the same id), and a long wait is granted on proof alone.
+    Names& n = names();
+    bool granted = false;
+    AcquireSRWLockExclusive(&n.lock);
+    const std::uint64_t t = GetTickCount64();
+    Unloaded* newest = nullptr;
+    for (Unloaded& u : n.unloaded)
+        if (u.base == base && u.at_ms && t - u.at_ms <= max_age_ms && (!newest || u.at_ms >= newest->at_ms))
+            newest = &u;
+    if (newest && newest->trusted && newest->id_known && !newest->unmapped && !newest->claimed &&
+        same_id(now, newest->id)) {
+        newest->claimed = true;
+        granted = true;
+    }
+    ReleaseSRWLockExclusive(&n.lock);
+    return granted;
 }
 
 void prove_identity(std::uintptr_t base, std::uint64_t serial, const trust::FileIdentity& id) {
