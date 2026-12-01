@@ -1084,6 +1084,18 @@ SCENARIOS = [
         guard="allow", timeout=120, probe="hold_all_but_spinner", marker="PROBE held",
         title="Пауза всей игры, кроме одного потока, зовущего хуки (%d с), и продолжение" % HOLD_SECONDS,
         build=lambda ctx, native, jar: dict(action="ffm-hook-spinner 50", iters=2)),
+    # The same hold in a process with thread objects of threads that have ended (their handles still open):
+    # they neither run nor can be held — the JVM leaves two ArchiveWorkerThread like that after start.
+    _sc(id="whole_game_held_ended", kind="legit", module="guard_watchdog", os=WIN, needs_ffm=True, needs_admin=True,
+        guard="allow", timeout=120, probe="hold_all_but_spinner", marker="PROBE held",
+        title="Пауза всей игры, в которой есть завершившиеся потоки (их дескрипторы открыты)",
+        build=lambda ctx, native, jar: dict(action="ffm-hook-spinner 50 ended=12", iters=2)),
+    # The same hold, and threads that start while it lasts (a thread pool's new worker, a debugger's
+    # break-in thread): whoever held the game could not hold them, they say nothing about its threads.
+    _sc(id="whole_game_held_new", kind="legit", module="guard_watchdog", os=WIN, needs_ffm=True, needs_admin=True,
+        guard="allow", timeout=120, probe="hold_all_but_spinner", marker="PROBE held",
+        title="Пауза всей игры, а во время неё в игре появляются новые потоки",
+        build=lambda ctx, native, jar: dict(action="ffm-hook-spinner 50 new=4", iters=2)),
     # A library loaded fine whose file can no longer be opened (permissions changed, a share dropped):
     # it was judged when it loaded.
     _sc(id="module_file_unreadable", kind="legit", module="module_trust", os=WIN, guard="allow", timeout=60,
