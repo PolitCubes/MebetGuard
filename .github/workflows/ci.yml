@@ -422,9 +422,22 @@ jobs:
           chmod +x guard/${{ matrix.dir }}/MebetGuard
           python -m pip install -q --disable-pip-version-check -r tests/e2e/requirements.txt
       - name: "attack ${{ matrix.feature }} with the guard and without it"
+        # --timeout, e2e.log and the stacks of a test near its time limit: see e2e-windows.yml.
+        env:
+          MEBET_E2E_HANG_DIR: ${{ runner.temp }}/e2e-hangs
         run: |
-          python -m pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
+          python tools/ci/tee.py "$RUNNER_TEMP/e2e.log" \
+            python -m pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' --timeout 420 \
             --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
+      - uses: actions/upload-artifact@v7
+        if: failure() || cancelled()
+        with:
+          name: e2e-log-linux-${{ matrix.arch }}-${{ matrix.feature }}
+          path: |
+            ${{ runner.temp }}/e2e.log
+            ${{ runner.temp }}/e2e-hangs/
+          if-no-files-found: ignore
+          retention-days: 14
 
   e2e-macos:
     needs: build-macos-binaries
@@ -469,9 +482,22 @@ jobs:
           # A venv of this runner's own: several runners on one of our Macs shared /tmp/venv.
           python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install -q --disable-pip-version-check -r tests/e2e/requirements.txt
       - name: "attack ${{ matrix.feature }} with the guard and without it"
+        # --timeout, e2e.log and the stacks of a test near its time limit: see e2e-windows.yml.
+        env:
+          MEBET_E2E_HANG_DIR: ${{ runner.temp }}/e2e-hangs
         run: |
-          "$RUNNER_TEMP/venv/bin/pytest" tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
+          "$RUNNER_TEMP/venv/bin/python" tools/ci/tee.py "$RUNNER_TEMP/e2e.log" \
+            "$RUNNER_TEMP/venv/bin/pytest" tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' --timeout 420 \
             --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
+      - uses: actions/upload-artifact@v7
+        if: failure() || cancelled()
+        with:
+          name: e2e-log-macos-${{ matrix.arch }}-${{ matrix.feature }}
+          path: |
+            ${{ runner.temp }}/e2e.log
+            ${{ runner.temp }}/e2e-hangs/
+          if-no-files-found: ignore
+          retention-days: 14
 
   # ======= perf — what the guard costs inside the game: a table in the run summary ==========
   # tests/perf/bench.py: the same workloads without the guard and through it, the two alternating.

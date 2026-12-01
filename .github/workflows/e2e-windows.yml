@@ -133,6 +133,7 @@ jobs:
         env:
           PYTHONUTF8: "1"   # the verdict lines are Russian: without it the log shows \uXXXX escapes
           FEATURE: ${{ matrix.feature }}
+          MEBET_E2E_HANG_DIR: ${{ runner.temp }}/e2e-hangs  # stacks of a test near its time limit (conftest.py)
         run: |
           # -k matches substrings: "inject_apc_queue" also ran inject_apc_queue_all, so every id that
           # is a prefix of another ran twice, in two jobs. "and not <id>_" keeps the id itself only.
@@ -144,7 +145,12 @@ jobs:
           }
           if ($env:FEATURE -eq 'dev_mode') { $extra = @('--expect-dev-mode') }
           # -n 4: four tests at a time (see the top of this file); the log shows each as it ends.
-          python -m pytest tests/e2e -n 4 -v -rP --no-header --no-skip -k $select `
+          # --timeout: a test that hangs fails by itself after 7 minutes (the longest takes ~2), with
+          # the stacks of every thread, and the job ends with its log — killed for its time, a job lost
+          # its whole log once (macOS, ffm_benign). The output also goes to e2e.log (tools/ci/tee.py),
+          # uploaded when the job fails or is cancelled (below).
+          python tools/ci/tee.py "$env:RUNNER_TEMP\e2e.log" `
+            python -m pytest tests/e2e -n 4 -v -rP --no-header --no-skip -k $select --timeout 420 `
             --guard "$pwd\guard\$env:DIR\MebetGuard.exe" --java "$env:JAVA_HOME" `
             --untrusted-native "$pwd\fixtures\mebet_fake_cheat.dll" @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -170,3 +176,13 @@ jobs:
           name: crash-windows-${{ matrix.arch }}-${{ matrix.feature }}
           path: ${{ runner.temp }}/dumps
           if-no-files-found: ignore
+      # The tests' own output, kept even when the job's log is not (a job killed for its time).
+      - uses: actions/upload-artifact@v7
+        if: failure() || cancelled()
+        with:
+          name: e2e-log-windows-${{ matrix.arch }}-${{ matrix.feature }}
+          path: |
+            ${{ runner.temp }}/e2e.log
+            ${{ runner.temp }}/e2e-hangs/
+          if-no-files-found: ignore
+          retention-days: 14
