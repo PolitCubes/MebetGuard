@@ -82,8 +82,7 @@ python tests/e2e/run.py --guard <MebetGuard> --java <JAVA_HOME> [--only id,id]
             (пропущена = упала её сборка) — его требует правило ветки master. Каждое задание сборки
             и e2e он спрашивает у API по отдельности: отмену внутри матрицы (GitHub так и не дал
             раннер) needs.*.result не видит
-   perf     только после зелёного ci-ok: сборка → e2e → ci-ok → perf (платформа × 3 части) →
-            perf · отчёт (одна таблица на платформу; tests/perf/README.md)
+   perf     только после зелёного ci-ok: сборка → e2e → ci-ok → perf (tests/perf/README.md)
 4. sign     только на тегах v* (на pull request всегда skipped)
 ```
 
@@ -99,8 +98,8 @@ python tests/e2e/run.py --guard <MebetGuard> --java <JAVA_HOME> [--only id,id]
 - неподписанный натив для Windows-e2e (`mebet_fake_cheat.dll`) собирается один раз на архитектуру в
   dev-сборке (артефакт `e2e-fixture-windows-<arch>`), а не в каждом джобе;
 - pytest ставится из `tests/e2e/requirements.txt` с кэшем pip;
-- perf идёт после ci-ok и не занимает раннеры, которых ждут e2e; каждая платформа — тремя частями
-  сразу (~6–9 мин вместо ~20 одной машиной);
+- perf (~5 мин на джоб: грубый замер, порог 10 % / 20 %) идёт после ci-ok и не занимает раннеры,
+  которых ждут e2e;
 - новый пуш в pull request отменяет прогон его прошлого коммита (`concurrency` в `ci.yml`): тот
   уже ничего не говорит о PR, а держал раннеры, пока новый ждал. master, теги и ручной запуск не
   отменяются никогда.

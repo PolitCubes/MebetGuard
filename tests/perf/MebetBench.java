@@ -329,7 +329,7 @@ public final class MebetBench {
     // little garbage — then it waits for its 6.94 ms slot. The work time of every frame is kept, so
     // a hitch (a frame that missed its slot) shows up even if the average does not move: that is
     // where the guard's periodic checks (every 5 s) would hurt a game, if they did. The window is
-    // 30 s at least — six rounds of those checks.
+    // 10 s at least — two rounds of those checks: a hitch they cause is in it.
     static void framePacing(double warmupS, double measureS) {
         final int w = 1280, h = 720;
         final long budget = 1_000_000_000L / 144;
@@ -352,7 +352,7 @@ public final class MebetBench {
         };
         long end = System.nanoTime() + (long) (warmupS * 1e9);
         while (System.nanoTime() < end) frame.run();
-        final long window = (long) (Math.max(measureS, 30) * 1e9);
+        final long window = (long) (Math.max(measureS, 10) * 1e9);
         long[] work = new long[(int) (window / budget) + 1024];
         int n = 0, over = 0;
         final long start = System.nanoTime(), stop = start + window;

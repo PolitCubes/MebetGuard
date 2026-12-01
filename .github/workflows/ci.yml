@@ -356,27 +356,21 @@ jobs:
           /tmp/venv/bin/pytest tests/e2e -v -rP --no-header --no-skip -k '${{ matrix.select || matrix.feature }}' \
             --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" ${{ matrix.extra }}
 
-  # ======= perf — what the guard costs: a report in the run summary, not part of ci-ok =======
-  # tests/perf/bench.py: every workload gets 3 s of warm-up and at least 10 s measured, without
-  # the guard and through it, the two alternating, 3 reps; the table shows the overhead in %.
-  # One straight line: build -> e2e -> ci-ok -> perf -> perf report. Only after a green ci-ok.
-  # Each platform in three parts at once (bench.py PARTS: compute / memory / native, ~6-9 min each,
-  # one machine for the whole platform took ~20): a difference is still measured on one machine —
-  # each workload alternates without the guard and through it there. perf-report joins the parts
-  # into one table per platform.
+  # ======= perf — what the guard costs inside the game: a table in the run summary ==========
+  # tests/perf/bench.py: the same workloads without the guard and through it, the two alternating.
+  # Coarse on purpose — per workload more than 10 % slower warns, more than 20 % fails the job; JVM
+  # start-up is shown for reference only. A quick pass (1 s warm-up, 3 s window, 2 reps, ~5 min); a
+  # workload over 10 % in it is measured again with 10 s windows x 3, and that decides.
+  # One straight line: build -> e2e -> ci-ok -> perf. Only after a green ci-ok: started beside the
+  # e2e jobs they took 7 of the 20 runners and held the e2e back.
   perf-windows:
     needs: ci-ok
-    name: perf windows ${{ matrix.arch }} · ${{ matrix.part.title }}
+    name: perf windows ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, x86, arm64]
-        part:  # bench.py PARTS
-          - { id: compute, title: "вычисления и игра" }
-          - { id: memory, title: "память, потоки, классы" }
-          - { id: native, title: "нативное" }
         include:
           - { arch: x64,   runner: windows-2022,   java: "25", java_arch: x64,     dir: x86-64-mustdie }
           - { arch: x86,   runner: windows-2022,   java: "21", java_arch: x86,     dir: x86-mustdie }
@@ -397,27 +391,20 @@ jobs:
           path: guard
       - name: "perf: the same workloads without the guard and through it"
         shell: pwsh
-        run: >-
-          python tests/perf/bench.py --guard "$pwd\guard\${{ matrix.dir }}\MebetGuard.exe" --java "$env:JAVA_HOME"
-          --part ${{ matrix.part.id }} --label "windows ${{ matrix.arch }}" --json perf.json
+        run: python tests/perf/bench.py --guard "$pwd\guard\${{ matrix.dir }}\MebetGuard.exe" --java "$env:JAVA_HOME" --json perf.json
       - uses: actions/upload-artifact@v7
         with:
-          name: perf-windows-${{ matrix.arch }}-${{ matrix.part.id }}
+          name: perf-windows-${{ matrix.arch }}
           path: perf.json
 
   perf-linux:
     needs: ci-ok
-    name: perf linux ${{ matrix.arch }} · ${{ matrix.part.title }}
+    name: perf linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64]
-        part:  # bench.py PARTS
-          - { id: compute, title: "вычисления и игра" }
-          - { id: memory, title: "память, потоки, классы" }
-          - { id: native, title: "нативное" }
         include:
           - { arch: x64,   runner: ubuntu-24.04,     dir: x86-64-linux }
           - { arch: arm64, runner: ubuntu-24.04-arm, dir: arm64-linux }
@@ -434,26 +421,20 @@ jobs:
       - name: "perf: the same workloads without the guard and through it"
         run: |
           chmod +x guard/${{ matrix.dir }}/MebetGuard
-          python3 tests/perf/bench.py --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" \
-            --part ${{ matrix.part.id }} --label "linux ${{ matrix.arch }}" --json perf.json
+          python3 tests/perf/bench.py --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" --json perf.json
       - uses: actions/upload-artifact@v7
         with:
-          name: perf-linux-${{ matrix.arch }}-${{ matrix.part.id }}
+          name: perf-linux-${{ matrix.arch }}
           path: perf.json
 
   perf-macos:
     needs: ci-ok
-    name: perf macos ${{ matrix.arch }} · ${{ matrix.part.title }}
+    name: perf macos ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64]
-        part:  # bench.py PARTS
-          - { id: compute, title: "вычисления и игра" }
-          - { id: memory, title: "память, потоки, классы" }
-          - { id: native, title: "нативное" }
         include:
           - { arch: x64,   runner: macos-15-intel, dir: x86-64-macosx }
           - { arch: arm64, runner: macos-15,       dir: arm64-macosx }
@@ -470,31 +451,11 @@ jobs:
       - name: "perf: the same workloads without the guard and through it"
         run: |
           chmod +x guard/${{ matrix.dir }}/MebetGuard
-          python3 tests/perf/bench.py --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" \
-            --part ${{ matrix.part.id }} --label "macos ${{ matrix.arch }}" --json perf.json
+          python3 tests/perf/bench.py --guard "$PWD/guard/${{ matrix.dir }}/MebetGuard" --java "$JAVA_HOME" --json perf.json
       - uses: actions/upload-artifact@v7
         with:
-          name: perf-macos-${{ matrix.arch }}-${{ matrix.part.id }}
+          name: perf-macos-${{ matrix.arch }}
           path: perf.json
-
-  # The parts joined: one table per platform in this job's summary, as one machine per platform
-  # used to give. A part whose job failed is named in its platform's table; after a red ci-ok
-  # (perf skipped) there is nothing to join.
-  perf-report:
-    needs: [perf-windows, perf-linux, perf-macos]
-    if: ${{ !cancelled() && !contains(needs.*.result, 'skipped') }}
-    name: "perf · отчёт"
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: perf-*
-          path: perf
-      - name: "perf: one table per platform"
-        run: python3 tests/perf/bench.py --merge perf/*/perf.json
 
   # ======== 3. ci-ok — red if any e2e failed / was cancelled / skipped (= build failed) ======
   ci-ok:
