@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <utility>
 
 #include "core/range_set.hpp"
 #include "core/win_util.hpp"
@@ -47,7 +48,13 @@ struct Unloaded {
     bool id_known = false;
     bool unmapped = false;  // its image went through the unmap hook since (note_unmapped)
 };
-constexpr std::size_t kUnloadedKept = 32;
+constexpr std::size_t kUnloadedKept = 64;
+// Unloads remembered per base. A game that loads and unloads its libraries over and over (the churn) puts
+// one after another at the same base: the sweep found one there in its unload (rmi.dll), the next one
+// came and went in the same moment (jaas.dll), and with one entry per base its unload had replaced the
+// one asked for — the honest image was closed as hidden (Windows ARM64 runner). A few per base, so a
+// burst at one base cannot push out the others either.
+constexpr std::size_t kUnloadedPerBase = 4;
 
 struct Names {
     SRWLOCK lock = SRWLOCK_INIT;
@@ -173,17 +180,18 @@ void remove_unloading(std::uintptr_t base) {
     AcquireSRWLockExclusive(&n.lock);
     auto it = n.records.find(base);
     if (it != n.records.end()) {
-        // One entry per base (a library loaded and unloaded over and over keeps one), else the oldest:
-        // round-robin, a burst of unloads elsewhere pushed out the one a sweep was about to ask for,
-        // and a library caught between its unload notification and its unmap was closed as hidden.
-        std::size_t slot = 0;
+        // The oldest of this base's entries once it has kUnloadedPerBase, else the oldest of all: round-robin,
+        // a burst of unloads elsewhere pushed out the one a sweep was about to ask for, and a library caught
+        // between its unload notification and its unmap was closed as hidden.
+        std::size_t here = 0, oldest_here = kUnloadedKept, oldest = 0;
         for (std::size_t i = 0; i < kUnloadedKept; ++i) {
-            if (n.unloaded[i].base == base) {
-                slot = i;
-                break;
+            if (n.unloaded[i].base == base && n.unloaded[i].at_ms) {
+                ++here;
+                if (oldest_here == kUnloadedKept || n.unloaded[i].at_ms < n.unloaded[oldest_here].at_ms) oldest_here = i;
             }
-            if (n.unloaded[i].at_ms < n.unloaded[slot].at_ms) slot = i;
+            if (n.unloaded[i].at_ms < n.unloaded[oldest].at_ms) oldest = i;
         }
+        const std::size_t slot = here >= kUnloadedPerBase ? oldest_here : oldest;
         n.unloaded[slot] = Unloaded{base, GetTickCount64(), it->second.trust != trust::Trust::unknown, it->second.path,
                                     it->second.id, it->second.id_known};
         remove_locked(n, it);
@@ -230,25 +238,57 @@ bool same_id(const trust::FileIdentity& a, const trust::FileIdentity& b) {
 }  // namespace
 
 bool unloaded_recently_file(std::uintptr_t base, std::uint64_t max_age_ms, const std::wstring& path) {
-    Unloaded u;
-    if (path.empty() || !newest_unload(base, max_age_ms, &u) || !u.trusted) return false;
+    if (path.empty()) return false;
+    // Any trusted unload from this base within the age, not only the newest: in the churn the next
+    // library had come and gone at the same base before the sweep asked about the one it found.
+    Unloaded found[kUnloadedPerBase];
+    std::size_t count = 0;
+    {
+        Names& n = names();
+        AcquireSRWLockShared(&n.lock);
+        const std::uint64_t t = GetTickCount64();
+        for (const Unloaded& u : n.unloaded)
+            if (u.base == base && u.at_ms && t - u.at_ms <= max_age_ms && u.trusted && count < kUnloadedPerBase)
+                found[count++] = u;
+        ReleaseSRWLockShared(&n.lock);
+    }
+    if (!count) return false;
     trust::FileIdentity now{};
     if (!id_of(path, now)) return false;
-    trust::FileIdentity was = u.id;
-    // A record without an id (Windows 7, a volume without file ids): the file under its own name, by
-    // id too. Its name and the kernel's never compare: the record has the long normalized form, the
-    // kernel's keeps 8.3 components ("JOHNDO~1"), and the same file did not match itself.
-    if (!u.id_known && !id_of(u.path, was)) return false;
-    return same_id(now, was);
+    for (std::size_t i = 0; i < count; ++i) {
+        trust::FileIdentity was = found[i].id;
+        // A record without an id (Windows 7, a volume without file ids): the file under its own name, by
+        // id too. Its name and the kernel's never compare: the record has the long normalized form, the
+        // kernel's keeps 8.3 components ("JOHNDO~1"), and the same file did not match itself.
+        if (!found[i].id_known && !id_of(found[i].path, was)) continue;
+        if (same_id(now, was)) return true;
+    }
+    return false;
 }
 
 std::string describe_unload(std::uintptr_t base) {
-    Unloaded u;
-    if (!newest_unload(base, ~0ull, &u)) return "no unload from this base";
-    char buf[96];
-    std::snprintf(buf, sizeof(buf), "unload %llu ms ago, trusted %d id %d unmapped %d: ",
-                  static_cast<unsigned long long>(GetTickCount64() - u.at_ms), u.trusted, u.id_known, u.unmapped);
-    return buf + to_utf8(u.path);
+    Unloaded found[kUnloadedPerBase];
+    std::size_t count = 0;
+    {
+        Names& n = names();
+        AcquireSRWLockShared(&n.lock);
+        for (const Unloaded& u : n.unloaded)
+            if (u.base == base && u.at_ms && count < kUnloadedPerBase) found[count++] = u;
+        ReleaseSRWLockShared(&n.lock);
+    }
+    if (!count) return "no unload from this base";
+    for (std::size_t i = 1; i < count; ++i)  // newest first
+        for (std::size_t j = i; j > 0 && found[j].at_ms > found[j - 1].at_ms; --j) std::swap(found[j], found[j - 1]);
+    std::string out;
+    const std::uint64_t t = GetTickCount64();
+    for (std::size_t i = 0; i < count; ++i) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "%sunload %llu ms ago, trusted %d id %d unmapped %d: ", i ? "; " : "",
+                      static_cast<unsigned long long>(t - found[i].at_ms), found[i].trusted, found[i].id_known,
+                      found[i].unmapped);
+        out += buf + to_utf8(win::file_name_of(found[i].path));
+    }
+    return out;
 }
 
 void note_unmapped(std::uintptr_t base) {

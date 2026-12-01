@@ -53,14 +53,15 @@ bool pending_within(std::uintptr_t base, std::uint64_t max_ms);
 void remove_unloading(std::uintptr_t base);
 // A trusted module was unloaded from `base` within the last `max_age_ms`.
 bool unloaded_recently(std::uintptr_t base, std::uint64_t max_age_ms);
-// ... and the file at `path` now is the very file its record had judged — by file id, whatever form
+// ... and the file at `path` now is the very file one of the last few such unloads (not only the newest:
+// a game's churn puts one library after another at the same base) had judged — by file id, whatever form
 // the name takes (8.3, a mapped drive, a volume without a letter); a record without an id by the id of
 // the file under its own name.
 bool unloaded_recently_file(std::uintptr_t base, std::uint64_t max_age_ms, const std::wstring& path);
 // An image was unmapped at `base` (the unmap hook): if the loader had just unloaded a library from
 // there, its own image is gone now — whatever is mapped at that base later is another mapping.
 void note_unmapped(std::uintptr_t base);
-// Test builds: the newest unload from `base` in words, for a failed e2e run to say why.
+// Test builds: the unloads remembered from `base` (newest first) in words, for a failed e2e run to say why.
 std::string describe_unload(std::uintptr_t base);
 // The sweep's long wait for an image the loader is unloading (scans.cpp kUnmapDueMaxMs): a trusted module
 // unloaded from `base` less than `max_ms` ago whose record has a file id, the id `now` (read from the file
