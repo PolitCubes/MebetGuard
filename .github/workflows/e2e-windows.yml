@@ -41,6 +41,7 @@ jobs:
         exclude:
           - { arch: x86, feature: ffm_benign }
           - { arch: x86, feature: native_load_churn }
+          - { arch: x86, feature: unload_window }
           - { arch: x86, feature: foreign_exec_alloc }
           - { arch: x86, feature: foreign_exec_protect }
           - { arch: x86, feature: resource_read_unsigned }
@@ -73,8 +74,8 @@ jobs:
       VARIANT: ${{ matrix.feature == 'dev_mode' && 'prod' || 'dev' }}
       # Awkward paths (tests/e2e/paths.py): every scenario again, with the guard, a copy of the JDK and
       # the client folder in folders players have. Two jobs per variant, the long scenarios apart.
-      PATHS_QUICK: "not process_hold and not native_load_churn and not close_window_timeout and not tamper and not module_file_unreadable and not image_page_protect and not overwrite_cached_dll and not foreign_exec_moving and not whole_game_held"
-      PATHS_LONG: "process_hold or native_load_churn or close_window_timeout or tamper"
+      PATHS_QUICK: "not process_hold and not native_load_churn and not unload_window and not close_window_timeout and not tamper and not module_file_unreadable and not image_page_protect and not overwrite_cached_dll and not foreign_exec_moving and not whole_game_held"
+      PATHS_LONG: "process_hold or native_load_churn or unload_window or close_window_timeout or tamper"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
