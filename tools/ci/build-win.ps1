@@ -6,10 +6,17 @@ param(
   [Parameter(Mandatory = $true)][ValidateSet('x64', 'Win32', 'ARM64')][string]$Platform,
   [Parameter(Mandatory = $true)][ValidateSet('release', 'test', 'devtest')][string]$Kind,
   [Parameter(Mandatory = $true)][string]$Dir,  # x86-64-mustdie | x86-mustdie | arm64-mustdie
-  [string]$Dist = ''  # output root, dist/<kind> by default; build-win-all.ps1 gives each arch its own
+  [string]$Dist = '',  # output root, dist/<kind> by default; build-win-all.ps1 gives each arch its own
+  # Ninja in the arch's developer environment (vcvarsall) instead of the Visual Studio generator, with
+  # debug info inside the objects (/Z7): what a compiler cache needs. -Launcher: the cache (sccache).
+  [switch]$Ninja,
+  [string]$Launcher = ''
 )
 $ErrorActionPreference = 'Stop'
 $b = "build/$Dir-$Kind"
+# GlitchTip DSNs (CMake reads them from the environment) go into release builds only: a job that builds
+# both kinds passes them to every build, and a dev build is never shipped and must report nothing.
+if ($Kind -ne 'release') { Remove-Item env:MEBET_ERRORS_DSN, env:MEBET_REPORTS_DSN -ErrorAction Ignore }
 # The headers must be the target arch's own: a 64-bit JDK's jni.h on an x86 build declares JNICALL
 # empty, and then every JNI/JVMTI callback (Agent_OnLoad included) is __cdecl where the 32-bit JVM
 # calls __stdcall — the process dies in the VM before it starts.
@@ -47,16 +54,36 @@ if (-not $jdk) {
 }
 Write-Host "jdk: $jdk"
 # Quote the -D args: PowerShell does not expand $Kind in a bare token that starts with '-'.
-cmake -S . -B $b -G "Visual Studio 17 2022" -A $Platform "-DMEBET_BUILD_KIND=$Kind" "-DMEBET_JAVA_HOME=$jdk"
-if ($LASTEXITCODE) { throw "configure failed" }
-cmake --build $b --config Release --parallel
-if ($LASTEXITCODE) { throw "build failed" }
+if ($Ninja) {
+  # The compiler, linker and Ninja of the target arch, from this machine (x64): what -A gives the
+  # Visual Studio generator. Into this process only — each build-win.ps1 runs in its own.
+  $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+  $vcarch = @{ 'x64' = 'x64'; 'Win32' = 'x64_x86'; 'ARM64' = 'x64_arm64' }[$Platform]
+  $vars = cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" $vcarch >nul 2>&1 && set"
+  if ($LASTEXITCODE) { throw "vcvarsall $vcarch failed" }
+  foreach ($line in $vars) {
+    if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }
+  }
+  $cache = @()
+  if ($Launcher) { $cache = @("-DCMAKE_C_COMPILER_LAUNCHER=$Launcher", "-DCMAKE_CXX_COMPILER_LAUNCHER=$Launcher") }
+  cmake -S . -B $b -G Ninja -DCMAKE_BUILD_TYPE=Release -DMEBET_MSVC_Z7=ON "-DMEBET_BUILD_KIND=$Kind" "-DMEBET_JAVA_HOME=$jdk" @cache
+  if ($LASTEXITCODE) { throw "configure failed" }
+  cmake --build $b --parallel
+  if ($LASTEXITCODE) { throw "build failed" }
+  $bin = "$b/src/windows"
+} else {
+  cmake -S . -B $b -G "Visual Studio 17 2022" -A $Platform "-DMEBET_BUILD_KIND=$Kind" "-DMEBET_JAVA_HOME=$jdk"
+  if ($LASTEXITCODE) { throw "configure failed" }
+  cmake --build $b --config Release --parallel
+  if ($LASTEXITCODE) { throw "build failed" }
+  $bin = "$b/src/windows/Release"
+}
 
 $root = if ($Dist) { $Dist } else { "dist/$Kind" }
 $out = "$root/$Dir"
 New-Item -ItemType Directory -Force $out, "$root/symbols" | Out-Null
-Copy-Item "$b/src/windows/Release/MebetGuard.exe", "$b/src/windows/Release/MebetGuard.dll" $out
-Copy-Item "$b/src/windows/Release/*.pdb" "$root/symbols"
+Copy-Item "$bin/MebetGuard.exe", "$bin/MebetGuard.dll" $out
+Copy-Item "$bin/*.pdb" "$root/symbols"
 
 $arch = @{ 'x64' = 'x64'; 'Win32' = 'x86'; 'ARM64' = 'arm64' }[$Platform]
 $variant = @{ 'release' = 'prod'; 'devtest' = 'dev' }[$Kind]

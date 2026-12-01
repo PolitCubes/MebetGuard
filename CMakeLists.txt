@@ -51,7 +51,9 @@ set(MEBET_JNI_INCLUDES "${MEBET_JNI_INCLUDE}" "${MEBET_JNI_INCLUDE}/${MEBET_JNI_
 # --- Target OS / architecture for the generated tables ------------------------------------
 if(WIN32)
     set(MEBET_OS windows)
-    string(TOLOWER "${CMAKE_GENERATOR_PLATFORM}${CMAKE_VS_PLATFORM_NAME}" _plat)
+    # The Visual Studio generator names the arch (-A); with Ninja it is the compiler's own, set by the
+    # developer environment it runs in (vcvarsall x64_arm64): ARM64 has 8-byte pointers like x64.
+    string(TOLOWER "${CMAKE_GENERATOR_PLATFORM}${CMAKE_VS_PLATFORM_NAME}${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" _plat)
     if(_plat MATCHES "arm64")
         set(MEBET_ARCH arm64)
     elseif(_plat MATCHES "win32" OR CMAKE_SIZEOF_VOID_P EQUAL 4)
