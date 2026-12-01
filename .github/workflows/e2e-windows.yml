@@ -36,7 +36,7 @@ jobs:
   e2e:
     name: ${{ matrix.arch }} ${{ matrix.feature }}
     runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
-    timeout-minutes: ${{ startsWith(matrix.feature, 'paths-') && 45 || 25 }}
+    timeout-minutes: 40  # ВРЕМЕННО, НЕ ВЛИВАТЬ
     strategy:
       fail-fast: false
       matrix:
@@ -142,10 +142,16 @@ jobs:
           }
           if ($env:FEATURE -eq 'dev_mode') { $extra = @('--expect-dev-mode') }
           # -n 4: four tests at a time (see the top of this file); the log shows each as it ends.
-          python -m pytest tests/e2e -n 4 -v -rP --no-header --no-skip -k $select `
-            --guard "$pwd\guard\$env:DIR\MebetGuard.exe" --java "$env:JAVA_HOME" `
-            --untrusted-native "$pwd\fixtures\mebet_fake_cheat.dll" @extra
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # ВРЕМЕННО, НЕ ВЛИВАТЬ: 10 раз подряд, не останавливаясь на падении.
+          $failed = 0
+          for ($i = 1; $i -le 10; $i++) {
+            Write-Host "===== round $i ====="
+            python -m pytest tests/e2e -n 4 -v -rP --no-header --no-skip -k $select `
+              --guard "$pwd\guard\$env:DIR\MebetGuard.exe" --java "$env:JAVA_HOME" `
+              --untrusted-native "$pwd\fixtures\mebet_fake_cheat.dll" @extra
+            if ($LASTEXITCODE -ne 0) { $failed++; Write-Host "::error::round $i failed" }
+          }
+          if ($failed) { exit 1 }
       - name: crash report (faulting module, JVM hs_err, stack)
         if: failure()
         shell: pwsh
