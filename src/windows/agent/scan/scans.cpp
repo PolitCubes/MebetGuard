@@ -681,6 +681,15 @@ void sweep_memory(SweepMode mode) {
                                                                          : std::wstring();
                             gone = false;
                             stays = still_there(settled);
+                            // What came to the base meanwhile may be on its way out as well: the game loaded
+                            // another of its libraries there and unloaded it again (CI and locally, the churn:
+                            // jaas.dll gone, w2k_lsa_auth.dll mapped at its base, recorded, unloaded — still
+                            // mapped). Proven the same way as the first — its own unload, its file, not
+                            // unmapped since — it is left to the next sweep, which gives it its own time; a
+                            // cheat holding such an image is judged there once that time is up.
+                            trust::FileIdentity next{};
+                            if (stays && mapped_file_id(alloc, next) && modules::unmap_due(alloc, kUnmapDueMaxMs, next, nullptr))
+                                deferred = true;
                             if (config::kTestBuild) {
                                 MEMORY_BASIC_INFORMATION m{};
                                 const bool q = VirtualQuery(reinterpret_cast<void*>(alloc), &m, sizeof(m)) != 0;
