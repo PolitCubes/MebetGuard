@@ -39,6 +39,7 @@ FAILED = ("failed", "error")
 ICON = {"passed": "✅", "failed": "❌", "error": "❌", "xfail": "⚠️", "skipped": "⏭️"}
 LEGIT_SECTION, ATTACK_SECTION = "Игра работает (легитимные действия)", "Атаки"
 LIMIT = 950_000  # GitHub takes up to 1 MiB of summary per step
+COMMENT_MARK = "<!-- mebet-e2e-report -->"  # the PR comment the e2e-report job updates in place
 
 
 def num(n):
@@ -60,12 +61,13 @@ def text(s, limit=220):
 
 
 def column(r):
-    return (r.get("os", ""), r.get("arch", ""), r.get("build", "dev"))
+    """A platform: OS and arch. The build (dev / prod) is not a column of its own: the prod build runs a
+    few scenarios only (dev_mode, macOS start), and a column for them was mostly empty."""
+    return (r.get("os", ""), r.get("arch", ""))
 
 
 def column_name(c):
-    os_, arch, build = c
-    return "%s %s%s" % (OS_NAME.get(os_, os_), arch, " · prod" if build == "prod" else "")
+    return "%s %s" % (OS_NAME.get(c[0], c[0]), c[1])
 
 
 def column_order(c):
@@ -73,7 +75,7 @@ def column_order(c):
         i = PLATFORMS.index((c[0], c[1]))
     except ValueError:
         i = len(PLATFORMS)
-    return (i, c[2] != "dev", c)
+    return (i, c)
 
 
 def is_e2e_job(name):
@@ -90,6 +92,7 @@ class Jobs:
                 if line.strip():
                     self.jobs.append(json.loads(line))
         self.by_name = {j["name"]: j for j in self.jobs}
+        self.plain = False  # table cells without links (the PR comment: short enough to read)
         # The Windows groups in the order CI lists them ("windows · <group> / <arch> <shard>").
         self.group_order = []
         for j in self.jobs:
@@ -112,6 +115,8 @@ class Jobs:
         return None
 
     def link(self, label, rows):
+        if self.plain:
+            return label
         urls = {(self.of(r) or {}).get("html_url") for r in rows} - {None}
         return "[%s](%s)" % (label, urls.pop()) if len(urls) == 1 else label
 
@@ -130,10 +135,12 @@ def ok(r):
 
 
 def cases(rows):
-    """(where, scenario, privileges) -> {"baseline": row, "guarded": row} — the two sides of one case."""
+    """(platform, build, paths, scenario, privileges) -> {"baseline": row, "guarded": row}: the two sides
+    of one case."""
     out = OrderedDict()
     for r in rows:
-        key = (column(r), r.get("paths", ""), r.get("scenario") or r.get("check"), r.get("privileges", ""))
+        key = (column(r), r.get("build", "dev"), r.get("paths", ""), r.get("scenario") or r.get("check"),
+               r.get("privileges", ""))
         out.setdefault(key, {})[r.get("side") or "check"] = r
     return out
 
@@ -188,6 +195,8 @@ def code_legend(rows):
 
 def where(r, jobs):
     s = column_name(column(r))
+    if r.get("build") == "prod":
+        s += " · prod-сборка"
     if r.get("paths"):
         s += " · пути: " + r["paths"]
     j = jobs.of(r)
@@ -230,7 +239,10 @@ def never_ran(rows, scenarios):
     return out
 
 
-def render(rows, jobs, run_url="", scenarios=None):
+def render(rows, jobs, run_url="", scenarios=None, compact=False):
+    """The page: (for the summary, whole) — or with compact, the short one for the PR comment: no links in
+    the table cells, no case-by-case details (a link to the summary instead)."""
+    jobs.plain = compact
     main = [r for r in rows if not r.get("paths") and r.get("scenario")]
     path_rows = [r for r in rows if r.get("paths")]
     other = [r for r in rows if not r.get("paths") and not r.get("scenario")]
@@ -282,7 +294,7 @@ def render(rows, jobs, run_url="", scenarios=None):
                "клетке, см. `config/exit_codes.json`) или нейтрализовать. Легитимное действие должно работать "
                "и так, и так. ✅ — обе стороны как надо во всех вариантах прав (игра и атакующий — пользователь "
                "или админ); ⚠️ — известное ограничение Windows, тест его документирует; ❌ — не прошло; · — на "
-               "этой платформе не запускается. Клетка — ссылка на лог джоба.")
+               "этой платформе не запускается." + ("" if compact else " Клетка — ссылка на лог джоба."))
     legend = code_legend(rows)
     if legend:
         out += [">", "> Коды закрытия на этой странице: " + legend + "."]
@@ -377,6 +389,13 @@ def render(rows, jobs, run_url="", scenarios=None):
             out.append("| прочие проверки | %s |" % " | ".join(cells))
         out.append("")
 
+    if compact:
+        if run_url:
+            out += ["Каждая проверка словами («без стража → со стражем») и ссылки на логи — на странице "
+                    "[Summary прогона](%s), раздел «e2e»." % run_url, ""]
+        jobs.plain = False
+        return "\n".join(out) + "\n"
+
     # Every case in words, collapsed: what the attack did without the guard, how the guard answered.
     detail = ["<details><summary><b>Все проверки по отдельности</b> — %s пар «без стража → со стражем» "
               "(без неудобных путей)</summary>" % num(sum(1 for k, s in cases(main).items())), ""]
@@ -385,9 +404,10 @@ def render(rows, jobs, run_url="", scenarios=None):
             continue
         detail += ["#### %s" % sec, "", "| Сценарий | Где | Права | Без стража | Со стражем |", "|---|---|---|---|---|"]
         sc_cases = cases([r for sc in scens for r in by_scen[sc]])
-        for key, s in sorted(sc_cases.items(), key=lambda kv: (scens.index(kv[0][2]), column_order(kv[0][0]), kv[0][3])):
+        for key, s in sorted(sc_cases.items(),
+                             key=lambda kv: (scens.index(kv[0][3]), column_order(kv[0][0]), kv[0][1], kv[0][4])):
             r0 = next(iter(s.values()))
-            detail.append("| `%s` | %s | %s | %s | %s |" % (key[2], where(r0, jobs), text(r0.get("privileges")) or "—",
+            detail.append("| `%s` | %s | %s | %s | %s |" % (key[3], where(r0, jobs), text(r0.get("privileges")) or "—",
                                                           side_text(s.get("baseline")), side_text(s.get("guarded"))))
         detail.append("")
     detail += ["</details>", ""]
@@ -407,6 +427,7 @@ def main():
     ap.add_argument("--full", help="also write the whole page here, details included (for an artifact)")
     ap.add_argument("--harness", help="tests/e2e: its harness.py's scenarios — the page lists any without "
                                       "a verdict on an OS it is for")
+    ap.add_argument("--comment", help="also write the short page here (for the PR comment)")
     ap.add_argument("--run-url", default="")
     a = ap.parse_args()
     rows = load(a.results)
@@ -427,6 +448,9 @@ def main():
         print(page)
     if a.full:
         Path(a.full).write_text(full, encoding="utf-8")
+    if a.comment:
+        Path(a.comment).write_text(COMMENT_MARK + "\n" + render(rows, jobs, a.run_url, scenarios, compact=True),
+                                   encoding="utf-8")
     # The log gets the headline too, and the job is as red as the page: its check mark next to the PR
     # says the same as the page's title (ci-ok stays the gate).
     sys.stdout.reconfigure(encoding="utf-8")

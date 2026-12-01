@@ -753,6 +753,8 @@ jobs:
   # it never got a runner), each with the link to its log; then a table per Windows group — a row per
   # scenario, a column per platform, the guard's exit code in the cell — the awkward paths, and every
   # case "without the guard → with it" in words, collapsed. Red when the page is; ci-ok stays the gate.
+  # The same page, short (no case-by-case details), is a comment on the pull request: one comment,
+  # updated by every run — what a reviewer reads without opening the run.
   e2e-report:
     name: e2e-report
     if: always()
@@ -762,6 +764,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      pull-requests: write  # the comment
     steps:
       - uses: actions/checkout@v7
         with:
@@ -796,7 +799,35 @@ jobs:
           mkdir -p results
           # --harness: every scenario of tests/e2e/harness.py and its OSes — the page lists any without a verdict.
           python3 tools/ci/e2e_report.py results --jobs jobs.jsonl --harness tests/e2e --full e2e-report.md \
+            --comment e2e-comment.md \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+      # The short page on the pull request of this run (a pull_request run, or a manual run of a branch
+      # with an open one): the comment the mark at its top finds is updated, else one is made.
+      - name: the short page on the pull request
+        if: always() && hashFiles('e2e-comment.md') != ''
+        continue-on-error: true  # a pull request from a fork: no right to comment; the summary has it all
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          pr="$PR"
+          if [ -z "$pr" ]; then
+            pr=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          fi
+          if [ -z "$pr" ]; then
+            echo "no open pull request for $BRANCH: the run's summary only"
+            exit 0
+          fi
+          id=$(gh api --paginate "repos/$REPO/issues/$pr/comments" \
+                 --jq '.[] | select(.body | startswith("<!-- mebet-e2e-report -->")) | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@e2e-comment.md > /dev/null
+          else
+            gh api "repos/$REPO/issues/$pr/comments" -F body=@e2e-comment.md > /dev/null
+          fi
+          echo "pull request #$pr: the e2e report is in its comment"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
