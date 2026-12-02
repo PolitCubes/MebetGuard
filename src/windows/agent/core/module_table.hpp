@@ -65,12 +65,16 @@ void prove_identity(std::uintptr_t base, std::uint64_t serial, const trust::File
 void add_pending(std::uintptr_t base);
 bool pending_within(std::uintptr_t base, std::uint64_t max_ms);
 
-// For the sweep, which looks at an image across a little time: the serial the next record will be
-// above (taken before a lookup), and whether a record has been made at `base` since — the newest one
-// made there, kept after its removal: an image recorded and unmapped again between two looks (a library
-// loaded and unloaded within the settle window) was judged by the gate all the same.
-std::uint64_t current_serial();
-bool recorded_since(std::uintptr_t base, std::uint64_t serial_floor, Record* out);
+// For the sweep, which looks at an image across a little time (its record, then the image, then a settle
+// window): while `base` is watched, every record made there is noted — the mapping's name and the trust —
+// so the sweep can ask whether the gate judged that very image meanwhile, even if it was recorded and
+// unmapped again between two looks (a library loaded and unloaded within the settle window, another one
+// loaded at the same base right after). Nothing is kept once the watch ends.
+void watch(std::uintptr_t base);
+void unwatch(std::uintptr_t base);
+// A record made at the watched `base` since watch(), for the mapping `kernel_name` (any, when empty), with
+// a trust the gate allows.
+bool judged_while_watched(std::uintptr_t base, const std::wstring& kernel_name);
 
 // Lock-free lookups.
 bool find(std::uintptr_t addr, trust::Trust* t = nullptr, std::uintptr_t* base = nullptr);

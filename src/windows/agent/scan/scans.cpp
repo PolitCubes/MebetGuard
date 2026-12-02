@@ -312,6 +312,15 @@ bool still_there(Settled settled) {
     return !guard::closing() && !settled();
 }
 
+// The sweep's watch on a base (modules::watch) for as long as it judges the image there.
+struct WatchScope {
+    std::uintptr_t base;
+    explicit WatchScope(std::uintptr_t b) : base(b) { modules::watch(b); }
+    ~WatchScope() { modules::unwatch(base); }
+    WatchScope(const WatchScope&) = delete;
+    WatchScope& operator=(const WatchScope&) = delete;
+};
+
 // No image has its base at `alloc` any more.
 bool image_gone(std::uintptr_t alloc) {
     MEMORY_BASIC_INFORMATION m{};
@@ -479,9 +488,9 @@ void sweep_memory(SweepMode mode) {
             const auto alloc = reinterpret_cast<std::uintptr_t>(mbi.AllocationBase);
             if (alloc == last_image_base) continue;
             last_image_base = alloc;
-            // Before the record is looked up: a record made at this base from now on (recorded_since) is one
-            // the gate made while the walk was looking at this image.
-            const std::uint64_t serial_floor = modules::current_serial();
+            // From before its record is looked up to the end of this image's judgement: every record the gate
+            // makes at this base meanwhile is noted (judged_while_watched).
+            const WatchScope watching(alloc);
             modules::Record rec;
             std::uintptr_t owner = 0;
             if (modules::record_at(alloc, &rec)) {
@@ -551,10 +560,7 @@ void sweep_memory(SweepMode mode) {
                     return gone;
                 };
                 const bool stays = still_there(settled);
-                modules::Record made{};
-                const bool made_since = modules::recorded_since(alloc, serial_floor, &made);
-                const bool judged_meanwhile = made_since && made.trust != trust::Trust::unknown &&
-                                              (found.empty() || win::name_equals(found, made.kernel_name));
+                const bool judged_meanwhile = modules::judged_while_watched(alloc, found);
                 bool forgiven = !stays && !gone;
                 if (!stays && gone)
                     forgiven = judged_meanwhile ||
@@ -563,11 +569,11 @@ void sweep_memory(SweepMode mode) {
                 if (forgiven) continue;
                 if (config::kTestBuild) {  // test builds: why this image was not let go, so a failed e2e run says why
                     std::fprintf(stderr,
-                                 "[Mebet] hidden image %s: stays %d gone %d; its file %s; recorded since the look %d "
-                                 "(trust %d, %s); listed %d\n",
+                                 "[Mebet] hidden image %s: stays %d gone %d; its file %s; judged while watched %d "
+                                 "(any file %d); listed %d\n",
                                  to_utf8(found).c_str(), stays, gone,
-                                 mapped == INVALID_HANDLE_VALUE ? "not proven" : "proven, not allowed", made_since,
-                                 static_cast<int>(made.trust), to_utf8(made.kernel_name).c_str(), loader_knows(alloc));
+                                 mapped == INVALID_HANDLE_VALUE ? "not proven" : "proven, not allowed", judged_meanwhile,
+                                 modules::judged_while_watched(alloc, std::wstring()), loader_knows(alloc));
                     std::fflush(stderr);
                 }
             }

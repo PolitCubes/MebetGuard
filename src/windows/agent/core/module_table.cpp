@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <map>
+#include <vector>
 
 #include "core/range_set.hpp"
 #include "core/win_util.hpp"
@@ -37,10 +38,20 @@ struct Names {
     SRWLOCK lock = SRWLOCK_INIT;
     std::map<std::uintptr_t, Record> records;
     std::map<std::uintptr_t, std::uint64_t> pending;  // base → when its judging started (ms)
-    // The newest record made at each base, kept after it is removed (recorded_since). One per base the
-    // process has ever had a module at: a few hundred at most.
-    std::map<std::uintptr_t, Record> last_added;
+    // Bases the sweep is looking at (watch), and every record made at each of them since: its mapping's
+    // name and its trust. Dropped when the watch ends.
+    struct Made {
+        trust::Trust trust;
+        std::wstring kernel_name;
+    };
+    std::map<std::uintptr_t, std::vector<Made>> watched;
 };
+
+// A record has just been made at `base` (under the lock): a watch on that base notes it.
+void note_made(Names& n, std::uintptr_t base, const Record& rec) {
+    auto w = n.watched.find(base);
+    if (w != n.watched.end()) w->second.push_back(Names::Made{rec.trust, rec.kernel_name});
+}
 
 std::atomic<Names*> g_names{nullptr};
 Names& names() { return once(g_names); }
@@ -97,22 +108,37 @@ void add(std::uintptr_t base, std::size_t size, trust::Trust t, const std::wstri
     Record rec{base, size, t, path, g_serial.fetch_add(1, std::memory_order_relaxed) + 1,
                id ? *id : trust::FileIdentity{}, id != nullptr};
     rec.kernel_name = std::move(kernel_name);  // for the sweep's swap check
-    n.last_added[base] = rec;
+    note_made(n, base, rec);
     n.records[base] = std::move(rec);
     n.pending.erase(base);
     ReleaseSRWLockExclusive(&n.lock);
 }
 
-std::uint64_t current_serial() { return g_serial.load(std::memory_order_acquire); }
-
-bool recorded_since(std::uintptr_t base, std::uint64_t serial_floor, Record* out) {
+void watch(std::uintptr_t base) {
     Names& n = names();
+    AcquireSRWLockExclusive(&n.lock);
+    n.watched[base].clear();
+    ReleaseSRWLockExclusive(&n.lock);
+}
+
+void unwatch(std::uintptr_t base) {
+    Names& n = names();
+    AcquireSRWLockExclusive(&n.lock);
+    n.watched.erase(base);
+    ReleaseSRWLockExclusive(&n.lock);
+}
+
+bool judged_while_watched(std::uintptr_t base, const std::wstring& kernel_name) {
+    Names& n = names();
+    bool judged = false;
     AcquireSRWLockShared(&n.lock);
-    auto it = n.last_added.find(base);
-    const bool made = it != n.last_added.end() && it->second.serial > serial_floor;
-    if (made && out) *out = it->second;
+    auto w = n.watched.find(base);
+    if (w != n.watched.end())
+        for (const Names::Made& m : w->second)
+            if (m.trust != trust::Trust::unknown && (kernel_name.empty() || win::name_equals(kernel_name, m.kernel_name)))
+                judged = true;
     ReleaseSRWLockShared(&n.lock);
-    return made;
+    return judged;
 }
 
 void add_pending(std::uintptr_t base) {
@@ -154,7 +180,7 @@ std::uint64_t add_if_absent(std::uintptr_t base, std::size_t size, trust::Trust 
         ranges().add(base, base + size, Payload{t, base}, false);
         Record rec{base, size, t, path, serial, id ? *id : trust::FileIdentity{}, id != nullptr};
         rec.kernel_name = std::move(kernel_name);
-        n.last_added[base] = rec;
+        note_made(n, base, rec);
         n.records[base] = std::move(rec);
     }
     ReleaseSRWLockExclusive(&n.lock);
