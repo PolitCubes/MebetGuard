@@ -107,6 +107,7 @@ class Ctx:
         self.untrusted_native = Path(untrusted_native).resolve() if untrusted_native else None
         self.classes = self.work / "classes"
         self.marker_jar = self.work / "mebet-marker.jar"
+        self.target_jar = self.work / "mebet-target.jar"  # the target's classes as a jar to run (-jar)
         self.native = None  # filled by build_fixtures()
         self.extension = None  # the AppInit/AppCert helper exe
         self.extension_dll = None  # the library it registers (the same source)
@@ -740,6 +741,11 @@ def build_fixtures(ctx):
     if ctx.java_feature >= 22:
         _javac(ctx, [HERE / "target" / "MebetFfm.java"], ctx.classes)
         ctx.ffm = True
+    # The same classes as a jar that names its main class: the other way to start a program (-jar).
+    r, out, _ = run_cmd([ctx.tool("jar"), "cfe", ctx.target_jar, "MebetTarget", "-C", ctx.classes, "."],
+                        os.environ.copy(), 120)
+    if r != 0:
+        raise RuntimeError("jar (target) failed:\n" + out)
 
     tmp = ctx.work / "marker"
     tmp.mkdir(parents=True, exist_ok=True)
@@ -1204,6 +1210,15 @@ SCENARIOS = [
         title="Опция JVM не из списка: свой системный загрузчик классов (-Djava.system.class.loader)",
         marker="ATTACK system class loader ran",
         build=lambda ctx, native, jar: dict(jvm_args=["-Djava.system.class.loader=MebetMarkerLoader"])),
+    # The same option behind -jar: the JDK goes on reading options there, up to the jar itself, so it
+    # is in force all the same. The launcher never starts the game from a jar: -jar is not on the
+    # list either, and what stands after it is judged like everything before it. (What the harness
+    # adds after the jar — "-cp <classes> MebetTarget" — is the program's arguments here.)
+    _sc(id="jvm_options_after_jar", kind="attack", module="jvm_options", guard="close:foreign_agent_arg",
+        title="Опция JVM не из списка после -jar (JDK читает опции и за ним)",
+        marker="ATTACK system class loader ran",
+        build=lambda ctx, native, jar: dict(
+            jvm_args=["-jar", "-Djava.system.class.loader=MebetMarkerLoader", str(ctx.target_jar)])),
     # A library put into the process before any of the guard's code (LD_PRELOAD): its constructor runs
     # whatever happens — that is the proof it got in — and the game must not start after it.
     _sc(id="preload_foreign", kind="attack", module="posix_preload", os={"linux"}, needs_native=True,

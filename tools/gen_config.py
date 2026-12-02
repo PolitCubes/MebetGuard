@@ -327,8 +327,11 @@ def gen_hashes(config_dir, target_os, arch):
 
 # Options no entry of jvm_options.json may allow, even by a prefix that covers them: agents,
 # attach, other JVM libraries, classes put before the game's, options read from files, commands
-# the JVM runs, diagnostics that open the VM. The allowlist cannot be widened into them by mistake.
+# the JVM runs, diagnostics that open the VM, and the ways to start a program other than by its
+# main class (the guard closes those before it looks at the list: src/common/jvm_args.cpp). The
+# allowlist cannot be widened into them by mistake.
 NEVER_JVM = (
+    "-jar", "-m", "--module",
     "-javaagent", "-agentpath", "-agentlib", "-Xrun", "-Xdebug", "-Xbootclasspath", "-Xshare",
     "--patch-module", "--upgrade-module-path", "--module-path", "-p", "--limit-modules",
     "-XX:+EnableDynamicAgentLoading", "-XX:-DisableAttachMechanism", "-XX:+StartAttachListener",

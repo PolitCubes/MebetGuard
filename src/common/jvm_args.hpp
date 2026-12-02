@@ -8,6 +8,10 @@
 // Every option before the main class is either one of the kinds below that the jvm_agents
 // module judges (agents, attach, JVM libraries from elsewhere) or an entry of the built-in
 // allowlist (config/jvm_options.json); anything else is `unlisted`, for the jvm_options module.
+//
+// The options are read exactly as far as the JDK reads them: up to the first argument without
+// '-'. So -jar does not end them (the JDK goes on to the jar itself), and it is not on the list
+// either, like -m and --module: the launcher starts the game by its main class and nothing else.
 #pragma once
 
 #include <string>
@@ -24,7 +28,7 @@ enum class Kind {
     attach_enabling,  // -XX:+EnableDynamicAgentLoading, -XX:-DisableAttachMechanism, …
     options_file,     // -XX:VMOptionsFile=, -XX:Flags= — options read from a file
     jvm_location,     // -XXaltjvm=, -Dsun.boot.library.path= — JVM libraries from elsewhere
-    unlisted,         // any other option that config/jvm_options.json does not allow
+    unlisted,         // any other option that config/jvm_options.json does not allow; -jar, -m, --module
 };
 
 struct Finding {

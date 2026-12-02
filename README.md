@@ -36,8 +36,8 @@ JVM вместо `javaw.exe`, **одна библиотека-агент** ра�
 - посторонние файлы рядом с exe, DLL с системными именами рядом с exe, в папке Java и
   natives, чужие `-agentpath` / `-agentlib` / `-javaagent` / `-Xrun` — закрыть;
 - опции JVM — только из вшитого списка (`config/jvm_options.json`: опции профилей и лаунчера); любая
-  другая опция до главного класса (`-Xbootclasspath/a`, `-Djava.system.class.loader`, `--patch-module`, …) —
-  закрыть (Windows, Linux, macOS);
+  другая опция до главного класса (`-Xbootclasspath/a`, `-Djava.system.class.loader`, `--patch-module`, …)
+  и запуск не главным классом (`-jar`, `-m`) — закрыть (Windows, Linux, macOS);
 - всё, что попало в процесс раньше агента: модули, исполняемая память, потоки.
 
 **Во время игры (Windows)**

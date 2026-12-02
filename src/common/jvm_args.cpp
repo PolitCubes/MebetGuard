@@ -26,9 +26,6 @@ bool takes_separate_value(std::string_view a) {
     return false;
 }
 
-// Options after which the next argument starts the application (-jar file, -m module).
-bool ends_options(std::string_view a) { return a == "-jar" || a == "-m" || a == "--module"; }
-
 std::string strip_options(std::string_view v, char sep) {
     const auto pos = v.find(sep);
     return std::string(pos == std::string_view::npos ? v : v.substr(0, pos));
@@ -117,12 +114,28 @@ Inspection inspect(const std::vector<std::string>& argv) {
         auto add = [&](Kind k, std::string target) { r.findings.push_back({k, i, std::string(a), std::move(target)}); };
 
         if (a.empty()) continue;
-        if (a[0] != '-') {  // main class
+        if (a[0] != '-') {  // the main class; behind -jar, the jar
             r.first_app_arg = i;
             break;
         }
-        if (ends_options(a)) {
-            r.first_app_arg = i + 1 < static_cast<int>(argv.size()) ? i + 1 : -1;
+        // The launcher starts the game by its main class from the class path. The other ways to name
+        // the program are not on the list: a jar's manifest opens packages and starts an agent with
+        // no option at all.
+        if (a == "-jar") {
+            // Not the end of the options: the JDK reads them on, up to the jar itself (java.c,
+            // ParseArguments), and so does this loop — an option there is judged like any other.
+            add(Kind::unlisted, std::string(a));
+            continue;
+        }
+        const bool module_next = a == "-m" || a == "--module";
+        if (module_next || starts(a, "--module=")) {
+            // Here the JDK does stop: the module is the next argument, or the text after '='.
+            add(Kind::unlisted, module_next ? std::string(a) : std::string("--module"));
+            if (!module_next) {
+                r.first_app_arg = i;
+            } else if (i + 1 < static_cast<int>(argv.size())) {
+                r.first_app_arg = i + 1;
+            }
             break;
         }
         if (takes_separate_value(a)) {
@@ -136,10 +149,6 @@ Inspection inspect(const std::vector<std::string>& argv) {
             }
             ++i;
             continue;
-        }
-        if (starts(a, "--module=")) {
-            r.first_app_arg = i;
-            break;
         }
 
         if (starts(a, "-agentpath:")) {
