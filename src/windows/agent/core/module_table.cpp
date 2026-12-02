@@ -37,6 +37,9 @@ struct Names {
     SRWLOCK lock = SRWLOCK_INIT;
     std::map<std::uintptr_t, Record> records;
     std::map<std::uintptr_t, std::uint64_t> pending;  // base → when its judging started (ms)
+    // The newest record made at each base, kept after it is removed (recorded_since). One per base the
+    // process has ever had a module at: a few hundred at most.
+    std::map<std::uintptr_t, Record> last_added;
 };
 
 std::atomic<Names*> g_names{nullptr};
@@ -94,9 +97,22 @@ void add(std::uintptr_t base, std::size_t size, trust::Trust t, const std::wstri
     Record rec{base, size, t, path, g_serial.fetch_add(1, std::memory_order_relaxed) + 1,
                id ? *id : trust::FileIdentity{}, id != nullptr};
     rec.kernel_name = std::move(kernel_name);  // for the sweep's swap check
+    n.last_added[base] = rec;
     n.records[base] = std::move(rec);
     n.pending.erase(base);
     ReleaseSRWLockExclusive(&n.lock);
+}
+
+std::uint64_t current_serial() { return g_serial.load(std::memory_order_acquire); }
+
+bool recorded_since(std::uintptr_t base, std::uint64_t serial_floor, Record* out) {
+    Names& n = names();
+    AcquireSRWLockShared(&n.lock);
+    auto it = n.last_added.find(base);
+    const bool made = it != n.last_added.end() && it->second.serial > serial_floor;
+    if (made && out) *out = it->second;
+    ReleaseSRWLockShared(&n.lock);
+    return made;
 }
 
 void add_pending(std::uintptr_t base) {
@@ -120,6 +136,7 @@ bool pending_within(std::uintptr_t base, std::uint64_t max_ms) {
 std::uint64_t add_if_absent(std::uintptr_t base, std::size_t size, trust::Trust t, const std::wstring& path,
                             const trust::FileIdentity* id) {
     if (!base || !size) return 0;
+    std::wstring kernel_name = win::mapped_file_name(reinterpret_cast<void*>(base));  // before the lock, as add()
     Names& n = names();
     std::uint64_t serial = 0;
     AcquireSRWLockExclusive(&n.lock);
@@ -135,7 +152,10 @@ std::uint64_t add_if_absent(std::uintptr_t base, std::size_t size, trust::Trust 
     if (!others && n.records.find(base) == n.records.end()) {
         serial = g_serial.fetch_add(1, std::memory_order_relaxed) + 1;
         ranges().add(base, base + size, Payload{t, base}, false);
-        n.records[base] = Record{base, size, t, path, serial, id ? *id : trust::FileIdentity{}, id != nullptr};
+        Record rec{base, size, t, path, serial, id ? *id : trust::FileIdentity{}, id != nullptr};
+        rec.kernel_name = std::move(kernel_name);
+        n.last_added[base] = rec;
+        n.records[base] = std::move(rec);
     }
     ReleaseSRWLockExclusive(&n.lock);
     return serial;

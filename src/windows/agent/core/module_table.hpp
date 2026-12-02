@@ -65,6 +65,13 @@ void prove_identity(std::uintptr_t base, std::uint64_t serial, const trust::File
 void add_pending(std::uintptr_t base);
 bool pending_within(std::uintptr_t base, std::uint64_t max_ms);
 
+// For the sweep, which looks at an image across a little time: the serial the next record will be
+// above (taken before a lookup), and whether a record has been made at `base` since — the newest one
+// made there, kept after its removal: an image recorded and unmapped again between two looks (a library
+// loaded and unloaded within the settle window) was judged by the gate all the same.
+std::uint64_t current_serial();
+bool recorded_since(std::uintptr_t base, std::uint64_t serial_floor, Record* out);
+
 // Lock-free lookups.
 bool find(std::uintptr_t addr, trust::Trust* t = nullptr, std::uintptr_t* base = nullptr);
 // Frames to skip when looking for the module that asked for memory (ТЗ §5: skip

@@ -479,6 +479,9 @@ void sweep_memory(SweepMode mode) {
             const auto alloc = reinterpret_cast<std::uintptr_t>(mbi.AllocationBase);
             if (alloc == last_image_base) continue;
             last_image_base = alloc;
+            // Before the record is looked up: a record made at this base from now on (recorded_since) is one
+            // the gate made while the walk was looking at this image.
+            const std::uint64_t serial_floor = modules::current_serial();
             modules::Record rec;
             std::uintptr_t owner = 0;
             if (modules::record_at(alloc, &rec)) {
@@ -495,6 +498,11 @@ void sweep_memory(SweepMode mode) {
                 if (owner == alloc || !modules::record_at(owner, &old)) continue;
                 modules::remove_if(owner, old.serial);
             }
+            // The walk read this region a moment ago; its record was looked up only now. A module's record
+            // outlives its image — it goes after the unmap (module_table.hpp) — so in this order, record
+            // first and image after, an image still mapped now really was unrecorded; one gone by now was
+            // unmapped in between, and a recorded module's record went right after it. Nothing to judge.
+            if (code_image_gone(alloc)) continue;
             if (!config::enabled(config::Module::hidden_images)) continue;
             if (modules::pending_within(alloc, pending_max_ms())) continue;  // its file is being judged
             if (wow64_layer_image(alloc)) continue;
@@ -528,9 +536,12 @@ void sweep_memory(SweepMode mode) {
                 // Neither recorded nor listed (at start-up as well: other threads load meanwhile). A
                 // hidden image stays so. A library in the middle of loading does not: a moment later its
                 // map hook has recorded it or the loader lists it — or the gate refused it and it is gone.
-                // (One being unloaded is still recorded: module_table.hpp.) Gone is forgiven only for a
-                // file proven to be the one that was mapped, and allowed by the trust engine — never by a
-                // name alone: the file found under a name a moment later can be another one.
+                // (One being unloaded is still recorded: module_table.hpp.) Gone without ever being seen
+                // recorded is forgiven for the image the gate judged allowed and recorded at this base
+                // while the walk looked — the same mapping, by the name the kernel gave for it then and
+                // now: a library loaded and unloaded again between two looks (the churn) — or for a file
+                // proven to be the one that was mapped, and allowed by the trust engine. Never by a name
+                // alone: the file found under a name a moment later can be another one.
                 const HANDLE mapped = open_mapped_file(alloc);
                 bool gone = false;
                 auto settled = [&] {
@@ -540,13 +551,23 @@ void sweep_memory(SweepMode mode) {
                     return gone;
                 };
                 const bool stays = still_there(settled);
+                modules::Record made{};
+                const bool made_since = modules::recorded_since(alloc, serial_floor, &made);
+                const bool judged_meanwhile = made_since && made.trust != trust::Trust::unknown &&
+                                              (found.empty() || win::name_equals(found, made.kernel_name));
                 bool forgiven = !stays && !gone;
-                if (!stays && gone) forgiven = mapped != INVALID_HANDLE_VALUE && trust::decide(mapped, found).verdict.allowed;
+                if (!stays && gone)
+                    forgiven = judged_meanwhile ||
+                               (mapped != INVALID_HANDLE_VALUE && trust::decide(mapped, found).verdict.allowed);
                 if (mapped != INVALID_HANDLE_VALUE) CloseHandle(mapped);
                 if (forgiven) continue;
                 if (config::kTestBuild) {  // test builds: why this image was not let go, so a failed e2e run says why
-                    std::fprintf(stderr, "[Mebet] hidden image %s: stays %d gone %d; its file %s\n", to_utf8(found).c_str(),
-                                 stays, gone, mapped == INVALID_HANDLE_VALUE ? "not proven" : "proven, not allowed");
+                    std::fprintf(stderr,
+                                 "[Mebet] hidden image %s: stays %d gone %d; its file %s; recorded since the look %d "
+                                 "(trust %d, %s); listed %d\n",
+                                 to_utf8(found).c_str(), stays, gone,
+                                 mapped == INVALID_HANDLE_VALUE ? "not proven" : "proven, not allowed", made_since,
+                                 static_cast<int>(made.trust), to_utf8(made.kernel_name).c_str(), loader_knows(alloc));
                     std::fflush(stderr);
                 }
             }
