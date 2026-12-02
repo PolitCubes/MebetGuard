@@ -970,6 +970,8 @@ def run_scenario(ctx, sc, mode, variant=(None, None)):
 #         with SeDebugPrivilege opens any process: the test is xfail, it documents the limit).
 # marker: the attack worked / the legit action ran.
 # proof:  regexes the guarded output must contain — the attack really was attempted there.
+# quiet:  regexes the guarded output must not contain — the guard said of an honest action what it
+#         says of an attack, even if the game lived through it this time.
 # privs:  Windows privilege variants — "game" (game user / admin) or "game_other" (× the other
 #         program user / admin, for attacks from another program).
 # expect(game, other) -> overrides of {guard, proof, baseline} for one variant; baseline
@@ -1005,6 +1007,7 @@ def _sc(**kw):
     kw.setdefault("needs_native", False)
     kw.setdefault("needs_ffm", False)
     kw.setdefault("proof", [])
+    kw.setdefault("quiet", [])
     kw.setdefault("privs", "game")
     kw.setdefault("ingame", False)         # the attack runs inside the started game (an action)
     kw.setdefault("needs_dev_mode", False)
@@ -1158,6 +1161,15 @@ SCENARIOS = [
     _sc(id="module_file_unreadable", kind="legit", module="module_trust", os=WIN, guard="allow", timeout=60,
         title="Файл загруженной библиотеки стал нечитаемым (права сменились)", marker="TARGET did unreadable-module",
         build=lambda ctx, native, jar: dict(action="unreadable-module " + str(ctx.java_home / "bin" / "sunmscapi.dll"))),
+    # A library in use moved aside by its own program (an updater: a loaded file cannot be replaced, so
+    # it is renamed). The image is the one that was judged, its file is the same file under another
+    # name: the record stays with it. A record dropped for the name left the library with none while it
+    # was judged again as an image no hook had recorded — and a thread that started in it meanwhile
+    # closed the game.
+    _sc(id="module_renamed_in_use", kind="legit", module="hidden_images", os=WIN, needs_ffm=True, guard="allow",
+        timeout=90, title="Файл загруженной библиотеки переименован (обновление на ходу), в ней стартуют потоки",
+        marker="TARGET did ffm-rename-loaded", quiet=[r"\[Mebet\] image no hook recorded"],
+        build=lambda ctx, native, jar: dict(action="ffm-rename-loaded 12", iters=2)),
     # The icon or the version of an unsigned file, read as a file dialog does: the file is mapped as an
     # image that can run no code (LoadLibraryEx AS_IMAGE_RESOURCE) — no module to judge.
     _sc(id="resource_read_unsigned", kind="legit", module="module_trust", os=WIN, needs_ffm=True, needs_native=True,
@@ -1315,6 +1327,19 @@ SCENARIOS = [
         build=lambda ctx, native, jar: dict(action="ffm-blind-image " + str(ctx.java_home / "bin" / "sunmscapi.dll"),
                                             iters=40, extra_env={"MEBET_TEST_BLIND_IMAGE": "sunmscapi.dll",
                                                                  "MEBET_TEST_BLIND_PATCH": "1"})),
+    # The same with a library of Windows itself (System32's dbghelp.dll, copied under a name of its own).
+    # On Windows on Arm such a file is ARM64X: next to its code for this machine it carries the changes
+    # that make its x64 view, in the very table that lists the places the kernel rewrites. A comparison
+    # that gave up on a table with such a record compared no system library there at all, and this image
+    # was admitted on its file's verdict alone.
+    _sc(id="image_past_hooks_system_not_file", kind="attack", module="image_origin", os=WIN, needs_ffm=True,
+        ingame=True, guard="close:image_patched", timeout=60, marker="TARGET exit",
+        proof=[r"TARGET did ffm-blind-image",
+               r"\[Mebet\] image is not its file: .*mebet-sysimage\.dll entrance=\w+ differs"],
+        title="Образ системной DLL отображён мимо хуков, а код в нём не из её файла: обход не записывает его",
+        build=lambda ctx, native, jar: dict(action="ffm-blind-system-copy mebet-sysimage.dll", iters=40,
+                                            extra_env={"MEBET_TEST_BLIND_IMAGE": "mebet-sysimage.dll",
+                                                       "MEBET_TEST_BLIND_PATCH": "1"})),
     # Code written from outside and kept moving (probe remote_code_moving): found once, closed.
     _sc(id="foreign_exec_moving", kind="attack", module="foreign_exec_memory", os=WIN, ingame=True, needs_admin=True,
         guard="close:foreign_code", timeout=60, probe="remote_code_moving", marker="TARGET exit",
@@ -1618,6 +1643,10 @@ def guard_ok(ctx, sc, guarded, exp=None):
             return False, "через гвард не доработало (exit %s)" % guarded["exit"]
         if not attack_seen(sc, guarded):
             return False, "через гвард действие не выполнилось: нет %r" % sc["marker"]
+        for rx in sc["quiet"]:
+            m = re.search(rx, guarded["out"])
+            if m:
+                return False, "страж принял честное действие за чужое: %r" % m.group(0)
         return True, "работает, страж не мешает"
 
     if g == "known_limit":

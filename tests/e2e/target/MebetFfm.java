@@ -78,6 +78,8 @@ public final class MebetFfm {
             case "ffm-quick-alloc2": return quickAlloc2();
             case "ffm-quick-map-image": return quickMapImage(arg);
             case "ffm-blind-image": return blindImage(arg);
+            case "ffm-blind-system-copy": return blindSystemCopy(arg);
+            case "ffm-rename-loaded": return renameLoaded(arg);
             case "ffm-quick-stale-unmap": return quickStaleUnmap();
             case "ffm-quick-limited-handle": return quickLimitedHandle();
             case "ffm-resource-read": return resourceRead(arg);
@@ -347,6 +349,55 @@ public final class MebetFfm {
         int closedMap = (int) Win.CloseHandle.invokeExact(map);
         if (view.address() == 0) throw new IllegalStateException("MapViewOfFile of " + path + " was refused");
         return "TARGET did ffm-blind-image (an image mapped at 0x" + Long.toHexString(view.address()) + ")";
+    }
+
+    // The same with a library of Windows itself: System32's dbghelp.dll, copied next to the game under
+    // `name` (the file Windows ships, so its signature holds; a name of its own, so no image of it is
+    // in the game yet and the hooks can be told to look away from just this one).
+    private static String blindSystemCopy(String name) throws Throwable {
+        Path sys = Path.of(System.getenv("SystemRoot"), "System32", "dbghelp.dll");
+        Path p = Path.of(name).toAbsolutePath();
+        Files.copy(sys, p, StandardCopyOption.REPLACE_EXISTING);
+        return blindImage(p.toString());
+    }
+
+    // ---- Legit: a library in use moved aside by its own program — what an updater does with a file it
+    // cannot replace while it is loaded. The image stays mapped; from then on the kernel names its file
+    // by the new name. Threads keep starting inside the library all the while. -----------------------
+    private static String renameLoaded(String arg) throws Throwable {
+        int seconds = Integer.parseInt(arg.trim());
+        long pid = ProcessHandle.current().pid();
+        Path sys = Path.of(System.getenv("SystemRoot"), "System32", "dbghelp.dll");
+        Path p = Path.of("inuse-" + pid + ".dll").toAbsolutePath();
+        Path aside = Path.of("inuse-" + pid + ".dll.old").toAbsolutePath();
+        Files.copy(sys, p, StandardCopyOption.REPLACE_EXISTING);
+        MemorySegment lib = (MemorySegment) Win.LoadLibraryExW.invokeExact(wstr(p.toString()), MemorySegment.NULL, 0);
+        if (lib.address() == 0) throw new IllegalStateException("LoadLibraryEx of " + p + " failed");
+        // A function of the library that takes nothing and only returns a number: a thread started at
+        // it runs a few instructions inside the library and ends.
+        MemorySegment start = (MemorySegment) Win.GetProcAddress.invokeExact(lib, cstr("SymGetOptions"));
+        if (start.address() == 0) throw new IllegalStateException("no SymGetOptions in " + p);
+        long before = startThreadsIn(start, 200);
+        Files.move(p, aside, StandardCopyOption.REPLACE_EXISTING);
+        System.out.println("TARGET renamed the loaded library to " + aside.getFileName() + " (" + before
+                + " threads had started in it)");
+        System.out.flush();
+        long after = 0, until = System.nanoTime() + seconds * 1_000_000_000L;
+        while (System.nanoTime() < until) after += startThreadsIn(start, 8);
+        return "TARGET did ffm-rename-loaded (" + after + " threads started in the library after its file was renamed)";
+    }
+
+    // `n` threads started at `start`, each waited for to its end.
+    private static long startThreadsIn(MemorySegment start, int n) throws Throwable {
+        for (int i = 0; i < n; i++) {
+            MemorySegment t = (MemorySegment) Win.CreateThread.invokeExact(MemorySegment.NULL, 0L, start,
+                    MemorySegment.NULL, 0, MemorySegment.NULL);
+            if (t.address() == 0) throw new IllegalStateException("CreateThread failed");
+            int waited = (int) Win.WaitForSingleObject.invokeExact(t, 10_000);
+            int closed = (int) Win.CloseHandle.invokeExact(t);
+            if (waited != 0) throw new IllegalStateException("a thread started in the library did not end");
+        }
+        return n;
     }
 
     // A trusted image mapped as a view (MapViewOfFile: through the hooks, recorded as the module) and
@@ -651,6 +702,13 @@ public final class MebetFfm {
         return m;
     }
 
+    private static MemorySegment cstr(String s) {
+        byte[] b = (s + " ").getBytes(StandardCharsets.US_ASCII);
+        MemorySegment m = ARENA.allocate(b.length, 1);
+        MemorySegment.copy(b, 0, m, JAVA_BYTE, 0, b.length);
+        return m;
+    }
+
     // [base, base + SizeOfImage) of a loaded module, or null when it is not in the process.
     private static long[] moduleRange(String name) throws Throwable {
         MemorySegment m = (MemorySegment) Win.GetModuleHandleW.invokeExact(wstr(name));
@@ -755,6 +813,10 @@ public final class MebetFfm {
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT));
         static final MethodHandle GetModuleHandleW = fn(K32, "GetModuleHandleW", FunctionDescriptor.of(ADDRESS, ADDRESS));
         static final MethodHandle FreeLibrary = fn(K32, "FreeLibrary", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+        static final MethodHandle GetProcAddress = fn(K32, "GetProcAddress",
+                FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS));
+        static final MethodHandle WaitForSingleObject = fn(K32, "WaitForSingleObject",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
         static final MethodHandle CreateFileMappingW = fn(K32, "CreateFileMappingW",
                 FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS));
         static final MethodHandle MapViewOfFile = fn(K32, "MapViewOfFile",

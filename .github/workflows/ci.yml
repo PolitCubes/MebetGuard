@@ -357,7 +357,7 @@ jobs:
     with:
       group: игра работает (легит)
       shards: >-
-        [{"name": "legit", "features": ["clean_launch", "thread_churn", "jit_hot", "trusted_native_load", "ffm_benign", "process_hold", "native_load_churn", "unload_window", "resource_read_unsigned", "module_file_unreadable"]}]
+        [{"name": "legit", "features": ["clean_launch", "thread_churn", "jit_hot", "trusted_native_load", "ffm_benign", "process_hold", "native_load_churn", "unload_window", "resource_read_unsigned", "module_file_unreadable", "module_renamed_in_use"]}]
 
   # The start of the JVM, and the OS's own extension points: there the library is in the process before
   # any of the game's code, so only the wrapper's mitigation policy can stop it (HKLM-wide, so
@@ -379,7 +379,7 @@ jobs:
     with:
       group: чужие модули и чужой код в памяти
       shards: >-
-        [{"name": "code", "features": ["module_trust_load", "jvm_agent_module", "jvm_agent_renamed", "ex_image_map", "overwrite_cached_dll", "cached_dll_patched_inplace", "cached_dll_patched_mapped", "image_past_hooks", "image_past_hooks_trusted", "image_past_hooks_not_file", "foreign_exec_alloc", "foreign_exec_protect", "ex_exec_alloc", "stale_unmap_exec", "limited_handle_exec", "image_page_protect", "foreign_exec_moving", "image_patch_outside", "image_exec_page_outside", "image_exec_page_guarded"]}]
+        [{"name": "code", "features": ["module_trust_load", "jvm_agent_module", "jvm_agent_renamed", "ex_image_map", "overwrite_cached_dll", "cached_dll_patched_inplace", "cached_dll_patched_mapped", "image_past_hooks", "image_past_hooks_trusted", "image_past_hooks_not_file", "image_past_hooks_system_not_file", "foreign_exec_alloc", "foreign_exec_protect", "ex_exec_alloc", "stale_unmap_exec", "limited_handle_exec", "image_page_protect", "foreign_exec_moving", "image_patch_outside", "image_exec_page_outside", "image_exec_page_guarded"]}]
 
   # Linux and macOS: a job per arch running every scenario of the OS (-k "not dev_mode": harness.py
   # deselects the ones not for this OS), and one job running all five awkward-path variants one after
