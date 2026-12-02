@@ -363,7 +363,9 @@ jobs:
       shards: >-
         [{"name": "legit-1", "features": ["clean_launch", "thread_churn", "jit_hot", "trusted_native_load", "ffm_benign", "process_hold", "native_load_churn", "unload_window", "resource_read_unsigned", "module_file_unreadable"]},
          {"name": "legit-2", "features": ["clean_launch", "thread_churn", "jit_hot", "trusted_native_load", "ffm_benign", "process_hold", "native_load_churn", "unload_window", "resource_read_unsigned", "module_file_unreadable"]},
-         {"name": "legit-3", "features": ["clean_launch", "thread_churn", "jit_hot", "trusted_native_load", "ffm_benign", "process_hold", "native_load_churn", "unload_window", "resource_read_unsigned", "module_file_unreadable"]}]
+         {"name": "legit-3", "features": ["clean_launch", "thread_churn", "jit_hot", "trusted_native_load", "ffm_benign", "process_hold", "native_load_churn", "unload_window", "resource_read_unsigned", "module_file_unreadable"]},
+         {"name": "legit-4", "features": ["clean_launch", "thread_churn", "jit_hot", "trusted_native_load", "ffm_benign", "process_hold", "native_load_churn", "unload_window", "resource_read_unsigned", "module_file_unreadable"]},
+         {"name": "legit-5", "features": ["clean_launch", "thread_churn", "jit_hot", "trusted_native_load", "ffm_benign", "process_hold", "native_load_churn", "unload_window", "resource_read_unsigned", "module_file_unreadable"]}]
 
   # The start of the JVM, and the OS's own extension points: there the library is in the process before
   # any of the game's code, so only the wrapper's mitigation policy can stop it (HKLM-wide, so
