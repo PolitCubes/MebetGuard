@@ -164,10 +164,8 @@ VOID NTAPI on_loader_event(ULONG reason, const nt::LdrDllNotificationData* data,
     // frozen worker never carries out. The loader always calls this on a thread with its TLS in place.
     watchdog::check_from_hook();
     const auto base = reinterpret_cast<std::uintptr_t>(data->DllBase);
-    if (reason == nt::kLdrDllNotificationUnloaded) {
-        modules::remove_unloading(base);
-        return;
-    }
+    // Unloaded: nothing to do. The image is still mapped — the loader unmaps it next — and its record
+    // goes with the view, in the unmap hook (module_table.hpp).
     if (reason != nt::kLdrDllNotificationLoaded) return;
     if (modules::find(base)) return;  // mapped through our hook: already decided
     // Mapped past the hooks (a direct system call, a view another process mapped): decide now. The DLL
@@ -290,7 +288,9 @@ bool on_image_view(HANDLE section, void* base, SIZE_T size) {
     return false;
 }
 
-void on_view_unmapped(void* base) { modules::remove(reinterpret_cast<std::uintptr_t>(base)); }
+void on_view_unmapped(void* base, std::uint64_t serial) {
+    modules::remove_if(reinterpret_cast<std::uintptr_t>(base), serial);
+}
 
 void register_loader_notifications() {
     const auto& a = nt::api();

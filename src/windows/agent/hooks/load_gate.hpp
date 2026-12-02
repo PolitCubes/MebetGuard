@@ -20,7 +20,9 @@ void on_section_created(HANDLE section);
 
 // NtMapViewOfSection of an image into our process succeeded. false = unmap and deny.
 bool on_image_view(HANDLE section, void* base, SIZE_T size);
-void on_view_unmapped(void* base);
+// The view at `base` is unmapped (the real call succeeded): its record goes — only the record it had
+// before the unmap (`serial`), not one another thread made for a new image at that base meanwhile.
+void on_view_unmapped(void* base, std::uint64_t serial);
 
 // LdrRegisterDllNotification: accounting and report, no veto (ТЗ §5).
 void register_loader_notifications();

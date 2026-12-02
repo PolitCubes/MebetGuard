@@ -39,10 +39,11 @@ nt::NtMapViewOfSectionExFn real_NtMapViewOfSectionEx = nullptr;
 nt::NtUnmapViewOfSectionExFn real_NtUnmapViewOfSectionEx = nullptr;
 nt::NtAllocateVirtualMemoryExFn real_NtAllocateVirtualMemoryEx = nullptr;
 
-// Test builds: MEBET_TEST_UNMAP_DELAY_MS=<ms> holds back the unmap of a library the loader is unloading
-// (an image whose record its unload notification has already dropped) for that long. The image then
-// stays mapped, unrecorded and unlisted — the window a thread descheduled between the loader's unload
-// notification and its unmap leaves on a busy machine, made long and certain (e2e unload_window).
+// Test builds: MEBET_TEST_UNMAP_DELAY_MS=<ms> holds back the unmap of a judged library's view (the
+// loader unloading it) for that long. The image then stays mapped after the loader has announced the
+// unload and dropped it from its list — the window a thread descheduled between the notification and its
+// unmap leaves on a busy machine, made long and certain (e2e unload_window): the record, which lives as
+// long as the view, must carry the image through it. Not the guard's own resource views (unknown trust).
 // Read once at install; release builds never read it (config::kTestBuild in the condition itself).
 DWORD g_test_unmap_delay_ms = 0;
 
@@ -256,38 +257,26 @@ NTSTATUS NTAPI hook_NtMapViewOfSectionEx(HANDLE section, HANDLE process, PVOID* 
 template <typename Real>
 NTSTATUS unmap_view(HANDLE process, PVOID base, Real real) {
     if (tls_ready()) watchdog::check_from_hook();
-    if (guard::shutting_down() || !base) return real();
+    if (guard::shutting_down() || !base || !execguard::is_current_process(process)) return real();
     const auto addr = reinterpret_cast<std::uintptr_t>(base);
-    if (config::kTestBuild && g_test_unmap_delay_ms && execguard::is_current_process(process) && !modules::find(addr)) {
-        MEMORY_BASIC_INFORMATION m{};
-        if (VirtualQuery(base, &m, sizeof(m)) && m.Type == MEM_IMAGE && m.AllocationBase == base)
-            Sleep(g_test_unmap_delay_ms);  // see g_test_unmap_delay_ms
-    }
-    // The kernel takes any address inside the view, so the module is found by range and
-    // forgotten by its own base: forgotten by the address the caller passed, a view unmapped
-    // through an address in its middle stayed in the table with its trust.
+    // The kernel takes any address inside the view, so the module is found by range — and its record as
+    // it is now, before the unmap, is the one forgotten after it (module_table.hpp: a record lives as
+    // long as its view). By the address the caller passed, a view unmapped through an address in its
+    // middle stayed in the table with its trust; by the base alone, the record of a new image another
+    // thread mapped there between the real unmap and this went instead.
     std::uintptr_t module_base = 0;
-    const bool is_module = modules::find(addr, nullptr, &module_base);
-    if (!execguard::is_current_process(process)) return real();
-    if (!is_module && !exec::find(addr)) {
-        // An image nothing here records: a library the loader is unloading (its record left at the
-        // notification) — or anything else. Its unload record learns that its own image is gone, so an
-        // image mapped at that base afterwards (past the hooks) gets no long wait as one "about to go"
-        // (scans.cpp kUnmapDueMaxMs). By the view's own base, whatever address inside it was passed.
-        MEMORY_BASIC_INFORMATION m{};
-        const std::uintptr_t image = VirtualQuery(base, &m, sizeof(m)) && m.Type == MEM_IMAGE
-                                         ? reinterpret_cast<std::uintptr_t>(m.AllocationBase)
-                                         : 0;
-        const NTSTATUS s = real();
-        if (image && nt::ok(s)) modules::note_unmapped(image);
-        return s;
-    }
+    modules::Record rec{};
+    const bool is_module = modules::find(addr, nullptr, &module_base) && modules::record_at(module_base, &rec);
+    if (config::kTestBuild && g_test_unmap_delay_ms && is_module && rec.trust != trust::Trust::unknown &&
+        module_base == addr)
+        Sleep(g_test_unmap_delay_ms);  // see g_test_unmap_delay_ms
+    if (!is_module && !exec::find(addr)) return real();
     std::uintptr_t begin = 0, end = 0;
     const bool range = execguard::allocation_range(addr, &begin, &end);
     const NTSTATUS s = real();
     if (nt::ok(s)) {
         if (range) exec::forget(begin, end);
-        if (is_module) gate::on_view_unmapped(reinterpret_cast<void*>(module_base));
+        if (is_module) gate::on_view_unmapped(reinterpret_cast<void*>(module_base), rec.serial);
     }
     return s;
 }

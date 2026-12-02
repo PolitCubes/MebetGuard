@@ -3,6 +3,20 @@
 // Address ranges of every image the guard has accepted (loader modules, KnownDLLs, the
 // agent, the wrapper). Used by the hooks to find "who asked" and by the sweeps to tell a
 // registered image from a hidden one (ТЗ §5).
+//
+// A record lives exactly as long as its view. It is made when the view is mapped and judged (the map
+// hook; the loader's load notification or a sweep for an image mapped past the hooks) and goes when
+// that view is unmapped: in the unmap hook, once the real unmap has succeeded, by the serial taken
+// before it (remove_if) — so a new image another thread mapped at the same base meanwhile keeps its own
+// record. A view unmapped past the hooks leaves its record behind; the sweep drops a record whose image
+// is gone, and one whose base now holds another file (scans.cpp record_holds).
+//
+// Not at the loader's unload notification: the loader announces an unload a moment before it unmaps
+// the image, and a record dropped there left a mapped, judged library unrecorded for that moment —
+// exactly what a hidden image looks like. Every honest unload was a race the sweep had to excuse (a
+// settle window, an unload history per base, a long wait proven by file id and code hash), and each
+// excuse lost a race of its own on a busy machine (native_load_churn: one library's unload record
+// overwritten by its neighbour's at the same base).
 #pragma once
 
 #include <cstdint>
@@ -40,6 +54,8 @@ std::uint64_t add_if_absent(std::uintptr_t base, std::size_t size, trust::Trust 
                             const trust::FileIdentity* id = nullptr);
 // The record of the module at `base`, if any.
 bool record_at(std::uintptr_t base, Record* out);
+// Removes the record at `base` only if it is still the one with `serial`: the unmap hook (the record
+// its view had before the unmap) and the sweep (a record it found stale or gone).
 void remove_if(std::uintptr_t base, std::uint64_t serial);
 // The sweep has proven which file the record `serial` at `base` (made without an id) is about.
 void prove_identity(std::uintptr_t base, std::uint64_t serial, const trust::FileIdentity& id);
@@ -48,25 +64,6 @@ void prove_identity(std::uintptr_t base, std::uint64_t serial, const trust::File
 // never opens) must not leave an image unjudged. Cleared by add() and remove().
 void add_pending(std::uintptr_t base);
 bool pending_within(std::uintptr_t base, std::uint64_t max_ms);
-// The loader's unload notification: removes the module and remembers that it went, and whether it
-// was trusted — its image stays mapped for a moment after the notification.
-void remove_unloading(std::uintptr_t base);
-// A trusted module was unloaded from `base` within the last `max_age_ms`.
-bool unloaded_recently(std::uintptr_t base, std::uint64_t max_age_ms);
-// ... and the file at `path` now is the very file its record had judged — by file id, whatever form
-// the name takes (8.3, a mapped drive, a volume without a letter); a record without an id by the id of
-// the file under its own name.
-bool unloaded_recently_file(std::uintptr_t base, std::uint64_t max_age_ms, const std::wstring& path);
-// An image was unmapped at `base` (the unmap hook): if the loader had just unloaded a library from
-// there, its own image is gone now — whatever is mapped at that base later is another mapping.
-void note_unmapped(std::uintptr_t base);
-// Test builds: the newest unload from `base` in words, for a failed e2e run to say why.
-std::string describe_unload(std::uintptr_t base);
-// The sweep's long wait for an image the loader is unloading (scans.cpp kUnmapDueMaxMs): a trusted module
-// unloaded from `base` less than `max_ms` ago whose record has a file id, the id `now` (read from the file
-// mapped at `base`) is that very file, and its image has not been unmapped since. `deadline_ms` (tick
-// count) is when that unload is `max_ms` old: the image is waited for until then, however many sweeps.
-bool unmap_due(std::uintptr_t base, std::uint64_t max_ms, const trust::FileIdentity& now, std::uint64_t* deadline_ms);
 
 // Lock-free lookups.
 bool find(std::uintptr_t addr, trust::Trust* t = nullptr, std::uintptr_t* base = nullptr);
