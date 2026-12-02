@@ -403,7 +403,16 @@ void record_judged_image(std::uintptr_t alloc, const trust::Decision& d) {
     const std::size_t extent = win::image_extent(alloc);
     if (!extent || !still_it()) return;
     const std::uint64_t serial = modules::add_if_absent(alloc, extent, d.verdict.trust, d.facts.path, &d.facts.identity);
-    if (serial && !still_it()) modules::remove_if(alloc, serial);
+    if (!serial) return;  // a hook recorded it meanwhile
+    if (!still_it()) {
+        modules::remove_if(alloc, serial);
+        return;
+    }
+    if (config::kTestBuild) {  // test builds: the sweep, not a hook, admitted this image (e2e image_past_hooks_trusted)
+        std::fprintf(stderr, "[Mebet] image no hook recorded, admitted: %s (%s)\n", to_utf8(d.facts.path).c_str(),
+                     trust::trust_name(d.verdict.trust));
+        std::fflush(stderr);
+    }
 }
 
 void judge_unrecorded_image(std::uintptr_t alloc, const char* when) {

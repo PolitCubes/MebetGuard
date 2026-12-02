@@ -379,7 +379,7 @@ jobs:
     with:
       group: чужие модули и чужой код в памяти
       shards: >-
-        [{"name": "code", "features": ["module_trust_load", "jvm_agent_module", "ex_image_map", "overwrite_cached_dll", "foreign_exec_alloc", "foreign_exec_protect", "ex_exec_alloc", "stale_unmap_exec", "limited_handle_exec", "image_page_protect", "foreign_exec_moving", "image_patch_outside"]}]
+        [{"name": "code", "features": ["module_trust_load", "jvm_agent_module", "ex_image_map", "overwrite_cached_dll", "image_past_hooks", "image_past_hooks_trusted", "foreign_exec_alloc", "foreign_exec_protect", "ex_exec_alloc", "stale_unmap_exec", "limited_handle_exec", "image_page_protect", "foreign_exec_moving", "image_patch_outside"]}]
 
   # Linux and macOS: a job per arch running every scenario of the OS (-k "not dev_mode": harness.py
   # deselects the ones not for this OS), and one job running all five awkward-path variants one after

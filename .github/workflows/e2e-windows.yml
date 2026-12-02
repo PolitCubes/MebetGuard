@@ -68,7 +68,8 @@ jobs:
       X86_UNSUPPORTED: >-
         ffm_benign native_load_churn unload_window foreign_exec_alloc foreign_exec_protect
         resource_read_unsigned ex_exec_alloc ex_image_map stale_unmap_exec limited_handle_exec
-        image_page_protect overwrite_cached_dll whole_game_held whole_game_held_ended whole_game_held_new
+        image_page_protect overwrite_cached_dll image_past_hooks image_past_hooks_trusted
+        whole_game_held whole_game_held_ended whole_game_held_new
         tamper_freeze_guard tamper_kill_guard tamper_unload_guard tamper_jam_sweep
         inject_apc_queue inject_apc_queue_all inject_apc_special inject_apc_special_all
     steps:

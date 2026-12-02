@@ -272,6 +272,8 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `foreign_threads` | special user APC: `NtQueueApcThreadEx`, без экспортированной функции | закрыть (слой, который увидит) | 213/215/227 | ✅ (Windows x64/arm64) |
 | `foreign_threads` | перехват потока: контекст работающего потока уведён на загрузчик и возвращён | закрыть (слой, который увидит) | 210/213/215/227 | ✅ (Windows) |
 | `hidden_images` | ручной маппинг: образ из файла кладёт ядро (`NtCreateSection` SEC_IMAGE + `NtMapViewOfSection`), лоадер не участвует | закрыть | 214/213/215/227 | ✅ (Windows x64) |
+| `hidden_images` | образ неподписанной DLL отображён мимо хуков и оставлен в игре, без потока (хуки «не видят» файл: `MEBET_TEST_BLIND_IMAGE` тестовой сборки) — отвечает только обход, судит по файлу | закрыть | 214 | ✅ (Windows x64/arm64) |
+| `hidden_images` | образ библиотеки самой Java отображён так же: файл разрешён | пустить, записать | — | ✅ (Windows x64/arm64) |
 | `foreign_threads` | библиотека загружена лоадером, её экспорт запущен потоком мимо лоадера | закрыть | 213/215/227 | ✅ (Windows x64/arm64) |
 | `extension_point_disable` | `AppCertDlls`: систему заставляет грузить библиотеку в каждый новый процесс | не пустить или закрыть | 210 | ✅ (Windows, админ) |
 | `extension_point_disable` | `AppInit_DLLs`: библиотеку грузит `user32` игры | не пустить или закрыть | 210 | ✅ (Windows, админ) |

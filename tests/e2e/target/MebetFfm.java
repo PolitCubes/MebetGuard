@@ -76,6 +76,7 @@ public final class MebetFfm {
             case "ffm-jam-sweep": return jamSweep();
             case "ffm-quick-alloc2": return quickAlloc2();
             case "ffm-quick-map-image": return quickMapImage(arg);
+            case "ffm-blind-image": return blindImage(arg);
             case "ffm-quick-stale-unmap": return quickStaleUnmap();
             case "ffm-quick-limited-handle": return quickLimitedHandle();
             case "ffm-resource-read": return resourceRead(arg);
@@ -327,6 +328,24 @@ public final class MebetFfm {
                 0, PAGE_READONLY, MemorySegment.NULL, 0);
         if (view.address() == 0) throw new IllegalStateException("MapViewOfFile3 was refused");
         return "TARGET did ffm-quick-map-image (an unsigned image mapped at 0x" + Long.toHexString(view.address()) + ")";
+    }
+
+    // The image of a file mapped by CreateFileMapping(SEC_IMAGE) + MapViewOfFile and left mapped while the
+    // game runs on. With the guard's hooks made to look away from that file (a test build's
+    // MEBET_TEST_BLIND_IMAGE) it is an image no hook has judged or recorded — what a direct system call
+    // or a view mapped by another process leaves in the game: only the sweep can answer for it.
+    private static String blindImage(String path) throws Throwable {
+        MemorySegment file = (MemorySegment) Win.CreateFileW.invokeExact(wstr(path), GENERIC_READ | GENERIC_EXECUTE,
+                FILE_SHARE_READ, MemorySegment.NULL, OPEN_EXISTING, 0, MemorySegment.NULL);
+        if (file.address() == 0 || file.address() == -1L) throw new IllegalStateException("cannot open " + path);
+        MemorySegment map = (MemorySegment) Win.CreateFileMappingW.invokeExact(file, MemorySegment.NULL,
+                PAGE_READONLY | SEC_IMAGE, 0, 0, MemorySegment.NULL);
+        int closedFile = (int) Win.CloseHandle.invokeExact(file);
+        if (map.address() == 0) throw new IllegalStateException("CreateFileMapping(SEC_IMAGE) of " + path + " was refused");
+        MemorySegment view = (MemorySegment) Win.MapViewOfFile.invokeExact(map, FILE_MAP_READ, 0, 0, 0L);
+        int closedMap = (int) Win.CloseHandle.invokeExact(map);
+        if (view.address() == 0) throw new IllegalStateException("MapViewOfFile of " + path + " was refused");
+        return "TARGET did ffm-blind-image (an image mapped at 0x" + Long.toHexString(view.address()) + ")";
     }
 
     // A trusted image mapped as a view (MapViewOfFile: through the hooks, recorded as the module) and

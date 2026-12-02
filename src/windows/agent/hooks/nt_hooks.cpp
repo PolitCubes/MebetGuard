@@ -19,6 +19,7 @@
 #include "hooks/exec_guard.hpp"
 #include "hooks/load_gate.hpp"
 #include "strings.hpp"
+#include "trust/file_identity.hpp"
 
 // The CRT's index of this module's implicit TLS block (tlssup).
 extern "C" unsigned long _tls_index;
@@ -46,6 +47,17 @@ nt::NtAllocateVirtualMemoryExFn real_NtAllocateVirtualMemoryEx = nullptr;
 // long as the view, must carry the image through it. Not the guard's own resource views (unknown trust).
 // Read once at install; release builds never read it (config::kTestBuild in the condition itself).
 DWORD g_test_unmap_delay_ms = 0;
+
+// Test builds: MEBET_TEST_BLIND_IMAGE=<file name> makes the section and view hooks look away from images
+// of a file with that name — neither judged nor recorded: to the guard, what an image mapped past its
+// hooks is (a direct system call, a view another process mapped). The sweep must find it and judge it by
+// its file (e2e image_past_hooks, image_past_hooks_trusted). Read once at install; release builds never
+// read it.
+std::wstring* g_test_blind_image = nullptr;
+
+bool test_blind(const std::wstring& path) {
+    return config::kTestBuild && g_test_blind_image && iequals_ascii(win::file_name_of(path), *g_test_blind_image);
+}
 
 // Canary tokens: an argument pointer only the self-check passes (ТЗ §7 «канарейка»).
 // With our hook in place the call never reaches the kernel; without it the kernel sees
@@ -117,6 +129,7 @@ NTSTATUS create_section(PHANDLE section, ULONG allocation, HANDLE file, Real rea
     if (!image_attributes(allocation) || !file || guard::shutting_down() || gate::own_read_on_this_thread()) {
         return real();  // fast path
     }
+    if (config::kTestBuild && g_test_blind_image && test_blind(trust::final_path(file))) return real();
     if (!gate::on_image_section(file)) return kAccessDenied;
     const NTSTATUS s = real();
     if (nt::ok(s) && section) gate::on_section_created(*section);
@@ -208,6 +221,11 @@ NTSTATUS map_view(const char* operation, HANDLE section, HANDLE process, PVOID* 
         return s;
     }
     if (k == View::code_image) {
+        if (config::kTestBuild && g_test_blind_image && test_blind(win::mapped_file_name(lbase))) {
+            exec::op_end(op);  // see g_test_blind_image: mapped, and neither judged nor recorded
+            give_back(out_base, out_size);
+            return s;
+        }
         // A trusted view is recorded as a module; a handle we cannot prove is the game's own may not
         // plant one, so an image on such a handle is taken back rather than recorded.
         if (!confirmed || !gate::on_image_view(section, lbase, lsize)) {
@@ -464,6 +482,8 @@ bool install(std::string* failed) {
     if (config::kTestBuild) {
         const std::wstring delay = win::env(L"MEBET_TEST_UNMAP_DELAY_MS");
         g_test_unmap_delay_ms = delay.empty() ? 0 : static_cast<DWORD>(std::wcstoul(delay.c_str(), nullptr, 10));
+        const std::wstring blind = win::env(L"MEBET_TEST_BLIND_IMAGE");
+        if (!blind.empty()) g_test_blind_image = new std::wstring(blind);
     }
     const auto& a = nt::api();
     real_NtCreateSection = a.NtCreateSection;

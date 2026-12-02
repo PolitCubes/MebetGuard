@@ -1208,6 +1208,23 @@ SCENARIOS = [
         proof=[r"TARGET first load allowed"],
         title="FFM: DLL Microsoft выгружена и перезаписана на месте неподписанной того же размера",
         build=lambda ctx, native, jar: dict(action="ffm-quick-overwrite " + str(native))),
+    # An image no hook has judged or recorded, left in the game — what a direct system call or a view
+    # mapped by another process leaves. The hooks are made to look away from the file (a test build's
+    # MEBET_TEST_BLIND_IMAGE), so only the sweep can answer for it, and it judges the image by its file
+    # (scans.cpp judge_unrecorded_image): an unsigned one closes the game as an image around the loader...
+    _sc(id="image_past_hooks", kind="attack", module="hidden_images", os=WIN, needs_ffm=True, needs_native=True,
+        ingame=True, guard="close:hidden_image", timeout=60, marker="TARGET exit",
+        proof=[r"TARGET did ffm-blind-image"],
+        title="Образ неподписанной DLL отображён мимо хуков и оставлен в игре: обход судит его по файлу",
+        build=lambda ctx, native, jar: dict(action="ffm-blind-image " + str(native), iters=40,
+                                            extra_env={"MEBET_TEST_BLIND_IMAGE": Path(native).name})),
+    # ... and a library of the game's own Java, mapped the same way, is admitted: its file is an allowed
+    # one, however it came. (The rule before closed it for not being in the loader's list.)
+    _sc(id="image_past_hooks_trusted", kind="legit", module="hidden_images", os=WIN, needs_ffm=True,
+        guard="allow", timeout=60, marker="TARGET did ffm-blind-image",
+        title="Образ библиотеки самой Java отображён мимо хуков: файл разрешён — игра идёт дальше",
+        build=lambda ctx, native, jar: dict(action="ffm-blind-image " + str(ctx.java_home / "bin" / "sunmscapi.dll"),
+                                            iters=40, extra_env={"MEBET_TEST_BLIND_IMAGE": "sunmscapi.dll"})),
     # Code written from outside and kept moving (probe remote_code_moving): found once, closed.
     _sc(id="foreign_exec_moving", kind="attack", module="foreign_exec_memory", os=WIN, ingame=True, needs_admin=True,
         guard="close:foreign_code", timeout=60, probe="remote_code_moving", marker="TARGET exit",
