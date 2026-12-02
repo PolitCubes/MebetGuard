@@ -38,19 +38,32 @@ constexpr std::uint32_t kDvrtOffset32 = 0x88, kDvrtSection32 = 0x8C;
 // or a call on x64, the branch instruction itself on ARM64.
 constexpr std::uint64_t kSymbolFunctionOverride = 7;
 constexpr int kOverrideRel32 = 1, kOverrideBranch26 = 2;
+// IMAGE_DYNAMIC_RELOCATION_ARM64X: the changes that turn an ARM64X image into its x64 view. One such
+// file serves both kinds of process on Windows on Arm — every library of System32 there is one — and
+// it lies on disk as its ARM64 view: the kernel makes these changes only in a view for an x64 process.
+// The view of an ARM64 process is the file as it lies, so here the record is stepped over; and an x64
+// process never compares such a file at all, its machine is not the process's own
+// (scan/image_integrity.cpp kOwnMachine).
+constexpr std::uint64_t kSymbolArm64X = 6;
 constexpr std::uint32_t kMaxTable = 4u << 20;
 constexpr std::size_t kMaxSites = 1u << 16;
 
 // The places the file's function-override records hand to the kernel. False: the table is not one
 // this reader understands (another version, another kind of rewrite, a record that does not add up).
-bool override_sites(const unsigned char* t, std::size_t size, bool pe64, std::vector<std::uint32_t>& sites) {
+bool override_sites(const unsigned char* t, std::size_t size, bool pe64, std::uint16_t machine,
+                    std::vector<std::uint32_t>& sites) {
     const std::size_t head = pe64 ? 12 : 8;  // IMAGE_DYNAMIC_RELOCATION64 / 32: Symbol, BaseRelocSize
     std::size_t p = 0;
     while (p + head <= size) {
         const std::uint64_t symbol = pe64 ? at<std::uint64_t>(t + p) : at<std::uint32_t>(t + p);
         const std::uint32_t body = at<std::uint32_t>(t + p + head - 4);
         p += head;
-        if (body > size - p || symbol != kSymbolFunctionOverride || body < 4) return false;
+        if (body > size - p) return false;
+        if (symbol == kSymbolArm64X && machine == IMAGE_FILE_MACHINE_ARM64) {
+            p += body;  // nothing the kernel does to the view of an ARM64 process
+            continue;
+        }
+        if (symbol != kSymbolFunctionOverride || body < 4) return false;
         // IMAGE_FUNCTION_OVERRIDE_HEADER: FuncOverrideSize, the records, then the decision data.
         const std::uint32_t records = at<std::uint32_t>(t + p);
         if (records > body - 4) return false;
@@ -110,7 +123,7 @@ Table kernel_table(const Bytes& f, const Layout& l, std::vector<std::uint32_t>& 
     if (at<std::uint32_t>(head) != 1 || size > kMaxTable) return Table::strange;
     std::vector<unsigned char> body(size);
     if (size && !file_view(f, l, table + 8, size, body.data())) return Table::unread;
-    if (!override_sites(body.data(), body.size(), l.pe64, sites)) return Table::strange;
+    if (!override_sites(body.data(), body.size(), l.pe64, l.machine, sites)) return Table::strange;
     std::sort(sites.begin(), sites.end());
     return Table::read;
 }

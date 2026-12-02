@@ -12,6 +12,10 @@
 //     (load configuration → dynamic value relocation table), and those places are the kernel's: on
 //     Windows 11 26200 they are all a freshly mapped image differs in from its file — measured on every
 //     DLL of System32 (2974 have such places, one to fourteen of them) and of four JDKs (vcruntime140).
+// On Windows on Arm the same table of a system library holds one more record: the changes that make
+// the x64 view of an ARM64X file. They are made only in a view for an x64 process — the view of an
+// ARM64 process is the file as it lies — so the reader steps over that record instead of calling the
+// whole table unknown (which left every system library there uncompared).
 #pragma once
 
 #include <cstdint>
