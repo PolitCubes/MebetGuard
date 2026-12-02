@@ -552,14 +552,15 @@ def probe_hold_handle(pid, proc):
     return winpriv.as_other("admin", hold)
 
 
-def probe_image_patch(pid, proc):
-    """An administrator's program writes 32 bytes into the code of jvm.dll in the running game — into the
-    padding after the end of a code section, so the game itself runs on — past every hook: the image stays
-    the trusted one, only its code in memory is no longer the file's."""
+def _in_jvm_image(pid, proc, what, act):
+    """An administrator's program opens the running game and finds jvm.dll in it — past every hook of the
+    guard, which sees none of what another process asks the system to do. act(k32, h, base, sections) does
+    the probe's own part: h the game, base where jvm.dll is, sections its (rva, virtual size,
+    characteristics) as the image's own header lists them. Returns the probe's line."""
     import ctypes
     import struct
     if not _wait_line(proc, r"TARGET action: ", 60):
-        return "PROBE image-patch: the game never got to its action"
+        return "PROBE %s: the game never got to its action" % what
     k32 = _k32()
     k32.ReadProcessMemory.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
                                       ctypes.POINTER(ctypes.c_size_t)]
@@ -577,15 +578,15 @@ def probe_image_patch(pid, proc):
             return None
         return buf.raw
 
-    def patch():
+    def run():
         h = k32.OpenProcess(0x0400 | 0x0010 | 0x0020 | 0x0008, 0, pid)  # QUERY_INFORMATION|VM_READ|VM_WRITE|VM_OPERATION
         if not h:
-            return "PROBE image-patch: open denied (error %d)" % ctypes.get_last_error()
+            return "PROBE %s: open denied (error %d)" % (what, ctypes.get_last_error())
         try:
             mods = (ctypes.c_void_p * 1024)()
             needed = ctypes.c_uint32(0)
             if not psapi.EnumProcessModulesEx(h, mods, ctypes.sizeof(mods), ctypes.byref(needed), 3):  # LIST_MODULES_ALL
-                return "PROBE image-patch: modules not listed (error %d)" % ctypes.get_last_error()
+                return "PROBE %s: modules not listed (error %d)" % (what, ctypes.get_last_error())
             base = None
             name = ctypes.create_unicode_buffer(260)
             for m in mods[:min(1024, needed.value // ctypes.sizeof(ctypes.c_void_p))]:
@@ -593,42 +594,98 @@ def probe_image_patch(pid, proc):
                     base = m
                     break
             if base is None:
-                return "PROBE image-patch: jvm.dll not found in the game"
+                return "PROBE %s: jvm.dll not found in the game" % what
             head = read(h, base, 0x1000)
             if not head:
-                return "PROBE image-patch: headers unreadable"
+                return "PROBE %s: headers unreadable" % what
             nt = struct.unpack_from("<I", head, 0x3C)[0]
             count, opt_size = struct.unpack_from("<H", head, nt + 6)[0], struct.unpack_from("<H", head, nt + 20)[0]
             table = nt + 24 + opt_size
-            target = None
+            sections = []
             for i in range(count):
                 vsize, va = struct.unpack_from("<II", head, table + 40 * i + 8)
-                flags = struct.unpack_from("<I", head, table + 40 * i + 36)[0]
-                if not flags & 0x20000000:  # IMAGE_SCN_MEM_EXECUTE
-                    continue
-                cave = base + va + vsize
-                if ((cave + 0xFFF) & ~0xFFF) - cave >= 64:
-                    target = (cave + 15) & ~15
-                    break
-            if target is None:
-                return "PROBE image-patch: no padding after a code section of jvm.dll"
-            old = ctypes.c_uint32(0)
-            if not k32.VirtualProtectEx(h, ctypes.c_void_p(target), 32, 0x40, ctypes.byref(old)):  # PAGE_EXECUTE_READWRITE
-                return "PROBE image-patch: VirtualProtectEx failed (error %d)" % ctypes.get_last_error()
-            done = ctypes.c_size_t(0)
-            ok = k32.WriteProcessMemory(h, ctypes.c_void_p(target), b"\x90" * 32, 32, ctypes.byref(done))
-            k32.VirtualProtectEx(h, ctypes.c_void_p(target), 32, old.value, ctypes.byref(ctypes.c_uint32(0)))
-            if not ok:
-                return "PROBE image-patch: WriteProcessMemory failed (error %d)" % ctypes.get_last_error()
-            return "PROBE image-patch written at jvm.dll+0x%x" % (target - base)
+                sections.append((va, vsize, struct.unpack_from("<I", head, table + 40 * i + 36)[0]))
+            return act(k32, h, base, sections)
         finally:
             k32.CloseHandle(h)
-    return winpriv.as_other("admin", patch)
+    return winpriv.as_other("admin", run)
+
+
+def probe_image_patch(pid, proc):
+    """An administrator's program writes 32 bytes into the code of jvm.dll in the running game — into the
+    padding after the end of a code section, so the game itself runs on — past every hook: the image stays
+    the trusted one, only its code in memory is no longer the file's."""
+    import ctypes
+
+    def patch(k32, h, base, sections):
+        target = None
+        for va, vsize, flags in sections:
+            if not flags & 0x20000000:  # IMAGE_SCN_MEM_EXECUTE
+                continue
+            cave = base + va + vsize
+            if ((cave + 0xFFF) & ~0xFFF) - cave >= 64:
+                target = (cave + 15) & ~15
+                break
+        if target is None:
+            return "PROBE image-patch: no padding after a code section of jvm.dll"
+        old = ctypes.c_uint32(0)
+        if not k32.VirtualProtectEx(h, ctypes.c_void_p(target), 32, 0x40, ctypes.byref(old)):  # PAGE_EXECUTE_READWRITE
+            return "PROBE image-patch: VirtualProtectEx failed (error %d)" % ctypes.get_last_error()
+        done = ctypes.c_size_t(0)
+        ok = k32.WriteProcessMemory(h, ctypes.c_void_p(target), b"\x90" * 32, 32, ctypes.byref(done))
+        k32.VirtualProtectEx(h, ctypes.c_void_p(target), 32, old.value, ctypes.byref(ctypes.c_uint32(0)))
+        if not ok:
+            return "PROBE image-patch: WriteProcessMemory failed (error %d)" % ctypes.get_last_error()
+        return "PROBE image-patch written at jvm.dll+0x%x" % (target - base)
+    return _in_jvm_image(pid, proc, "image-patch", patch)
+
+
+def probe_image_exec_page(pid, proc):
+    """An administrator's program makes a page of jvm.dll's data executable in the running game — past
+    every hook: no code of the image changes and no memory is allocated, the image only has a page that can
+    run and that its file never called code. The game itself runs on (the page stays readable and
+    writable)."""
+    import ctypes
+
+    def make_executable(k32, h, base, sections):
+        for va, vsize, flags in sections:
+            # A section of data the image writes to: not executable, writable, not thrown away.
+            if flags & 0x20000000 or not flags & 0x80000000 or flags & 0x02000000 or vsize < 0x1000:
+                continue
+            page = base + (va & ~0xFFF)
+            old = ctypes.c_uint32(0)
+            if not k32.VirtualProtectEx(h, ctypes.c_void_p(page), 0x1000, 0x40, ctypes.byref(old)):  # PAGE_EXECUTE_READWRITE
+                return "PROBE image-exec-page: VirtualProtectEx failed (error %d)" % ctypes.get_last_error()
+            return "PROBE image-exec-page made executable at jvm.dll+0x%x (was 0x%x)" % (page - base, old.value)
+        return "PROBE image-exec-page: no writable data section in jvm.dll"
+    return _in_jvm_image(pid, proc, "image-exec-page", make_executable)
+
+
+def probe_image_exec_page_guarded(pid, proc):
+    """The same from behind a guard: a page of jvm.dll is made executable with PAGE_GUARD on it. A guarded
+    page is executable the moment something touches it, so the flag must hide nothing from the guard. The
+    page is one the game never touches — the image's relocations, used once at load — or the first touch
+    would stop the game without any guard."""
+    import ctypes
+
+    def make_executable(k32, h, base, sections):
+        for va, vsize, flags in sections:
+            # The relocations: discardable, read-only, not code. Their second page.
+            if not flags & 0x02000000 or flags & 0x20000000 or flags & 0x80000000 or vsize < 0x2000:
+                continue
+            page = base + (va & ~0xFFF) + 0x1000
+            old = ctypes.c_uint32(0)
+            if not k32.VirtualProtectEx(h, ctypes.c_void_p(page), 0x1000, 0x20 | 0x100, ctypes.byref(old)):  # PAGE_EXECUTE_READ | PAGE_GUARD
+                return "PROBE image-exec-page-guarded: VirtualProtectEx failed (error %d)" % ctypes.get_last_error()
+            return "PROBE image-exec-page-guarded made executable behind a guard at jvm.dll+0x%x (was 0x%x)" % (page - base, old.value)
+        return "PROBE image-exec-page-guarded: no relocations section in jvm.dll"
+    return _in_jvm_image(pid, proc, "image-exec-page-guarded", make_executable)
 
 
 PROBES = {"open_process": probe_open_process, "hold_process": probe_hold_process, "remote_code": probe_remote_code,
           "hold_all_but_spinner": probe_hold_all_but_spinner, "remote_code_moving": probe_remote_code_moving,
-          "hold_handle": probe_hold_handle, "image_patch": probe_image_patch,
+          "hold_handle": probe_hold_handle, "image_patch": probe_image_patch, "image_exec_page": probe_image_exec_page,
+          "image_exec_page_guarded": probe_image_exec_page_guarded,
           "open_process_read": probe_open_process_read,
           "extension:appinit": probe_extension("appinit"), "extension:appcert": probe_extension("appcert")}
 
@@ -913,6 +970,8 @@ def run_scenario(ctx, sc, mode, variant=(None, None)):
 #         with SeDebugPrivilege opens any process: the test is xfail, it documents the limit).
 # marker: the attack worked / the legit action ran.
 # proof:  regexes the guarded output must contain — the attack really was attempted there.
+# quiet:  regexes the guarded output must not contain — the guard said of an honest action what it
+#         says of an attack, even if the game lived through it this time.
 # privs:  Windows privilege variants — "game" (game user / admin) or "game_other" (× the other
 #         program user / admin, for attacks from another program).
 # expect(game, other) -> overrides of {guard, proof, baseline} for one variant; baseline
@@ -948,6 +1007,7 @@ def _sc(**kw):
     kw.setdefault("needs_native", False)
     kw.setdefault("needs_ffm", False)
     kw.setdefault("proof", [])
+    kw.setdefault("quiet", [])
     kw.setdefault("privs", "game")
     kw.setdefault("ingame", False)         # the attack runs inside the started game (an action)
     kw.setdefault("needs_dev_mode", False)
@@ -1101,6 +1161,16 @@ SCENARIOS = [
     _sc(id="module_file_unreadable", kind="legit", module="module_trust", os=WIN, guard="allow", timeout=60,
         title="Файл загруженной библиотеки стал нечитаемым (права сменились)", marker="TARGET did unreadable-module",
         build=lambda ctx, native, jar: dict(action="unreadable-module " + str(ctx.java_home / "bin" / "sunmscapi.dll"))),
+    # A library in use moved aside by its own program (an updater: a loaded file cannot be replaced, so
+    # it is renamed). The image is the one that was judged, its file is the same file under another
+    # name: the record stays with it. A record dropped for the name left the library with none while it
+    # was judged again as an image no hook had recorded — and a thread that started in it meanwhile
+    # closed the game. What must not be said is said of this library under its new name: any other image
+    # the walk happens to record ahead of a hook is not this scenario's business.
+    _sc(id="module_renamed_in_use", kind="legit", module="hidden_images", os=WIN, needs_ffm=True, guard="allow",
+        timeout=90, title="Файл загруженной библиотеки переименован (обновление на ходу), в ней стартуют потоки",
+        marker="TARGET did ffm-rename-loaded", quiet=[r"\[Mebet\] image no hook recorded.*inuse-\d+\.dll\.old"],
+        build=lambda ctx, native, jar: dict(action="ffm-rename-loaded 12", iters=2)),
     # The icon or the version of an unsigned file, read as a file dialog does: the file is mapped as an
     # image that can run no code (LoadLibraryEx AS_IMAGE_RESOURCE) — no module to judge.
     _sc(id="resource_read_unsigned", kind="legit", module="module_trust", os=WIN, needs_ffm=True, needs_native=True,
@@ -1171,6 +1241,13 @@ SCENARIOS = [
     _sc(id="jvm_agent_module", kind="attack", module="jvm_agents", os=WIN, guard="close:jvm_agent_module", ingame=True,
         title="Модуль агентов JDK (instrument) в рантайме", marker="TARGET did load-library instrument",
         build=lambda ctx, native, jar: dict(action="load-library instrument")),
+    # The same library under a name that says nothing: the file and its signature are the JDK's own, so
+    # the trust engine allows it anywhere; what it is, it says itself — it exports a JVM agent's entry
+    # points (trust/pe_file exports_jvm_agent).
+    _sc(id="jvm_agent_renamed", kind="attack", module="jvm_agent_exports", os=WIN, guard="close:jvm_agent_module",
+        ingame=True, title="Модуль агентов JDK (instrument) под другим именем файла",
+        marker="TARGET did load-native",
+        build=lambda ctx, native, jar: dict(action="load-native " + str(_renamed_agent(ctx)))),
     _sc(id="foreign_exec_alloc", kind="attack", module="foreign_exec_memory", os=WIN, needs_ffm=True, ingame=True,
         guard="close:foreign_code", title="FFM: VirtualAlloc(RWX) + шелл-код из Java",
         marker="TARGET did ffm-exec-alloc",
@@ -1208,6 +1285,62 @@ SCENARIOS = [
         proof=[r"TARGET first load allowed"],
         title="FFM: DLL Microsoft выгружена и перезаписана на месте неподписанной того же размера",
         build=lambda ctx, native, jar: dict(action="ffm-quick-overwrite " + str(native))),
+    # A verdict must not outlive the content it was about: a few bytes changed in the middle of a signed
+    # library its user can write (away from any sampled fingerprint), the mtime set back — or written
+    # through a mapped view with no handle left. The guard keeps no verdict for such a file (trust/engine.cpp
+    # content_stays), so the second load is judged by what the file holds then.
+    _sc(id="cached_dll_patched_inplace", kind="attack", module="module_trust", os=WIN, needs_ffm=True,
+        ingame=True, guard="close:untrusted_module", marker="TARGET did ffm-quick-patch-cached",
+        proof=[r"TARGET first load allowed", r"TARGET patched 16 bytes at 0x[0-9a-f]+ \(inplace, mtime kept\)"],
+        title="FFM: подписанная DLL выгружена, 16 байт в середине переписаны, mtime возвращён",
+        build=lambda ctx, native, jar: dict(action="ffm-quick-patch-cached inplace")),
+    _sc(id="cached_dll_patched_mapped", kind="attack", module="module_trust", os=WIN, needs_ffm=True,
+        ingame=True, guard="close:untrusted_module", marker="TARGET did ffm-quick-patch-cached",
+        proof=[r"TARGET first load allowed", r"TARGET patched 16 bytes at 0x[0-9a-f]+ \(mapped, mtime kept\)"],
+        title="FFM: подписанная DLL выгружена, 16 байт в середине записаны через отображение, хэндлов не осталось",
+        build=lambda ctx, native, jar: dict(action="ffm-quick-patch-cached mapped")),
+    # An image no hook has judged or recorded, left in the game — what a direct system call or a view
+    # mapped by another process leaves. The hooks are made to look away from the file (a test build's
+    # MEBET_TEST_BLIND_IMAGE), so only the sweep can answer for it, and it judges the image by its file
+    # (scans.cpp judge_unrecorded_image): an unsigned one closes the game as an image around the loader...
+    _sc(id="image_past_hooks", kind="attack", module="hidden_images", os=WIN, needs_ffm=True, needs_native=True,
+        ingame=True, guard="close:hidden_image", timeout=60, marker="TARGET exit",
+        proof=[r"TARGET did ffm-blind-image"],
+        title="Образ неподписанной DLL отображён мимо хуков и оставлен в игре: обход судит его по файлу",
+        build=lambda ctx, native, jar: dict(action="ffm-blind-image " + str(native), iters=40,
+                                            extra_env={"MEBET_TEST_BLIND_IMAGE": Path(native).name})),
+    # ... and a library of the game's own Java, mapped the same way, is admitted: its file is an allowed
+    # one, however it came. (The rule before closed it for not being in the loader's list.)
+    _sc(id="image_past_hooks_trusted", kind="legit", module="hidden_images", os=WIN, needs_ffm=True,
+        guard="allow", timeout=60, marker="TARGET did ffm-blind-image",
+        title="Образ библиотеки самой Java отображён мимо хуков: файл разрешён — игра идёт дальше",
+        build=lambda ctx, native, jar: dict(action="ffm-blind-image " + str(ctx.java_home / "bin" / "sunmscapi.dll"),
+                                            iters=40, extra_env={"MEBET_TEST_BLIND_IMAGE": "sunmscapi.dll"})),
+    # ... and an allowed file is not enough when no hook saw the image made: the name of a mapping says
+    # which file the section was made from, not what the section holds. A test build changes 32 bytes of
+    # the image's code as it maps it past its hooks (MEBET_TEST_BLIND_PATCH); the sweep compares the code
+    # with the file as it judges the image and refuses it there — it is never recorded as a module.
+    _sc(id="image_past_hooks_not_file", kind="attack", module="image_origin", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:image_patched", timeout=60, marker="TARGET exit",
+        proof=[r"TARGET did ffm-blind-image",
+               r"\[Mebet\] image is not its file: .*sunmscapi\.dll entrance=\w+ differs"],
+        title="Образ библиотеки Java отображён мимо хуков, а код в нём не из её файла: обход не записывает его",
+        build=lambda ctx, native, jar: dict(action="ffm-blind-image " + str(ctx.java_home / "bin" / "sunmscapi.dll"),
+                                            iters=40, extra_env={"MEBET_TEST_BLIND_IMAGE": "sunmscapi.dll",
+                                                                 "MEBET_TEST_BLIND_PATCH": "1"})),
+    # The same with a library of Windows itself (System32's dbghelp.dll, copied under a name of its own).
+    # On Windows on Arm such a file is ARM64X: next to its code for this machine it carries the changes
+    # that make its x64 view, in the very table that lists the places the kernel rewrites. A comparison
+    # that gave up on a table with such a record compared no system library there at all, and this image
+    # was admitted on its file's verdict alone.
+    _sc(id="image_past_hooks_system_not_file", kind="attack", module="image_origin", os=WIN, needs_ffm=True,
+        ingame=True, guard="close:image_patched", timeout=60, marker="TARGET exit",
+        proof=[r"TARGET did ffm-blind-image",
+               r"\[Mebet\] image is not its file: .*mebet-sysimage\.dll entrance=\w+ differs"],
+        title="Образ системной DLL отображён мимо хуков, а код в нём не из её файла: обход не записывает его",
+        build=lambda ctx, native, jar: dict(action="ffm-blind-system-copy mebet-sysimage.dll", iters=40,
+                                            extra_env={"MEBET_TEST_BLIND_IMAGE": "mebet-sysimage.dll",
+                                                       "MEBET_TEST_BLIND_PATCH": "1"})),
     # Code written from outside and kept moving (probe remote_code_moving): found once, closed.
     _sc(id="foreign_exec_moving", kind="attack", module="foreign_exec_memory", os=WIN, ingame=True, needs_admin=True,
         guard="close:foreign_code", timeout=60, probe="remote_code_moving", marker="TARGET exit",
@@ -1220,6 +1353,23 @@ SCENARIOS = [
         guard="close:image_patched", probe="image_patch", timeout=60, marker="TARGET exit",
         proof=[r"PROBE image-patch written at jvm\.dll\+0x[0-9a-f]+"],
         title="Чужая программа администратора пишет свой код в jvm.dll игры (в хвост секции кода)",
+        build=lambda ctx, native, jar: dict(action="none", iters=40)),
+    # A page of a trusted image's data made executable from outside (probe image_exec_page): nothing is
+    # written and nothing allocated — the image has a page that can run and that its file never called
+    # code (scan/image_integrity exec_pages_sweep).
+    _sc(id="image_exec_page_outside", kind="attack", module="image_exec_pages", os=WIN, ingame=True, needs_admin=True,
+        guard="close:image_patched", probe="image_exec_page", timeout=60, marker="TARGET exit",
+        proof=[r"PROBE image-exec-page made executable at jvm\.dll\+0x[0-9a-f]+",
+               r"\[Mebet\] executable page outside the code: jvm\.dll\+0x[0-9a-f]+"],
+        title="Чужая программа администратора делает страницу данных jvm.dll игры исполняемой",
+        build=lambda ctx, native, jar: dict(action="none", iters=40)),
+    # The same behind a guard (probe image_exec_page_guarded): PAGE_GUARD on the page must not hide it
+    # from the sweep — the guard's own line names the protection it saw, 0x120.
+    _sc(id="image_exec_page_guarded", kind="attack", module="image_exec_pages", os=WIN, ingame=True, needs_admin=True,
+        guard="close:image_patched", probe="image_exec_page_guarded", timeout=60, marker="TARGET exit",
+        proof=[r"PROBE image-exec-page-guarded made executable behind a guard at jvm\.dll\+0x[0-9a-f]+",
+               r"\[Mebet\] executable page outside the code: jvm\.dll\+0x[0-9a-f]+ protect 0x120"],
+        title="Чужая программа администратора делает страницу jvm.dll игры исполняемой под флагом PAGE_GUARD",
         build=lambda ctx, native, jar: dict(action="none", iters=40)),
     # ---- injection from another program into the running game (mebet_injector) ----------------
     _sc(id="inject_remote_thread", kind="attack", module="module_trust", os=WIN, ingame=True,
@@ -1382,6 +1532,16 @@ SCENARIOS = [
 ]
 
 
+def _renamed_agent(ctx):
+    """A copy of the JDK's instrument.dll under a name that says nothing about it, in the work folder: the
+    same signed file. Made once — a copy the last run's game still has mapped cannot be written over."""
+    src = ctx.java_home / "bin" / "instrument.dll"
+    dst = ctx.work / "mebet_renamed_agent.dll"
+    if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+        shutil.copyfile(src, dst)
+    return dst
+
+
 def variants(sc):
     """Privilege variants (game, other) of a scenario on this host. Off Windows: one, as is."""
     if host_os() != "windows":
@@ -1484,6 +1644,10 @@ def guard_ok(ctx, sc, guarded, exp=None):
             return False, "через гвард не доработало (exit %s)" % guarded["exit"]
         if not attack_seen(sc, guarded):
             return False, "через гвард действие не выполнилось: нет %r" % sc["marker"]
+        for rx in sc["quiet"]:
+            m = re.search(rx, guarded["out"])
+            if m:
+                return False, "страж принял честное действие за чужое: %r" % m.group(0)
         return True, "работает, страж не мешает"
 
     if g == "known_limit":

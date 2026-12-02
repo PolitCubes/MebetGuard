@@ -27,6 +27,7 @@
 #include "json_writer.hpp"
 #include "process/dacl.hpp"
 #include "report/cards.hpp"
+#include "scan/image_integrity.hpp"
 #include "strings.hpp"
 #include "trust/file_identity.hpp"
 
@@ -268,19 +269,20 @@ bool preexisting_region_ok(std::uintptr_t begin, std::uintptr_t end) {
 
 enum class SweepMode { startup, periodic };
 
-// A hooked call records the memory it has just made a moment after making it; the loader maps an
-// image a moment before it lists it and drops it from its list (the guard forgets it then) a
-// moment before it unmaps it. The periodic walk can catch any of them in between, and what it
-// sees then looks like foreign code or a hidden image: games were closed for only loading or
-// unloading a library. So before it judges such a find the walk looks again a few times over a
-// quarter of a second — and while a hooked call is still between its real call and its record (a
-// thread preempted right there), up to ten seconds longer. What has not settled by then is judged
+// A hooked call records the executable memory it has just made a moment after making it, and the
+// periodic walk can catch it in between: what it sees then looks like foreign code. Nothing but the
+// record says who asked for such memory, so before it judges a find the walk looks again a few times
+// over a quarter of a second — and while a hooked call is still between its real call and its record
+// (a thread preempted right there), up to ten seconds longer. What has not settled by then is judged
 // in this very sweep; nothing is carried over to the next one.
 //
-// What counts as settled is narrow on purpose. Executable memory: only a record made meanwhile.
-// Memory that turns non-executable or goes away was still seen executable and unrecorded —
-// counted as settled, it let shellcode that flips RX/RW slip through every sweep. An image: a
-// record, the loader listing it, or the image gone with a file the trust engine allows.
+// What counts as settled is narrow on purpose: only a record made meanwhile. Memory that turns
+// non-executable or goes away was still seen executable and unrecorded — counted as settled, it let
+// shellcode that flips RX/RW slip through every sweep.
+//
+// Images need none of this waiting: an image carries its own proof — the file it is mapped from — and
+// is judged by it whenever it is seen (judge_unrecorded_image). The window serves an image only while
+// that file cannot be read.
 //
 // M-07, for the record: the sweep once skipped everything while a call was in flight, and a
 // thread killed inside a hook left that count up for good. Now only calls on live threads count.
@@ -310,91 +312,6 @@ bool still_there(Settled settled) {
         watchdog::worker_beat();
     }
     return !guard::closing() && !settled();
-}
-
-// The library the loader has just announced unloaded from this base is still mapped: its record left
-// the table at the notification, and its thread unmaps the image next. On a busy machine that thread
-// may not run again for longer than the settle window, and a game whose Java loads and unloads its own
-// libraries was closed with hidden_image (CI, 6 tests on 4 cores: management.dll; locally, 4 games on
-// one core: jaas.dll). This long more — and only for the original image, as a cheat would love this time
-// for an image of its own (security review of 0.50.0):
-//   - the very file the loader's record named, told by the id read from the file mapped there now —
-//     never by its name — and only from a record that has an id of its own (unmap_due);
-//   - its image not yet unmapped since the unload (the unmap hook marks it, note_unmapped): one mapped
-//     at that base again after the loader's own unmap — past the hooks, as only a cheat does — is
-//     another mapping, judged as before;
-//   - for no more than kUnmapDueMaxMs from the loader's unload notification in all, however many
-//     sweeps it takes;
-//   - on every look, the file the same and the code as it was when the wait began (CodeState): a page
-//     of code written meanwhile, or another image put at the base, ends the wait at once;
-//   - no more than kUnmapDueBudgetMs of such waits in a whole sweep, so a cheat holding image after
-//     image cannot stall the walk and every check behind it. An image still within its time when the
-//     budget is spent is left to the next sweep (a second away: quick_memory_look), not closed; one
-//     still mapped when its time is up is judged as before.
-// Whatever fails the proof gets the settle window and is judged as before this wait existed.
-constexpr DWORD kUnmapDueMaxMs = 5000;
-constexpr DWORD kUnmapDueBudgetMs = 5000;
-
-template <typename Settled>
-bool still_there_for(DWORD max_ms, Settled settled) {
-    const std::uint64_t deadline = GetTickCount64() + max_ms;
-    while (GetTickCount64() < deadline) {
-        if (guard::closing() || settled()) return false;
-        Sleep(kInFlightStepMs);
-        watchdog::worker_beat();
-    }
-    return !guard::closing() && !settled();
-}
-
-// The image's code as it is: which of its executable pages are the process's own copies, and a hash of
-// what is in them. A page written to stops being shared with the file — bit 15 of QueryWorkingSetEx's
-// block, Shared, as image_integrity reads it. Honest images have some (relocations of an image moved
-// off its base, an import table inside a code section, an overlay's hook): those are taken as they are
-// when the wait begins; a page written after that — a new private one, or new contents — is code put
-// in under the wait. Not `ok` when it cannot be told, or the image is not at `alloc` any more.
-struct CodeState {
-    bool ok = false;
-    std::vector<std::uintptr_t> written;  // private executable pages
-    std::uint64_t hash = 1469598103934665603ull;  // FNV-1a of their contents
-    bool operator==(const CodeState& o) const { return ok && o.ok && written == o.written && hash == o.hash; }
-};
-
-CodeState code_state(std::uintptr_t alloc) {
-    CodeState st;
-    const std::size_t extent = win::image_extent(alloc);
-    if (!extent) return st;
-    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages;
-    for (std::uintptr_t a = alloc; a < alloc + extent;) {
-        MEMORY_BASIC_INFORMATION m{};
-        if (!VirtualQuery(reinterpret_cast<void*>(a), &m, sizeof(m)) ||
-            reinterpret_cast<std::uintptr_t>(m.AllocationBase) != alloc)
-            return st;
-        const std::uintptr_t next = reinterpret_cast<std::uintptr_t>(m.BaseAddress) + m.RegionSize;
-        if (next <= a) return st;
-        if (m.State == MEM_COMMIT && (m.Protect & 0xF0)) {
-            for (std::uintptr_t p = reinterpret_cast<std::uintptr_t>(m.BaseAddress); p < next; p += 0x1000) {
-                PSAPI_WORKING_SET_EX_INFORMATION q{};
-                q.VirtualAddress = reinterpret_cast<void*>(p);
-                pages.push_back(q);
-            }
-        }
-        a = next;
-    }
-    if (!pages.empty() && !QueryWorkingSetEx(GetCurrentProcess(), pages.data(),
-                                             static_cast<DWORD>(pages.size() * sizeof(PSAPI_WORKING_SET_EX_INFORMATION))))
-        return st;
-    std::vector<unsigned char> buf(0x1000);
-    for (const auto& q : pages) {
-        if ((q.VirtualAttributes.Flags >> 15) & 1) continue;  // the file's own page
-        const auto page = reinterpret_cast<std::uintptr_t>(q.VirtualAddress);
-        SIZE_T got = 0;
-        if (!ReadProcessMemory(GetCurrentProcess(), q.VirtualAddress, buf.data(), buf.size(), &got) || got != buf.size())
-            return st;  // a written page of code that cannot be read: not told
-        st.written.push_back(page);
-        for (unsigned char c : buf) st.hash = (st.hash ^ c) * 1099511628211ull;
-    }
-    st.ok = true;
-    return st;
 }
 
 // No image has its base at `alloc` any more.
@@ -428,56 +345,173 @@ bool mapped_file_id(std::uintptr_t alloc, trust::FileIdentity& id) {
     return ok;
 }
 
-// How long the trust of a library the loader has unloaded is remembered for its image (scans).
-constexpr std::uint64_t kUnloadedForgetMs = 5000;
-
 bool same_file(const trust::FileIdentity& a, const trust::FileIdentity& b) {
     return a.volume == b.volume && std::memcmp(a.file_id, b.file_id, sizeof(a.file_id)) == 0;
 }
 
-// Opens the file mapped as an image at `alloc`, proven to be that very file: opened by the name the
-// kernel gives for the mapping, and that name, read again, still leading to the same file.
-// INVALID_HANDLE_VALUE when that cannot be proven, for instance because the image or its file
-// changed in between.
-HANDLE open_mapped_file(std::uintptr_t alloc) {
-    const std::wstring name = win::mapped_file_name(reinterpret_cast<void*>(alloc));
-    if (name.empty()) return INVALID_HANDLE_VALUE;
-    const HANDLE h = trust::open_read(name);
-    if (h == INVALID_HANDLE_VALUE) return h;
-    // Proven by file id, not by comparing names: the name of the opened file comes back in another
-    // form (long instead of 8.3, a volume instead of a mapped drive letter). The mapping's name,
-    // read again after the open, must lead to this very file.
-    trust::FileIdentity opened{}, mapped{};
-    if (!trust::identity_of(h, opened) || !mapped_file_id(alloc, mapped) || !same_file(opened, mapped)) {
-        CloseHandle(h);
-        return INVALID_HANDLE_VALUE;
-    }
-    return h;
+// ---- An image of code that no record covers ---------------------------------------------------------
+// It was mapped before the hooks, or past them (a direct system call, a view another process mapped) —
+// or through a hook that is a moment from recording it. The walk does not try to tell which: that takes
+// knowing what happened when, between its own looks and hooks at work on other threads, and every such
+// guess has lost a race on a busy machine (games closed for loading and unloading their own libraries).
+// It judges what is there instead — the file mapped as that image, by the gate's own rule:
+//   allowed     recorded like any module — once its code is that file's code. No hook saw this image
+//               made, so nothing but the mapping's name ties it to the file, and the name says which
+//               file the section was made from, not what the section holds: every page of the file's
+//               code is compared with the image (scan/image_integrity.hpp). A hook on its way records
+//               the same image without that: it judged the file through the very handle the section
+//               was made from. An image whose code is not its file's answers to image_origin; where
+//               that only reports, it is recorded as before.
+//   refused     the game closes: as an image around the loader (hidden_image) when the loader does not
+//               list it, by the file's own refusal when it does.
+//   unreadable  looked at again over the settle window (a file locked for a moment reads a moment
+//               later); still an image of code with no file to read after it — refused the same.
+// An image gone before it could be looked at leaves nothing to judge: the walk answers for what is in
+// memory. One whose file was read and refused was there, and is refused even if the image is gone by
+// then (one that vanished the moment its file was opened escaped every sweep) — unless a hook has taken
+// the image over meanwhile: the hook has the last word, it records the image or refuses it itself.
+
+// The name of the file mapped as an image of code at `alloc`. The walk read this region a moment ago,
+// and libraries come and go meanwhile: by now a view of another kind may sit at the base (a library
+// unloaded, a file mapped for its resources where it was), and that view's file is not the image's. So
+// the name counts only read twice the same, with an image of code found there before and between — all
+// by memory queries alone, before the file is touched. False: no such image there (any more), or it
+// changed under the look; nothing to judge now. True with an empty name: the image is there and its
+// file has no name to read.
+bool code_image_name(std::uintptr_t alloc, std::wstring* name) {
+    if (code_image_gone(alloc)) return false;
+    *name = win::mapped_file_name(reinterpret_cast<void*>(alloc));
+    if (code_image_gone(alloc)) return false;
+    return win::name_equals(*name, win::mapped_file_name(reinterpret_cast<void*>(alloc)));
 }
 
-// The file of an image the loader lists was refused by the periodic walk. A file that was read and
-// judged was there — refused, whatever happens to the image next: one that vanished for an instant
-// while it was judged escaped every sweep. Only a refusal without a readable file is looked at
-// again: a library unloaded while its file was being judged leaves nothing to read, and another
-// library may already sit at its address (a game was closed for an "untrusted module" with no
-// name). That one stands unless the image was recorded by a hook or went away — or the file mapped
-// there can be read now and is allowed, judged right then. Never let off for being readable alone:
-// whoever mapped it decides when its file can be opened, and was let off every sweep.
-bool refusal_stands(std::uintptr_t alloc, const trust::Decision& d) {
-    if (d.facts.identity_known) return true;
-    bool stands = true;
-    const bool unsettled = still_there([&] {
-        if (modules::find(alloc) || image_gone(alloc)) {
-            stands = false;
-            return true;
+enum class Seen { nothing, allowed, refused, unread };
+
+// One look at the image at `alloc`: its file judged and, when the file is allowed, its code compared with
+// it. nothing: a hook has it now (recorded meanwhile, or its file is being judged by the gate this
+// moment), or no image of code is there any more. unread: the file cannot be read now — or it is allowed
+// and the image's code could not be read to compare.
+Seen look_at_image(std::uintptr_t alloc, std::wstring* name, integrity::Judged* j) {
+    if (modules::find(alloc) || modules::pending_within(alloc, pending_max_ms())) return Seen::nothing;
+    if (!code_image_name(alloc, name)) return Seen::nothing;
+    const std::size_t extent = win::image_extent(alloc);
+    if (!extent) return Seen::nothing;
+    *j = integrity::judge_view(alloc, extent, *name);
+    if (j->d.verdict.allowed) return j->origin == integrity::Origin::unread ? Seen::unread : Seen::allowed;
+    return j->d.facts.identity_known ? Seen::refused : Seen::unread;
+}
+
+// The file judged as `d` — by its id, as the trust engine judged it — is still mapped at `alloc` as an
+// image of code. Libraries come and go between a look and what follows from it.
+bool still_judged_file(std::uintptr_t alloc, const trust::Decision& d) {
+    trust::FileIdentity now{};
+    return d.facts.identity_known && !code_image_gone(alloc) && mapped_file_id(alloc, now) &&
+           same_file(now, d.facts.identity);
+}
+
+// ---- Images the sweep recorded: which of them no hook ever claimed -----------------------------------
+// The sweep records an allowed image it finds without a record, and most of the time a hook on another
+// thread is a moment from recording that image itself (its record then replaces the sweep's). One the
+// sweep's own record still stands for a while later came into the game past the hooks: allowed, so
+// nothing to close for — and worth a report (gate::report_past_hooks).
+struct Admitted {
+    std::uint64_t serial = 0, at_ms = 0;
+    trust::Decision d;
+};
+struct AdmittedImages {
+    SRWLOCK lock = SRWLOCK_INIT;
+    std::map<std::uintptr_t, Admitted> by_base;
+};
+AdmittedImages& admitted() {
+    static AdmittedImages* a = new AdmittedImages();
+    return *a;
+}
+// How long a hook that was mapping the image when the sweep saw it may take to record it.
+constexpr std::uint64_t kHookWordMs = 2000;
+
+void report_images_past_hooks() {
+    std::vector<std::pair<std::uintptr_t, Admitted>> due;
+    AdmittedImages& a = admitted();
+    const std::uint64_t now = win::now_ms();
+    AcquireSRWLockExclusive(&a.lock);
+    for (auto it = a.by_base.begin(); it != a.by_base.end();) {
+        if (now - it->second.at_ms < kHookWordMs) {
+            ++it;
+            continue;
         }
-        const HANDLE h = open_mapped_file(alloc);
-        if (h == INVALID_HANDLE_VALUE) return false;
-        stands = !trust::decide(h, win::mapped_file_name(reinterpret_cast<void*>(alloc))).verdict.allowed;
-        CloseHandle(h);
-        return true;
-    });
-    return unsettled || stands;
+        due.emplace_back(it->first, std::move(it->second));
+        it = a.by_base.erase(it);
+    }
+    ReleaseSRWLockExclusive(&a.lock);
+    for (const auto& [base, image] : due) {
+        modules::Record rec;
+        if (modules::record_at(base, &rec) && rec.serial == image.serial) gate::report_past_hooks(image.d, base, "sweep");
+    }
+}
+
+// The image at `alloc` was judged allowed: recorded as a module. The verdict is about the file that was
+// mapped when its name was read, and libraries come and go meanwhile: recorded only if that very file is
+// still mapped there as code, never over a record a hook has made meanwhile (add_if_absent), and taken
+// back if the image went in between.
+void record_judged_image(std::uintptr_t alloc, const trust::Decision& d) {
+    const std::size_t extent = win::image_extent(alloc);
+    if (!extent || !still_judged_file(alloc, d)) return;
+    const std::uint64_t serial = modules::add_if_absent(alloc, extent, d.verdict.trust, d.facts.path, &d.facts.identity);
+    if (!serial) return;  // a hook recorded it meanwhile
+    if (!still_judged_file(alloc, d)) {
+        modules::remove_if(alloc, serial);
+        return;
+    }
+    AdmittedImages& a = admitted();
+    AcquireSRWLockExclusive(&a.lock);
+    a.by_base[alloc] = Admitted{serial, win::now_ms(), d};
+    ReleaseSRWLockExclusive(&a.lock);
+    if (config::kTestBuild) {  // test builds: the sweep, not a hook, admitted this image (e2e image_past_hooks_trusted)
+        std::fprintf(stderr, "[Mebet] image no hook recorded, admitted: %s (%s)\n", to_utf8(d.facts.path).c_str(),
+                     trust::trust_name(d.verdict.trust));
+        std::fflush(stderr);
+    }
+}
+
+void judge_unrecorded_image(std::uintptr_t alloc, const char* when) {
+    if (wow64_layer_image(alloc)) return;
+    std::wstring name;
+    integrity::Judged j;
+    Seen seen = look_at_image(alloc, &name, &j);
+    if (seen == Seen::unread) still_there([&] { return (seen = look_at_image(alloc, &name, &j)) != Seen::unread; });
+    if (guard::closing() || seen == Seen::nothing) return;
+    const trust::Decision& d = j.d;
+    if (d.verdict.allowed) {
+        if (!gate::admit(d)) return;
+        if (j.clean()) {
+            record_judged_image(alloc, d);
+            return;
+        }
+        // The file is allowed and the image does not hold its code — or the code could not be read to
+        // tell. Only for the image that was looked at: a hook that took it over since has the last word,
+        // and one that went meanwhile, or gave its place to another, is judged when it is seen again.
+        if (modules::find(alloc) || modules::pending_within(alloc, pending_max_ms())) return;
+        if (!still_judged_file(alloc, d)) return;
+        if (integrity::refuse_foreign(alloc, d, j.origin, j.where, when)) {
+            // Closing for it. The loader does not list it: nothing but a thread already inside runs
+            // its code — stopped like an image mapped around the loader.
+            if (guard::armed() && !loader_knows(alloc)) stop::hidden_image(alloc);
+            return;
+        }
+        record_judged_image(alloc, d);  // reported only: recorded as before
+        return;
+    }
+    // Refused. A hook that took the image over since has the last word: it records it or refuses it itself.
+    if (modules::find(alloc) || modules::pending_within(alloc, pending_max_ms())) return;
+    const bool listed = loader_knows(alloc);
+    if (config::kTestBuild) {  // test builds: what was refused and why, so a failed e2e run says it
+        std::fprintf(stderr, "[Mebet] image no hook recorded, refused: %s; file %s, rule %s; loader lists it %d\n",
+                     to_utf8(name).c_str(), seen == Seen::unread ? "unreadable" : "read",
+                     d.verdict.rule.empty() ? "-" : d.verdict.rule.c_str(), listed);
+        std::fflush(stderr);
+    }
+    if (listed) gate::deny_module(d, d.verdict.reason, when);
+    else close_hidden_image(alloc, name);
 }
 
 // The record at `alloc` still describes the image mapped there: the very file it was made for, told by
@@ -485,26 +519,48 @@ bool refusal_stands(std::uintptr_t alloc, const trust::Decision& d) {
 // handle could not read), by the kernel's name, and then by the id of the file under the record's own
 // name (proven once, kept). Unreadable is not proof: a library on its way out is let go when it is
 // gone, but a file kept from the guard by whoever mapped it leaves the record unproven.
+//
+// A name that changed is not yet another file. A file can be renamed while it is mapped, and the
+// mapping's name follows it: that is how a library in use is updated — moved aside, the new one written
+// in its place. The image is the same view of the same file. Taken for another file, its record was
+// dropped and the image judged anew as one no hook had seen, and for as long as that took the library
+// had no record: a thread that started in it meanwhile closed the game (foreign_thread). So under
+// another name the file's id decides: the same file keeps its record, which takes the new name.
 bool record_holds(std::uintptr_t alloc, const modules::Record& rec) {
     if (!rec.id_known && rec.path.empty() && rec.kernel_name.empty())
         return true;  // nothing to compare with (the guard's own views)
     bool stale = false;  // set only when a DIFFERENT file is positively seen mapped there
+    bool other_name_unread = false;  // the last look: another name is mapped there, its file's id did not read
     auto look = [&] {
+        other_name_unread = false;
         if (image_gone(alloc)) return true;  // going: the unmap hook removes the record; hold for now
         // The mapping's name as the kernel gives it now, against the one stored when the record was made
-        // — both in the same form, so they compare reliably, and a different file swapped in at this base
-        // has a different name even when its own file cannot be opened to compare ids (a cheat unmapping a
-        // trusted DLL by a direct syscall, mapping its own there, and keeping that file unreadable).
+        // — both in the same form, so they compare reliably.
         if (!rec.kernel_name.empty()) {
             const std::wstring name = win::mapped_file_name(reinterpret_cast<void*>(alloc));
             if (name.empty()) return false;  // cannot read the mapping's name now: not proof, retry
-            if (!win::name_equals(name, rec.kernel_name)) {
-                stale = true;  // a different file is mapped here
+            trust::FileIdentity now{};
+            if (win::name_equals(name, rec.kernel_name)) {
+                // The same name. An overwrite in place keeps the name, so confirm by id when it can be read.
+                if (rec.id_known && mapped_file_id(alloc, now)) stale = !same_file(now, rec.id);
                 return true;
             }
-            // The same name. An overwrite in place keeps the name, so confirm by id when it can be read.
-            trust::FileIdentity now{};
-            if (rec.id_known && mapped_file_id(alloc, now)) stale = !same_file(now, rec.id);
+            // Another name. A record without an id has nothing but the name to tell by: another file.
+            if (!rec.id_known) {
+                stale = true;
+                return true;
+            }
+            // With an id, the file under that name says which it is. One that does not read is looked at
+            // again over the settle window (a file being moved opens a moment later), and counts as
+            // another file if it never reads: a different file swapped in at this base has a different
+            // name even when its own file cannot be opened to compare ids (a cheat unmapping a trusted
+            // DLL by a direct syscall, mapping its own there, and keeping that file unreadable).
+            if (!mapped_file_id(alloc, now)) {
+                other_name_unread = true;
+                return false;
+            }
+            stale = !same_file(now, rec.id);
+            if (!stale) modules::moved(alloc, rec.serial, name);  // the same file, renamed: the record follows it
             return true;
         }
         trust::FileIdentity now{};
@@ -535,20 +591,21 @@ bool record_holds(std::uintptr_t alloc, const modules::Record& rec) {
     };
     // Never closed for a file that could not be read — whoever mapped it decides when it opens, and
     // an honest module whose file was locked or whose share dropped was closed for it. Stale only on
-    // positive evidence; a brief settle window lets a transient read succeed.
+    // positive evidence — another file's id, or another name with no id to be read under it; a brief
+    // settle window lets a transient read succeed.
     if (!look()) still_there(look);
-    return !stale;
+    return !stale && !other_name_unread;
 }
 
 void sweep_memory(SweepMode mode) {
     const bool periodic = mode == SweepMode::periodic;
+    report_images_past_hooks();
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     auto addr = reinterpret_cast<std::uintptr_t>(si.lpMinimumApplicationAddress);
     const auto max = reinterpret_cast<std::uintptr_t>(si.lpMaximumApplicationAddress);
     if (addr < 0x10000) addr = 0x10000;
     std::uintptr_t last_image_base = 0;
-    std::uint64_t unmap_due_left = kUnmapDueBudgetMs;  // this sweep's long waits (kUnmapDueMaxMs), all of them
     while (addr < max && !guard::closing()) {
         const std::uint64_t forgotten_before = exec::forget_generation();  // before the look (exec::forgotten_since)
         // A 32-bit process on WOW64: its system calls throw (not return 0) for the last unmapped page
@@ -584,161 +641,8 @@ void sweep_memory(SweepMode mode) {
                 if (owner == alloc || !modules::record_at(owner, &old)) continue;
                 modules::remove_if(owner, old.serial);
             }
-            if (!config::enabled(config::Module::hidden_images)) continue;
-            if (modules::pending_within(alloc, pending_max_ms())) continue;  // its file is being judged
-            if (wow64_layer_image(alloc)) continue;
-            if (loader_knows(alloc)) {
-                const std::wstring path = win::mapped_file_name(reinterpret_cast<void*>(alloc));
-                const trust::Decision d = trust::decide_path(path);
-                if (d.verdict.allowed) {
-                    // The verdict is about the file that was mapped when its name was read. The
-                    // library may have been unloaded since, and another loaded at its address:
-                    // recorded only if that file is still what is mapped, never over a record a
-                    // hook has made meanwhile, and taken back if the image went away in between.
-                    // The same file — told by its id, as the trust engine judged it: a name says
-                    // nothing of the file found under it a moment later.
-                    auto still_judged_file = [&] {
-                        trust::FileIdentity now{};
-                        return d.facts.identity_known && mapped_file_id(alloc, now) && same_file(now, d.facts.identity);
-                    };
-                    const std::size_t extent = win::image_extent(alloc);
-                    if (extent && still_judged_file()) {
-                        const std::uint64_t serial = modules::add_if_absent(alloc, extent, d.verdict.trust, d.facts.path,
-                                                                            &d.facts.identity);
-                        if (serial && !still_judged_file()) modules::remove_if(alloc, serial);
-                    }
-                } else if (!periodic || refusal_stands(alloc, d)) {
-                    gate::deny_module(d, d.verdict.reason, mode == SweepMode::startup ? "startup" : "sweep");
-                }
-                continue;
-            }
-            const std::wstring found = win::mapped_file_name(reinterpret_cast<void*>(alloc));
-            {
-                // Neither recorded nor listed (at start-up as well: other threads load meanwhile). A
-                // hidden image stays so. A library in the middle of
-                // loading or unloading does not: a moment later it is recorded or listed — or gone.
-                // Gone is forgiven only for what is known to be harmless: a library the loader has
-                // just unloaded (its trust is remembered from its record), or a file proven to be the
-                // one that was mapped and allowed by the trust engine. Never by a name alone: the
-                // file found under a name a moment later can be another one, and a name can be too
-                // long to read.
-                const HANDLE mapped = open_mapped_file(alloc);
-                bool gone = false;
-                auto settled = [&] {
-                    if (modules::find(alloc) || loader_knows(alloc) || modules::pending_within(alloc, pending_max_ms()))
-                        return true;
-                    gone = code_image_gone(alloc);
-                    return gone;
-                };
-                bool stays = still_there(settled);
-                // Test builds: why the long wait was or was not given, printed with a close (below).
-                char why[400] = "no long wait asked";
-                bool changed = false, deferred = false;
-                if (stays && mapped != INVALID_HANDLE_VALUE) {
-                    // The loader has unloaded this very file from here and not yet unmapped it: the long
-                    // wait (kUnmapDueMaxMs), on proof read now, after the settle window — the file mapped
-                    // here and the one opened when the image was found are the one the loader named — and
-                    // with the code as it is now kept to compare with.
-                    trust::FileIdentity id{}, opened{};
-                    const bool id_read = mapped_file_id(alloc, id);
-                    const bool opened_read = id_read && trust::identity_of(mapped, opened);
-                    const bool same = opened_read && same_file(id, opened);
-                    const CodeState code = same ? code_state(alloc) : CodeState{};
-                    std::uint64_t deadline = 0;
-                    const bool due = code.ok && modules::unmap_due(alloc, kUnmapDueMaxMs, id, &deadline);
-                    const std::uint64_t t = GetTickCount64();
-                    const std::uint64_t left = deadline > t ? deadline - t : 0;  // of this unload's time
-                    if (config::kTestBuild)
-                        std::snprintf(why, sizeof(why), "id %d opened %d same %d code %d due %d left %llu ms budget %llu ms",
-                                      id_read, opened_read, same, code.ok, due, static_cast<unsigned long long>(left),
-                                      static_cast<unsigned long long>(unmap_due_left));
-                    if (due && left && !unmap_due_left) {
-                        deferred = true;  // the sweep's budget is spent: left to the next sweep (kUnmapDueBudgetMs)
-                    } else if (due && left) {
-                        const char* what = "";
-                        const std::uint64_t wait = std::min(left, unmap_due_left);
-                        const std::uint64_t from = GetTickCount64();
-                        stays = still_there_for(static_cast<DWORD>(wait), [&] {
-                            if (settled()) return true;
-                            trust::FileIdentity now{};
-                            const bool read = mapped_file_id(alloc, now);
-                            const bool kept = read && same_file(now, id);
-                            if (kept && code_state(alloc) == code) return false;  // still the original, as it was
-                            if ((gone = code_image_gone(alloc))) return true;   // unmapped meanwhile
-                            what = !read ? "file unreadable" : !kept ? "another file" : "code changed";
-                            changed = true;  // not the original any more: no more of this wait
-                            return true;
-                        });
-                        const std::uint64_t spent = GetTickCount64() - from;
-                        unmap_due_left = spent >= unmap_due_left ? 0 : unmap_due_left - spent;
-                        // Not the original any more: what is at the base now is judged as any find is — the
-                        // settle window, a hooked call still recording it. The loader unmapping the library and
-                        // another one (the game's churn) mapped at the same base at once is honest, and its map
-                        // hook records it a moment later; a cheat's image put there past the hooks is not, and
-                        // stays unrecorded.
-                        if (changed) {
-                            const std::wstring then = config::kTestBuild ? win::mapped_file_name(reinterpret_cast<void*>(alloc))
-                                                                         : std::wstring();
-                            gone = false;
-                            stays = still_there(settled);
-                            // What came to the base meanwhile may be on its way out as well: the game loaded
-                            // another of its libraries there and unloaded it again (CI and locally, the churn:
-                            // jaas.dll gone, w2k_lsa_auth.dll mapped at its base, recorded, unloaded — still
-                            // mapped). Proven the same way as the first — its own unload, its file, not
-                            // unmapped since — it is left to the next sweep, which gives it its own time; a
-                            // cheat holding such an image is judged there once that time is up.
-                            trust::FileIdentity next{};
-                            if (stays && mapped_file_id(alloc, next) && modules::unmap_due(alloc, kUnmapDueMaxMs, next, nullptr))
-                                deferred = true;
-                            if (config::kTestBuild) {
-                                MEMORY_BASIC_INFORMATION m{};
-                                const bool q = VirtualQuery(reinterpret_cast<void*>(alloc), &m, sizeof(m)) != 0;
-                                const std::size_t n = std::strlen(why);
-                                std::snprintf(why + n, sizeof(why) - n,
-                                              "; wait ended: %s (%s); then: recorded %d listed %d pending %d image %d alloc-prot %lx",
-                                              what, to_utf8(win::file_name_of(then)).c_str(), modules::find(alloc),
-                                              loader_knows(alloc), modules::pending_within(alloc, pending_max_ms()),
-                                              q && m.Type == MEM_IMAGE, q ? m.AllocationProtect : 0ul);
-                            }
-                        } else if (stays && GetTickCount64() < deadline) {
-                            deferred = true;  // the budget, not the unload's time, ended the wait: the next sweep
-                        }
-                    } else if ((gone = code_image_gone(alloc))) {
-                        stays = false;  // unmapped while the proof was being read: the original, gone
-                    }
-                }
-                if (deferred) {
-                    CloseHandle(mapped);
-                    continue;
-                }
-                bool forgiven = !stays && !gone;
-                if (!stays && gone) {
-                    // A file proven to be the mapped one and allowed. Or the library the loader has
-                    // just unloaded from this base — told by its own record: the very file it named,
-                    // still one the trust engine allows (the image was found between the unload
-                    // notification and the unmap, and was gone before it could be proven). Or no
-                    // name at all, already unreadable when it was found: unmapped right then. Never
-                    // by the base alone: a cheat could unload a signed library at that base on
-                    // purpose and map its own image there.
-                    forgiven = (mapped != INVALID_HANDLE_VALUE && trust::decide(mapped, found).verdict.allowed) ||
-                               (found.empty() && modules::unloaded_recently(alloc, kUnloadedForgetMs)) ||
-                               (!found.empty() && modules::unloaded_recently_file(alloc, kUnloadedForgetMs, found) &&
-                                trust::decide_path(found).verdict.allowed);
-                }
-                if (mapped != INVALID_HANDLE_VALUE) CloseHandle(mapped);
-                if (forgiven) continue;
-                if (config::kTestBuild) {  // test builds: why this image was not let go, so a failed e2e run says why
-                    if (mapped == INVALID_HANDLE_VALUE)
-                        std::snprintf(why, sizeof(why), "its file not proven; %s; by name %d, allowed %d",
-                                      modules::describe_unload(alloc).c_str(),
-                                      !found.empty() && modules::unloaded_recently_file(alloc, kUnloadedForgetMs, found),
-                                      !found.empty() && trust::decide_path(found).verdict.allowed);
-                    std::fprintf(stderr, "[Mebet] hidden image %s: stays %d gone %d changed %d; %s\n",
-                                 to_utf8(found).c_str(), stays, gone, changed, why);
-                    std::fflush(stderr);
-                }
-            }
-            close_hidden_image(alloc, found);
+            if (config::enabled(config::Module::hidden_images))
+                judge_unrecorded_image(alloc, mode == SweepMode::startup ? "startup" : "sweep");
             continue;
         }
         // MEM_PRIVATE / MEM_MAPPED executable.
@@ -754,6 +658,13 @@ void sweep_memory(SweepMode mode) {
             continue;
         close_foreign_region(mbi, mode == SweepMode::startup ? "startup" : "sweep");
     }
+    // Records whose view is gone — unmapped past the hooks (a direct system call, another process): the
+    // unmap hook forgets every view it sees go, these it never saw. A record outliving its image would
+    // lend its trust to whatever comes to that range later ("who asked", allowed_code). By serial: a
+    // record another thread made meanwhile for a new image at that base stays.
+    if (!guard::closing())
+        for (const modules::Record& r : modules::all())
+            if (image_gone(r.base)) modules::remove_if(r.base, r.serial);
 }
 
 void sweep_threads(SweepMode mode) {
@@ -814,7 +725,13 @@ std::vector<std::wstring> known_dll_names() {
     return out;
 }
 
-void check_loaded_module(HMODULE m, const std::vector<std::wstring>& known) {
+// A module that was in the process before the guard, as the start-up check recorded it.
+struct Early {
+    std::uintptr_t base = 0;             // 0: not recorded here as trusted (a hook has it, refused, gone)
+    HANDLE file = INVALID_HANDLE_VALUE;  // the handle its file was judged through; none for a KnownDLL
+};
+
+void check_loaded_module(HMODULE m, const std::vector<std::wstring>& known, Early* early) {
     const auto base = reinterpret_cast<std::uintptr_t>(m);
     if (modules::find(base)) return;  // mapped through the hook already
     const std::size_t extent = win::image_extent(base);  // the kernel's, not the loader's entry
@@ -825,45 +742,69 @@ void check_loaded_module(HMODULE m, const std::vector<std::wstring>& known) {
         for (const auto& k : known) {
             if (name == k) {
                 modules::add(base, extent, trust::Trust::known_dll, path);
+                early->base = base;
                 return;
             }
         }
     }
-    const trust::Decision d = gate::decide_loaded_module(base, extent, win::module_path(m));
-    if (d.verdict.allowed) {
+    const trust::Decision d = gate::decide_loaded_module(base, extent, win::module_path(m), &early->file);
+    // The gate's last word, as for every other way into the process: a JVM agent library that was here
+    // before the guard is one all the same.
+    if (d.verdict.allowed && gate::admit(d)) {
         modules::add(base, extent, d.verdict.trust, d.facts.path, d.facts.identity_known ? &d.facts.identity : nullptr);
+        early->base = base;
+    } else if (d.verdict.allowed) {
+        modules::add(base, extent, trust::Trust::unknown, d.facts.path);  // refused by the gate: no trusted code
     } else if (config::enabled(config::Module::startup_self_check)) {
         modules::add(base, extent, trust::Trust::unknown, d.facts.path);
         gate::deny_module(d, config::Reason::early_module, "startup");
     }
 }
 
+// fn(0) … fn(n - 1), on this thread and a few helpers: the checks are independent (ТЗ §2: speed).
+template <typename Fn>
+void on_a_few_threads(DWORD n, Fn fn) {
+    std::atomic<DWORD> next{0};
+    auto work = [&]() {
+        for (DWORD i = next.fetch_add(1); i < n && !guard::closing(); i = next.fetch_add(1)) fn(i);
+    };
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const unsigned helpers = si.dwNumberOfProcessors > 4 ? 3u : si.dwNumberOfProcessors > 1 ? si.dwNumberOfProcessors - 1 : 0u;
+    std::vector<std::thread> pool;
+    for (unsigned h = 0; h < helpers; ++h) pool.emplace_back(work);
+    work();
+    for (auto& t : pool) t.join();
+}
+
 }  // namespace
 
 void startup_check() {
-    // 1. Every module in the loader list, by the same rule as new loads (ТЗ §5). The
-    //    signature checks are independent, so they run on a few threads (ТЗ §2: speed).
+    // 1. Every module in the loader list, by the same rule as new loads (ТЗ §5).
     HMODULE mods[1024];
     DWORD needed = 0;
-    if (EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &needed)) {
-        const DWORD n = needed / sizeof(HMODULE) < 1024 ? needed / sizeof(HMODULE) : 1024;
+    DWORD n = 0;
+    if (EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &needed))
+        n = needed / sizeof(HMODULE) < 1024 ? needed / sizeof(HMODULE) : 1024;
+    std::vector<Early> early(n);
+    {
         const std::vector<std::wstring> known = known_dll_names();
-        std::atomic<DWORD> next{0};
-        auto work = [&]() {
-            for (DWORD i = next.fetch_add(1); i < n && !guard::closing(); i = next.fetch_add(1))
-                check_loaded_module(mods[i], known);
-        };
-        SYSTEM_INFO si{};
-        GetSystemInfo(&si);
-        const unsigned helpers = si.dwNumberOfProcessors > 4 ? 3u : si.dwNumberOfProcessors > 1 ? si.dwNumberOfProcessors - 1 : 0u;
-        std::vector<std::thread> pool;
-        for (unsigned h = 0; h < helpers; ++h) pool.emplace_back(work);
-        work();
-        for (auto& t : pool) t.join();
+        on_a_few_threads(n, [&](DWORD i) { check_loaded_module(mods[i], known, &early[i]); });
     }
-    // 2. One full pass over memory and threads (ТЗ §5): early injections before the agent.
+    // 2. One full pass over memory (ТЗ §5): early injections before the agent.
     execguard::judge_pending();
     sweep_memory(SweepMode::startup);
+    // 3. The modules of step 1 were mapped before there was a hook to see it: recorded on their files'
+    //    verdicts, each now proves it holds its file's code (scan/image_integrity.hpp). After step 2,
+    //    not before: a jump another program has put into one of them — an antivirus — is honest by
+    //    where it leads, and that is known once every module and every piece of executable memory that
+    //    was here has been judged.
+    on_a_few_threads(n, [&](DWORD i) {
+        if (early[i].base) integrity::prove_loaded(early[i].base, early[i].file);
+    });
+    for (Early& e : early)
+        if (e.file != INVALID_HANDLE_VALUE) CloseHandle(e.file);
+    // 4. The threads that were here.
     sweep_threads(SweepMode::startup);
     guard::arm();
 }

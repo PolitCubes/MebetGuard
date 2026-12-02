@@ -48,6 +48,12 @@ void defer(std::function<void()> fn);
 
 // Routes a detection by the configured level of its module.
 void signal(config::Module m, config::Reason reason, const std::wstring& detail, report::Event ev);
+// The same for a detection whose event is slow to build — a file's card reads the whole file — and
+// which a hook can make on a thread of the game. The event is built where the level says it is needed:
+// here and now when the detection closes the game (the close carries it), by the worker when it only
+// reports — the game goes on, and the thread that is loading a library must not wait for a report.
+// `build` then runs later and on another thread: it holds copies, no references.
+void signal(config::Module m, config::Reason reason, const std::wstring& detail, std::function<report::Event()> build);
 
 using Task = void (*)();
 void add_periodic(const char* name, unsigned interval_ms, Task task, config::Module m);

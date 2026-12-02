@@ -2,6 +2,7 @@
 # Copyright (c) 2026 PolitCubes
 import contextlib
 import ctypes
+import json
 import os
 from pathlib import Path
 
@@ -34,6 +35,8 @@ def _not_here(item, config):
     params = getattr(item, "callspec", None)
     sc = params.params.get("sc") if params else None
     if sc is not None:
+        if config.getoption("--paths") and sc["id"] not in paths.SCENARIOS:
+            return True  # a folder's name changes nothing in it (paths.py)
         return host not in sc["os"] or (sc["needs_dev_mode"] and not config.getoption("--expect-dev-mode"))
     if item.path.name == "test_paths.py":
         variant = config.getoption("--paths")
@@ -46,6 +49,60 @@ def pytest_collection_modifyitems(config, items):
     if drop:
         config.hook.pytest_deselected(items=drop)
         items[:] = [i for i in items if i not in drop]
+    for item in items:
+        item.user_properties.append(("mebet_case", _case(item, config)))
+
+
+# ---- verdicts for the run's report (tools/ci/e2e_report.py) ---------------------------------------
+# With MEBET_RESULTS (a folder) set, every test leaves one JSON line in <MEBET_RESULTS>/results.jsonl:
+# which case it is and where it ran (attached at collection, so a test whose fixture failed still says
+# what it was), its outcome, its verdict in words and the game's exit code. One process writes the
+# file — the pytest -n controller, which gets every worker's report with its properties, or the plain
+# run itself — so the lines of four workers never interleave.
+
+LEVEL = {"user": "пользователь", "admin": "админ", "admin_nodebug": "админ без SeDebugPrivilege"}
+
+
+def _case(item, config):
+    java = config.getoption("--java")
+    case = dict(os=harness.host_os(), arch=harness.java_arch(java) if java else "",
+                paths=config.getoption("--paths") or "", build=os.environ.get("MEBET_BUILD", "dev"),
+                group=os.environ.get("MEBET_GROUP", ""))
+    params = getattr(item, "callspec", None)
+    sc = params.params.get("sc") if params else None
+    if sc is None:  # test_paths.py: a check of its own, not a scenario
+        doc = (getattr(item, "function", None).__doc__ or "").strip().splitlines()
+        case.update(check=item.name, title=doc[0] if doc else item.name, kind="check")
+        return case
+    game, other = params.params["variant"]
+    case.update(scenario=sc["id"], title=sc["title"], kind=sc["kind"], side=params.params["side"],
+                privileges=", ".join(p for p in ("игра: " + LEVEL[game] if game else "",
+                                                 "другая программа: " + LEVEL[other] if other else "") if p))
+    return case
+
+
+def pytest_runtest_logreport(report):
+    out = os.environ.get("MEBET_RESULTS")
+    if not out or _worker():
+        return
+    # The call phase decides; a test stopped before it (a failed fixture) reports its setup instead.
+    if report.when != "call" and not (report.when == "setup" and report.outcome != "passed"):
+        return
+    props = {p[0]: p[1] for p in report.user_properties}
+    row = dict(props.get("mebet_case") or {"check": report.nodeid, "title": report.nodeid, "kind": "check"})
+    row["outcome"] = "xfail" if hasattr(report, "wasxfail") else report.outcome
+    verdict = props.get("mebet_verdict")
+    if not verdict and report.outcome != "passed":
+        # A failure the test did not put in words (a fixture, a crash): the last line of its error.
+        lines = [x.strip() for x in str(report.longrepr).splitlines() if x.strip()]
+        verdict = lines[-1] if lines else report.outcome
+    row["verdict"] = verdict or ""
+    row["exit"] = props.get("mebet_exit")
+    row["seconds"] = round(report.duration, 1)
+    row["job"] = os.environ.get("MEBET_JOB", "")
+    Path(out).mkdir(parents=True, exist_ok=True)
+    with open(Path(out) / "results.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
 def _base_work(config):

@@ -47,6 +47,7 @@ add_library(mebet_agent SHARED
     agent/core/guard.cpp
     agent/core/watchdog.cpp
     agent/trust/file_identity.cpp
+    agent/trust/pe_file.cpp
     agent/trust/signatures.cpp
     agent/trust/engine.cpp
     agent/hooks/nt_hooks.cpp
