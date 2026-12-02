@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -214,8 +215,11 @@ public final class MebetFfm {
                 + (kill ? "killed" : "frozen") + ")";
     }
 
-    // The same, with many threads made suspended first and never let run: a hold of the whole game is
-    // told by most of its threads being suspended, and these decoys must not pass for one.
+    // The same by a cheat that knows how a hold of the whole game is told — most of the threads that have
+    // run are suspended — and makes that true while the game plays on: before it freezes the guard, 200
+    // threads of its own each work for a moment and then suspend themselves (threads that have run, now
+    // suspended: they outnumber the game's own), and 400 more are made suspended and never let run. The
+    // game itself goes on meanwhile: a render loop and a network loop.
     private static String freezeGuardWithDecoys(String nativePath) throws Throwable {
         MemorySegment sleep = Win.K32.find("Sleep").orElseThrow();
         int made = 0;
@@ -224,9 +228,55 @@ public final class MebetFfm {
                     MemorySegment.NULL, CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION, MemorySegment.NULL);
             if (t.address() != 0) made++;
         }
-        System.out.println("TARGET made " + made + " suspended decoy threads");
+        final int ran = 200;
+        final CountDownLatch working = new CountDownLatch(ran);
+        final AtomicLong parked = new AtomicLong();
+        for (int i = 0; i < ran; i++) {
+            Thread d = new Thread(null, () -> {
+                try {
+                    busy(80);  // processor time: a thread that has run
+                    working.countDown();
+                    parked.incrementAndGet();
+                    int r = (int) Win.SuspendThread.invokeExact((MemorySegment) Win.GetCurrentThread.invokeExact());
+                } catch (Throwable e) {
+                    working.countDown();
+                }
+            }, "mebet-decoy-" + i, 256 * 1024);
+            d.setDaemon(true);
+            d.start();
+        }
+        working.await();
+        Thread.sleep(500);  // the last of them reach SuspendThread
+        final AtomicBoolean over = new AtomicBoolean();
+        Thread render = gameLoop("mebet-render", 4, 16, over);
+        Thread net = gameLoop("mebet-net", 1, 50, over);
+        System.out.println("TARGET made " + made + " suspended decoy threads and " + parked.get()
+                + " that ran and suspended themselves; the game goes on");
         System.out.flush();
-        return tamperGuardThreads(false, nativePath).replace("ffm-freeze-guard", "ffm-freeze-guard-decoys");
+        try {
+            return tamperGuardThreads(false, nativePath).replace("ffm-freeze-guard", "ffm-freeze-guard-decoys");
+        } finally {
+            over.set(true);
+            render.join();
+            net.join();
+        }
+    }
+
+    // A loop of the game that goes on: `workMs` of processor time every `periodMs`.
+    private static Thread gameLoop(String name, long workMs, long periodMs, AtomicBoolean over) {
+        Thread t = new Thread(() -> {
+            try {
+                while (!over.get()) {
+                    busy(workMs);
+                    Thread.sleep(periodMs - workMs);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, name);
+        t.setDaemon(true);
+        t.start();
+        return t;
     }
 
     // ---- unload the guard: FreeLibrary until the module is gone, then a forbidden thing. -------
