@@ -800,7 +800,9 @@ jobs:
           # --harness: every scenario of tests/e2e/harness.py and its OSes — the page lists any without a verdict.
           python3 tools/ci/e2e_report.py results --jobs jobs.jsonl --harness tests/e2e --full e2e-report.md \
             --comment e2e-comment.md \
-            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --commit "${{ github.event.pull_request.head.sha || github.sha }}" --event "${{ github.event_name }}" \
+            --ref "${{ github.head_ref || github.ref_name }}"
       # The short page on the pull request of this run (a pull_request run, or a manual run of a branch
       # with an open one), from github-actions[bot]: its comment with the mark at the top is updated,
       # else one is made. Only the bot's own: a comment of a person that quotes the mark stays theirs.

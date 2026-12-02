@@ -239,7 +239,22 @@ def never_ran(rows, scenarios):
     return out
 
 
-def render(rows, jobs, run_url="", scenarios=None, compact=False):
+def origin_line(run_url, commit, event, ref):
+    """Which run and which commit the page is about, and how it was started: a comment on a pull request
+    can come from a manual run of an older commit of its branch, while the PR's own checks show nothing."""
+    how = {"pull_request": "pull request", "push": "push в `%s`" % ref, "schedule": "по расписанию",
+           "workflow_dispatch": "вручную (workflow_dispatch) на ветке `%s`" % ref}.get(event, event)
+    parts = []
+    if run_url:
+        parts.append("[прогон %s](%s)" % (run_url.rstrip("/").rsplit("/", 1)[-1], run_url))
+    if commit:
+        parts.append("коммит `%s`" % commit[:7])
+    if how:
+        parts.append("запуск: " + how)
+    return ("**Это отчёт:** " + " · ".join(parts)) if parts else ""
+
+
+def render(rows, jobs, run_url="", scenarios=None, compact=False, origin=""):
     """The page: (for the summary, whole) — or with compact, the short one for the PR comment: no links in
     the table cells, no case-by-case details (a link to the summary instead)."""
     jobs.plain = compact
@@ -281,13 +296,15 @@ def render(rows, jobs, run_url="", scenarios=None, compact=False):
         out.append("## ✅ e2e: всё работает — %s %s, ни одна не упала%s" % (
             num(n), plural(n, "проверка", "проверки", "проверок"), " (пропущено %s — не CI)" % num(skipped) if skipped else ""))
     out.append("")
+    if origin:
+        out += [origin, ""]
     cols = sorted({column(r) for r in rows}, key=column_order)
     n_base = sum(1 for r in rows if r.get("side") == "baseline")
     n_guard = sum(1 for r in rows if r.get("side") == "guarded")
     scen = {r["scenario"] for r in rows if r.get("scenario")}
-    out.append("Сценариев: %d · платформ: %d (%s) · без стража: %s · со стражем: %s · проверок путей: %s%s" % (
+    out.append("Сценариев: %d · платформ: %d (%s) · без стража: %s · со стражем: %s · проверок путей: %s" % (
         len(scen), len(cols), ", ".join(column_name(c) for c in cols), num(n_base), num(n_guard),
-        num(len(path_rows) + len(other)), (" · [прогон](%s)" % run_url) if run_url else ""))
+        num(len(path_rows) + len(other))))
     out.append("")
     out.append("> Каждая атака идёт дважды: **без стража** она должна сработать — это доказывает, что тест "
                "настоящий; **со стражем** страж должен её остановить — закрыть игру с кодом причины (число в "
@@ -429,6 +446,9 @@ def main():
                                       "a verdict on an OS it is for")
     ap.add_argument("--comment", help="also write the short page here (for the PR comment)")
     ap.add_argument("--run-url", default="")
+    ap.add_argument("--commit", default="", help="the commit the run tested (GITHUB_SHA, or the PR's head)")
+    ap.add_argument("--event", default="", help="how the run was started (GITHUB_EVENT_NAME)")
+    ap.add_argument("--ref", default="", help="its branch (GITHUB_REF_NAME / GITHUB_HEAD_REF)")
     a = ap.parse_args()
     rows = load(a.results)
     jobs = Jobs(a.jobs)
@@ -438,7 +458,8 @@ def main():
         import harness  # noqa: E402  (tests/e2e: standard library only, on any OS)
         scenarios = [dict(id=s["id"], os=sorted(s["os"]), title=s["title"], dev_mode=s["needs_dev_mode"])
                      for s in harness.SCENARIOS]
-    page, full = render(rows, jobs, a.run_url, scenarios)
+    origin = origin_line(a.run_url, a.commit, a.event, a.ref)
+    page, full = render(rows, jobs, a.run_url, scenarios, origin=origin)
     target = a.out or os.environ.get("GITHUB_STEP_SUMMARY")
     if target:
         with open(target, "a", encoding="utf-8") as f:
@@ -449,7 +470,8 @@ def main():
     if a.full:
         Path(a.full).write_text(full, encoding="utf-8")
     if a.comment:
-        Path(a.comment).write_text(COMMENT_MARK + "\n" + render(rows, jobs, a.run_url, scenarios, compact=True),
+        Path(a.comment).write_text(COMMENT_MARK + "\n" + render(rows, jobs, a.run_url, scenarios, compact=True,
+                                                                origin=origin),
                                    encoding="utf-8")
     # The log gets the headline too, and the job is as red as the page: its check mark next to the PR
     # says the same as the page's title (ci-ok stays the gate).
