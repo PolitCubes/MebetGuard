@@ -31,6 +31,12 @@ void register_loader_notifications();
 // self-check, ТЗ §5 «Проверка при старте агента»).
 trust::Decision decide_loaded_module(std::uintptr_t base, std::size_t size, const std::wstring& peb_name);
 
+// The gate's last word on a file the trust engine allows: the JVM's own debugging and instrumentation
+// agents are signed like the rest of the game's Java and never belong in the game (ТЗ §10). true: the
+// module is admitted, and goes to the inventory report. Whoever judges an image asks this — the section
+// and view hooks, the loader's notification, the sweep — so no way into the process is judged by less.
+bool admit(const trust::Decision& d);
+
 // Builds the "closed: module" report and asks the guard to close.
 void deny_module(const trust::Decision& d, config::Reason reason, const char* phase);
 

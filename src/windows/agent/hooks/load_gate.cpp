@@ -145,14 +145,7 @@ void deny_java_agent(const trust::Decision& d) {
 }
 
 bool decide_and_apply(const trust::Decision& d, const char* phase) {
-    if (d.verdict.allowed && java_agent_module(d.facts.path) && config::enabled(config::Module::jvm_agents)) {
-        deny_java_agent(d);
-        return !config::closes(config::Module::jvm_agents);
-    }
-    if (d.verdict.allowed) {
-        report_inventory(d);
-        return true;
-    }
+    if (d.verdict.allowed) return admit(d);
     deny_module(d, d.verdict.reason, phase);
     return !config::closes(config::Module::module_trust);
 }
@@ -175,17 +168,25 @@ VOID NTAPI on_loader_event(ULONG reason, const nt::LdrDllNotificationData* data,
         path.assign(data->FullDllName->Buffer, data->FullDllName->Length / sizeof(wchar_t));
     timing::Scope scope(config::Module::module_trust);
     const trust::Decision d = trust::decide_path(path);
-    if (d.verdict.allowed) {
+    if (!d.verdict.allowed) {
+        deny_module(d, d.verdict.reason, "loader_notification");
+    } else if (admit(d)) {
         // The size the kernel has mapped, not the one in the loader's data.
         if (const std::size_t extent = win::image_extent(base))
             modules::add(base, extent, d.verdict.trust, d.facts.path, d.facts.identity_known ? &d.facts.identity : nullptr);
-        report_inventory(d);
-    } else {
-        deny_module(d, d.verdict.reason, "loader_notification");
     }
 }
 
 }  // namespace
+
+bool admit(const trust::Decision& d) {
+    if (java_agent_module(d.facts.path) && config::enabled(config::Module::jvm_agents)) {
+        deny_java_agent(d);
+        return !config::closes(config::Module::jvm_agents);
+    }
+    report_inventory(d);
+    return true;
+}
 
 OwnReadScope::OwnReadScope() { ++t_own_read; }
 OwnReadScope::~OwnReadScope() { --t_own_read; }
@@ -275,14 +276,16 @@ bool on_image_view(HANDLE section, void* base, SIZE_T size) {
         d = trust::decide_path(path);
     }
     if (d.verdict.allowed) {
-        modules::add(b, size, d.verdict.trust, d.facts.path, d.facts.identity_known ? &d.facts.identity : nullptr);
-        report_inventory(d);
-        return true;
-    }
-    deny_module(d, d.verdict.reason, "map");
-    if (!config::closes(config::Module::module_trust)) {
-        modules::add(b, size, trust::Trust::unknown, d.facts.path);
-        return true;
+        if (admit(d)) {
+            modules::add(b, size, d.verdict.trust, d.facts.path, d.facts.identity_known ? &d.facts.identity : nullptr);
+            return true;
+        }
+    } else {
+        deny_module(d, d.verdict.reason, "map");
+        if (!config::closes(config::Module::module_trust)) {
+            modules::add(b, size, trust::Trust::unknown, d.facts.path);
+            return true;
+        }
     }
     modules::remove(b);  // the caller unmaps the view
     return false;

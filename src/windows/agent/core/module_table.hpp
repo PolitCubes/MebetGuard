@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PolitCubes
-// Address ranges of every image the guard has accepted (loader modules, KnownDLLs, the
-// agent, the wrapper). Used by the hooks to find "who asked" and by the sweeps to tell a
-// registered image from a hidden one (ТЗ §5).
+// Address ranges of every image the guard has judged and admitted (loader modules, KnownDLLs, the
+// agent, the wrapper). Used by the hooks to find "who asked", by the thread checks to tell allowed
+// code, and by the sweeps to know which images are judged already (ТЗ §5).
 //
-// A record lives exactly as long as its view. It is made when the view is mapped and judged (the map
-// hook; the loader's load notification or a sweep for an image mapped past the hooks) and goes when
-// that view is unmapped: in the unmap hook, once the real unmap has succeeded, by the serial taken
-// before it (remove_if) — so a new image another thread mapped at the same base meanwhile keeps its own
-// record. A view unmapped past the hooks leaves its record behind; the sweep drops a record whose image
-// is gone, and one whose base now holds another file (scans.cpp record_holds).
+// A record is a judgement kept for as long as its view lives, and nothing more:
+//   - made when an image is judged and admitted — by the map hook as it maps it, by the loader's
+//     notification or the sweep for one no hook saw (scans.cpp judge_unrecorded_image);
+//   - gone when that view is unmapped — in the unmap hook, once the real unmap has succeeded, by the
+//     serial taken before it (remove_if), so a new image another thread mapped at the same base
+//     meanwhile keeps its own record. Not at the loader's unload notification: the image is still
+//     mapped then;
+//   - a view unmapped past the hooks leaves its record behind: the sweep drops a record whose image
+//     is gone, and one whose base now holds another file (scans.cpp record_holds).
 //
-// Not at the loader's unload notification: the loader announces an unload a moment before it unmaps
-// the image, and a record dropped there left a mapped, judged library unrecorded for that moment —
-// exactly what a hidden image looks like. Every honest unload was a race the sweep had to excuse (a
-// settle window, an unload history per base, a long wait proven by file id and code hash), and each
-// excuse lost a race of its own on a busy machine (native_load_churn: one library's unload record
-// overwritten by its neighbour's at the same base).
+// An image without a record is not thereby foreign — the hook mapping it may be a moment from
+// recording it. Nothing here tries to tell: the sweep judges such an image by its file.
 #pragma once
 
 #include <cstdint>
@@ -64,17 +63,6 @@ void prove_identity(std::uintptr_t base, std::uint64_t serial, const trust::File
 // never opens) must not leave an image unjudged. Cleared by add() and remove().
 void add_pending(std::uintptr_t base);
 bool pending_within(std::uintptr_t base, std::uint64_t max_ms);
-
-// For the sweep, which looks at an image across a little time (its record, then the image, then a settle
-// window): while `base` is watched, every record made there is noted — the mapping's name and the trust —
-// so the sweep can ask whether the gate judged that very image meanwhile, even if it was recorded and
-// unmapped again between two looks (a library loaded and unloaded within the settle window, another one
-// loaded at the same base right after). Nothing is kept once the watch ends.
-void watch(std::uintptr_t base);
-void unwatch(std::uintptr_t base);
-// A record made at the watched `base` since watch(), for the mapping `kernel_name` (any, when empty), with
-// a trust the gate allows.
-bool judged_while_watched(std::uintptr_t base, const std::wstring& kernel_name);
 
 // Lock-free lookups.
 bool find(std::uintptr_t addr, trust::Trust* t = nullptr, std::uintptr_t* base = nullptr);
