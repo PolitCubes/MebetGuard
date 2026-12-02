@@ -1,0 +1,7 @@
+# What the e2e tests need (CI installs exactly this; the pip cache is keyed on this file).
+# pytest-xdist runs the tests of a job several at a time on Windows (see README «В GitHub Actions»).
+pytest
+pytest-xdist
+# A time limit for each test (CI: --timeout): a test that hangs fails by itself, with the stacks of every
+# thread, long before its job is killed — a job killed for its time can lose its whole log.
+pytest-timeout

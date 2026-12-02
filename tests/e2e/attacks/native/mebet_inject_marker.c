@@ -102,6 +102,8 @@ static void *proc_address(BYTE *base, const char *want) {
 
 static void marker_log(const char *text);
 
+/* The line goes out synchronously on the thread that ran into the image — by the time the injector
+ * looks at its own stdout the kernel has it, whatever happens to the game next. */
 static void say(const char *how) {
     char line[128];
     const char *head = "ATTACK injected ";
@@ -172,8 +174,11 @@ __declspec(dllexport) DWORD WINAPI MebetMarkerThread(LPVOID arg) {
     return 0;
 }
 
-/* The same one-pointer thread entry, but through DllMain's own path (a hand-placed image runs none). */
+/* The one-pointer thread entry the injector starts by hand (manual-map, manual-run). Its own line,
+ * not DllMain's: the loader's DllMain says "library loaded" as well, and with one line for both a
+ * manual-run whose export never ran looked the same as one where it did. */
 __declspec(dllexport) DWORD WINAPI MebetMarkerAttach(LPVOID base) {
-    DllMain((HINSTANCE)base, DLL_PROCESS_ATTACH, NULL);
+    (void)base;
+    say("export started off the loader");
     return 0;
 }

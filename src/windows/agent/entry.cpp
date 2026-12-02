@@ -255,6 +255,7 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     guard::add_periodic("memory-quick", 1000, &scan::quick_memory_look, config::Module::foreign_exec_memory);
     guard::add_periodic("handles", sweep, &handles::sweep, config::Module::foreign_handles);
     guard::add_periodic("integrity", sweep, &integrity::sweep, config::Module::image_integrity);
+    guard::add_periodic("exec-pages", sweep, &integrity::exec_pages_sweep, config::Module::image_exec_pages);
     guard::add_periodic("debugger", sweep, &env::check_debugger, config::Module::debugger);
     guard::add_periodic("hooks", sweep, &hooks::self_check, config::Module::hook_self_check);
     guard::add_periodic("time", 30000, &env::check_time, config::Module::time_check);

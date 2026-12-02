@@ -12,7 +12,15 @@ set(MEBET_WINNT_DEFS ${MEBET_WINNT_DEFS} PARENT_SCOPE)
 include("${CMAKE_SOURCE_DIR}/cmake/Detours.cmake")
 
 set(MEBET_WIN_DEFS WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE ${MEBET_WINNT_DEFS})
-set(MEBET_WIN_CFLAGS /utf-8 /permissive- /W4 /wd4100 /wd4201 /wd4505 /Zi /Gy /guard:cf /EHsc)
+# Debug info: by default in a PDB the compiler shares between files (/Zi). A compiler cache (sccache, CI)
+# can cache only an object that carries its own (/Z7); the linker makes the same PDBs from them either way.
+option(MEBET_MSVC_Z7 "MSVC: debug info inside each object (/Z7) instead of a shared compiler PDB (/Zi)" OFF)
+if(MEBET_MSVC_Z7)
+    set(_mebet_debug_info /Z7)
+else()
+    set(_mebet_debug_info /Zi)
+endif()
+set(MEBET_WIN_CFLAGS /utf-8 /permissive- /W4 /wd4100 /wd4201 /wd4505 ${_mebet_debug_info} /Gy /guard:cf /EHsc)
 set(MEBET_WIN_LFLAGS /DEBUG /OPT:REF /OPT:ICF /guard:cf /DYNAMICBASE /NXCOMPAT)
 if(MEBET_ARCH STREQUAL "x64" OR MEBET_ARCH STREQUAL "x86")
     list(APPEND MEBET_WIN_LFLAGS /CETCOMPAT:NO)  # the JVM rewrites its own stacks
@@ -39,6 +47,7 @@ add_library(mebet_agent SHARED
     agent/core/guard.cpp
     agent/core/watchdog.cpp
     agent/trust/file_identity.cpp
+    agent/trust/pe_file.cpp
     agent/trust/signatures.cpp
     agent/trust/engine.cpp
     agent/hooks/nt_hooks.cpp
@@ -107,3 +116,11 @@ target_compile_options(mebet_exe PRIVATE ${MEBET_WIN_CFLAGS})
 # exe come from System32 only on Windows 10 1607+ (ТЗ §4 «PE, манифест, ресурсы»).
 target_link_options(mebet_exe PRIVATE ${MEBET_WIN_LFLAGS} /DELAYLOAD:user32.dll /DEPENDENTLOADFLAG:0x800)
 target_link_libraries(mebet_exe PRIVATE mebet_win_shared mebet_common delayimp user32)
+
+if(MEBET_REPORT_SMOKE)
+    add_executable(mebet_report_smoke "${CMAKE_SOURCE_DIR}/tests/native/report_smoke.cpp"
+                   agent/report/transport_winhttp.cpp)
+    target_include_directories(mebet_report_smoke PRIVATE agent)
+    target_compile_options(mebet_report_smoke PRIVATE ${MEBET_WIN_CFLAGS})
+    target_link_libraries(mebet_report_smoke PRIVATE mebet_win_shared mebet_common winhttp advapi32)
+endif()

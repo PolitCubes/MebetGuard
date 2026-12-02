@@ -21,6 +21,7 @@
 //                              the process it must be closed before this prints. For a legit
 //                              action (threads, JIT, a JDK library) it must print in both runs.
 //   "TARGET exit"            — the loop finished without the guard closing the process.
+//   "TARGET did spawn (exit <n>)" — action "spawn": the game started a program (cmd /c exit 0).
 //
 // Properties:
 //   -Dmebet.iters=<n>    heartbeats before a clean exit (default 8, ~2s at 250ms)
@@ -95,6 +96,13 @@ public class MebetTarget {
                 t.setDaemon(true);  // a live busy thread must not keep the game from ending
                 t.start();
                 System.out.println("TARGET did busy");
+            } else if (action.equals("spawn")) {
+                // The game starts a program, as a client does to open a folder or a link: on Windows
+                // that CreateProcess is where AppCertDlls are loaded, into the game (the creator).
+                String shell = System.getenv().getOrDefault("ComSpec", "cmd.exe");
+                Process p = new ProcessBuilder(shell, "/c", "exit", "0")
+                        .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+                System.out.println("TARGET did spawn (exit " + p.waitFor() + ")");
             } else if (action.startsWith("load-native ")) {
                 String path = action.substring("load-native ".length()).trim();
                 System.load(path);                       // a native library into the game by path

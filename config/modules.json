@@ -1,5 +1,5 @@
 {
-  "$comment": "Уровни модулей стража (ТЗ §3, §7). Файл — вход сборки: генератор tools/gen_config.py превращает его в таблицу внутри exe/dll; во время работы с диска не читается. Уровни: on — работает всегда, без вердикта; close — закрыть + отчёт; report — только отчёт; off — выключен (только в тестовой сборке). Релизная сборка не может содержать off; dev_mode выключается только в devtest. Три вида сборки: release — с блоками виртуализации (virtual_machine, linux_wsl включены); test — без них (обе off), чтобы страж запускался внутри ВМ/контейнера на стенде; devtest — как test и без dev_mode, для e2e на дев-режимных раннерах CI. test и devtest неподписанные и игрокам не раздаются.",
+  "$comment": "Уровни модулей стража (ТЗ §3, §7). Файл — вход сборки: генератор tools/gen_config.py превращает его в таблицу внутри exe/dll; во время работы с диска не читается. Уровни: on — работает всегда, без вердикта; close — закрыть + отчёт; report — только отчёт; off — выключен (только в тестовой сборке). Релизная сборка не может содержать off; dev_mode выключается только в devtest. Три вида сборки: release — с блоками виртуализации (virtual_machine, linux_wsl включены); test — без них (обе off), чтобы страж запускался внутри ВМ/контейнера на стенде; devtest — как test и без dev_mode, для e2e на дев-режимных раннерах CI. test и devtest неподписанные и игрокам не раздаются. Проверка, которая может закрыть игру и ещё не видела поля, выходит как report в release и close в test (image_origin, image_exec_pages, jvm_agent_exports): стенд ловит её ложные срабатывания закрытием, поле — отчётом; когда отчёты от честных игроков не идут, release поднимают до close.",
   "modules": [
     { "id": "env_hardening",           "title": "Закалка окружения",                     "section": "4",  "release": "on",     "test": "on" },
     { "id": "jvm_launch",              "title": "Порядок запуска JVM",                   "section": "4",  "release": "on",     "test": "on" },
@@ -11,7 +11,10 @@
     { "id": "hidden_images",           "title": "Скрытые образы",                        "section": "5",  "release": "close",  "test": "close" },
     { "id": "foreign_exec_memory",     "title": "Чужой код в памяти",                    "section": "5",  "release": "close",  "test": "close" },
     { "id": "image_integrity",         "title": "Изменённый код в образах модулей",      "section": "5",  "release": "close",  "test": "close" },
+    { "id": "image_origin",            "title": "Образ мимо хука: код не из его файла",  "section": "5",  "release": "report", "test": "close" },
+    { "id": "image_exec_pages",        "title": "Исполняемая страница образа вне кода",  "section": "5",  "release": "report", "test": "close" },
     { "id": "jvm_agents",              "title": "JVM: внешний attach и чужой агент",     "section": "10", "release": "close",  "test": "close" },
+    { "id": "jvm_agent_exports",       "title": "JVM: агент под чужим именем (экспорты)", "section": "10", "release": "report", "test": "close" },
     { "id": "jvm_classes",             "title": "JVM: классы, DefineClass",              "section": "10", "release": "close",  "test": "close" },
     { "id": "hook_self_check",         "title": "Самопроверка хуков",                    "section": "7",  "release": "close",  "test": "close" },
     { "id": "guard_watchdog",          "title": "Сторож потоков стража",                 "section": "7",  "release": "close",  "test": "close" },
