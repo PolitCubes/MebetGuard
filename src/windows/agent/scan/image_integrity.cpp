@@ -394,28 +394,33 @@ bool refuse_foreign(std::uintptr_t base, const trust::Decision& d, Origin origin
                      static_cast<unsigned>(where.rva), where.memory_bytes.c_str(), where.file_bytes.c_str());
         std::fflush(stderr);
     }
-    report::Event ev;
-    ev.type = "close.image_not_file";
-    ev.level = report::Level::error;
-    ev.title = std::string(differs ? "Closed: image does not hold the code of its file "
-                                   : "Closed: image whose code could not be compared with its file ") +
-               to_utf8(name);
-    JsonWriter w;
-    w.begin_object();
-    w.key("file").raw(cards::file_card_json(d));
-    w.field("base", cards::address_hex(base));
-    w.field("entrance", entrance);
-    w.field("kind", differs ? "image_not_file" : "image_unread");
-    if (differs) {
-        w.field("rva", hex_of(where.rva));
-        w.field("length", static_cast<std::uint64_t>(where.length));
-        w.field("memory_bytes", where.memory_bytes);
-        w.field("file_bytes", where.file_bytes);
-    }
-    w.end_object();
-    ev.extra_json = w.take();
-    ev.fingerprint = {"close.image_not_file", to_utf8(lower_ascii(name))};
-    guard::signal(config::Module::image_origin, config::Reason::image_patched, name, std::move(ev));
+    // The event holds the file's card, and the card reads the whole file. This can be the thread that is
+    // loading the library: the event is built here only when the game closes for it (guard::signal).
+    const std::string by = entrance;
+    guard::signal(config::Module::image_origin, config::Reason::image_patched, name, [=]() {
+        report::Event ev;
+        ev.type = "close.image_not_file";
+        ev.level = report::Level::error;
+        ev.title = std::string(differs ? "Closed: image does not hold the code of its file "
+                                       : "Closed: image whose code could not be compared with its file ") +
+                   to_utf8(name);
+        JsonWriter w;
+        w.begin_object();
+        w.key("file").raw(cards::file_card_json(d));
+        w.field("base", cards::address_hex(base));
+        w.field("entrance", by);
+        w.field("kind", differs ? "image_not_file" : "image_unread");
+        if (differs) {
+            w.field("rva", hex_of(where.rva));
+            w.field("length", static_cast<std::uint64_t>(where.length));
+            w.field("memory_bytes", where.memory_bytes);
+            w.field("file_bytes", where.file_bytes);
+        }
+        w.end_object();
+        ev.extra_json = w.take();
+        ev.fingerprint = {"close.image_not_file", to_utf8(lower_ascii(name))};
+        return ev;
+    });
     return config::closes(config::Module::image_origin);
 }
 

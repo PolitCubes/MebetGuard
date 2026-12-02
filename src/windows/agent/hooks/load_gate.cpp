@@ -133,18 +133,24 @@ bool java_agent_module(const std::wstring& path) {
 }
 
 void deny_java_agent(const trust::Decision& d, config::Module m, const char* told_by) {
-    report::Event ev;
-    ev.type = "close.jvm_agent_module";
-    ev.level = report::Level::error;
-    ev.title = "Closed: JVM agent library " + to_utf8(win::file_name_of(d.facts.path));
-    JsonWriter w;
-    w.begin_object();
-    w.key("file").raw(cards::file_card_json(d));
-    w.field("told_by", told_by);
-    w.end_object();
-    ev.extra_json = w.take();
-    ev.fingerprint = {"close.jvm_agent_module", to_utf8(lower_ascii(win::file_name_of(d.facts.path)))};
-    guard::signal(m, config::Reason::jvm_agent_module, win::file_name_of(d.facts.path), std::move(ev));
+    const std::wstring name = win::file_name_of(d.facts.path);
+    const std::string by = told_by;
+    // Inside the load hook, on the loading thread: the file's card is built here only when the game
+    // closes for the library; where it is only reported, the worker builds it (guard::signal).
+    guard::signal(m, config::Reason::jvm_agent_module, name, [d, name, by]() {
+        report::Event ev;
+        ev.type = "close.jvm_agent_module";
+        ev.level = report::Level::error;
+        ev.title = "Closed: JVM agent library " + to_utf8(name);
+        JsonWriter w;
+        w.begin_object();
+        w.key("file").raw(cards::file_card_json(d));
+        w.field("told_by", by);
+        w.end_object();
+        ev.extra_json = w.take();
+        ev.fingerprint = {"close.jvm_agent_module", to_utf8(lower_ascii(name))};
+        return ev;
+    });
 }
 
 bool decide_and_apply(const trust::Decision& d, const char* phase) {
