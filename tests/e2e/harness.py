@@ -1272,6 +1272,20 @@ SCENARIOS = [
         proof=[r"TARGET first load allowed"],
         title="FFM: DLL Microsoft выгружена и перезаписана на месте неподписанной того же размера",
         build=lambda ctx, native, jar: dict(action="ffm-quick-overwrite " + str(native))),
+    # A verdict must not outlive the content it was about: a few bytes changed in the middle of a signed
+    # library its user can write (away from any sampled fingerprint), the mtime set back — or written
+    # through a mapped view with no handle left. The guard keeps no verdict for such a file (trust/engine.cpp
+    # content_stays), so the second load is judged by what the file holds then.
+    _sc(id="cached_dll_patched_inplace", kind="attack", module="module_trust", os=WIN, needs_ffm=True,
+        ingame=True, guard="close:untrusted_module", marker="TARGET did ffm-quick-patch-cached",
+        proof=[r"TARGET first load allowed", r"TARGET patched 16 bytes at 0x[0-9a-f]+ \(inplace, mtime kept\)"],
+        title="FFM: подписанная DLL выгружена, 16 байт в середине переписаны, mtime возвращён",
+        build=lambda ctx, native, jar: dict(action="ffm-quick-patch-cached inplace")),
+    _sc(id="cached_dll_patched_mapped", kind="attack", module="module_trust", os=WIN, needs_ffm=True,
+        ingame=True, guard="close:untrusted_module", marker="TARGET did ffm-quick-patch-cached",
+        proof=[r"TARGET first load allowed", r"TARGET patched 16 bytes at 0x[0-9a-f]+ \(mapped, mtime kept\)"],
+        title="FFM: подписанная DLL выгружена, 16 байт в середине записаны через отображение, хэндлов не осталось",
+        build=lambda ctx, native, jar: dict(action="ffm-quick-patch-cached mapped")),
     # An image no hook has judged or recorded, left in the game — what a direct system call or a view
     # mapped by another process leaves. The hooks are made to look away from the file (a test build's
     # MEBET_TEST_BLIND_IMAGE), so only the sweep can answer for it, and it judges the image by its file

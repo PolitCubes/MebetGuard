@@ -71,6 +71,7 @@ public final class MebetFfm {
             case "ffm-hook-spinner": return hookSpinner(arg);
             case "ffm-quick-image-cave": return quickImageCave();
             case "ffm-quick-overwrite": return quickOverwrite(arg);
+            case "ffm-quick-patch-cached": return quickPatchCached(arg);
             case "ffm-kill-guard": return tamperGuardThreads(true, arg);
             case "ffm-unload-guard": return unloadGuard(arg);
             case "ffm-jam-sweep": return jamSweep();
@@ -455,6 +456,48 @@ public final class MebetFfm {
             SymbolLookup.libraryLookup(p, a);
         }
         return "TARGET did ffm-quick-overwrite (an unsigned library loaded in place of a Microsoft one)";
+    }
+
+    // A Microsoft library copied next to the game (a folder its user writes into), loaded (allowed) and
+    // unloaded, then a few bytes in the middle of the file changed — away from the windows a sampled
+    // fingerprint reads — and loaded again. "inplace": written through a handle, the mtime set back
+    // after. "mapped": written through a mapped view and unmapped, no handle left. Same id, size, mtime
+    // and sampled bytes either way: a verdict kept by those marks lets the changed file in unjudged.
+    private static String quickPatchCached(String how) throws Throwable {
+        Path sys = Path.of(System.getenv("SystemRoot"), "System32", "dbghelp.dll");
+        Path p = Path.of("patch-" + ProcessHandle.current().pid() + ".dll").toAbsolutePath();
+        Files.copy(sys, p, StandardCopyOption.REPLACE_EXISTING);
+        try (Arena a = Arena.ofConfined()) {
+            SymbolLookup.libraryLookup(p, a);
+        }
+        System.out.println("TARGET first load allowed (" + p.getFileName() + ")");
+        System.out.flush();
+        long size = Files.size(p);
+        long off = (size / 8) & ~15L;
+        byte[] cc = new byte[16];
+        Arrays.fill(cc, (byte) 0xCC);
+        java.nio.file.attribute.FileTime mtime = Files.getLastModifiedTime(p);
+        if (how.equals("mapped")) {
+            try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(p,
+                    java.nio.file.StandardOpenOption.READ, java.nio.file.StandardOpenOption.WRITE);
+                 Arena a = Arena.ofConfined()) {
+                MemorySegment m = ch.map(java.nio.channels.FileChannel.MapMode.READ_WRITE, off, cc.length, a);
+                MemorySegment.copy(cc, 0, m, JAVA_BYTE, 0, cc.length);
+            }  // the view is unmapped, then the file closed: its pages are not written yet
+        } else {
+            try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(p.toFile(), "rw")) {
+                f.seek(off);
+                f.write(cc);
+            }
+            Files.setLastModifiedTime(p, mtime);
+        }
+        System.out.println("TARGET patched 16 bytes at 0x" + Long.toHexString(off) + " (" + how + ", mtime "
+                + (Files.getLastModifiedTime(p).equals(mtime) ? "kept" : "changed") + ")");
+        System.out.flush();
+        try (Arena a = Arena.ofConfined()) {
+            SymbolLookup.libraryLookup(p, a);
+        }
+        return "TARGET did ffm-quick-patch-cached (a changed library loaded on its kept verdict, " + how + ")";
     }
 
     // Legit: one thread keeps calling hooked functions (VirtualAlloc / VirtualFree) while every other

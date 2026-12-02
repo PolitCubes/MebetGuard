@@ -256,6 +256,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `module_trust` | FFM: образ неподписанной DLL через `CreateFileMapping2` + `MapViewOfFile3` (`NtCreateSectionEx` / `NtMapViewOfSectionEx`), выход до обхода | хук → закрыть | 210 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | FFM: образ доверенной DLL снят `UnmapViewOfFile` (`NtUnmapViewOfSectionEx`), на его адресе шелл-код, выход до обхода | хук → закрыть | 215 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | FFM: `VirtualAllocEx(RWX)` через хэндл своего процесса с одним `PROCESS_VM_OPERATION` (id процесса по нему не узнать), выход до обхода | хук → закрыть | 215 | ✅ (Windows x64/arm64) |
+| `module_trust` | FFM: подписанная DLL в папке, куда пишет пользователь, загружена и выгружена; 16 байт в середине файла переписаны (через хэндл с возвратом mtime или через отображение без хэндлов) и DLL загружена снова | вердикт для такого файла не хранится → закрыть | 210 | ✅ (Windows x64/arm64) |
 | `module_trust` | легит: ресурсы неподписанного файла (иконка, версия) — `LoadLibraryEx(AS_IMAGE_RESOURCE)` | не мешать | — | ✅ (Windows x64/arm64) |
 | `hook_self_check` | снос хуков стража в ntdll | закрыть | 219 | ⬜ (Windows, натив) |
 | `guard_watchdog` | заморозить потоки стража (`SuspendThread`, админ + SeDebugPrivilege), затем чужой натив | закрыть | 225 | ✅ (Windows x64/arm64) |
