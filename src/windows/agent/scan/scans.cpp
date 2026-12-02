@@ -519,26 +519,48 @@ void judge_unrecorded_image(std::uintptr_t alloc, const char* when) {
 // handle could not read), by the kernel's name, and then by the id of the file under the record's own
 // name (proven once, kept). Unreadable is not proof: a library on its way out is let go when it is
 // gone, but a file kept from the guard by whoever mapped it leaves the record unproven.
+//
+// A name that changed is not yet another file. A file can be renamed while it is mapped, and the
+// mapping's name follows it: that is how a library in use is updated — moved aside, the new one written
+// in its place. The image is the same view of the same file. Taken for another file, its record was
+// dropped and the image judged anew as one no hook had seen, and for as long as that took the library
+// had no record: a thread that started in it meanwhile closed the game (foreign_thread). So under
+// another name the file's id decides: the same file keeps its record, which takes the new name.
 bool record_holds(std::uintptr_t alloc, const modules::Record& rec) {
     if (!rec.id_known && rec.path.empty() && rec.kernel_name.empty())
         return true;  // nothing to compare with (the guard's own views)
     bool stale = false;  // set only when a DIFFERENT file is positively seen mapped there
+    bool other_name_unread = false;  // the last look: another name is mapped there, its file's id did not read
     auto look = [&] {
+        other_name_unread = false;
         if (image_gone(alloc)) return true;  // going: the unmap hook removes the record; hold for now
         // The mapping's name as the kernel gives it now, against the one stored when the record was made
-        // — both in the same form, so they compare reliably, and a different file swapped in at this base
-        // has a different name even when its own file cannot be opened to compare ids (a cheat unmapping a
-        // trusted DLL by a direct syscall, mapping its own there, and keeping that file unreadable).
+        // — both in the same form, so they compare reliably.
         if (!rec.kernel_name.empty()) {
             const std::wstring name = win::mapped_file_name(reinterpret_cast<void*>(alloc));
             if (name.empty()) return false;  // cannot read the mapping's name now: not proof, retry
-            if (!win::name_equals(name, rec.kernel_name)) {
-                stale = true;  // a different file is mapped here
+            trust::FileIdentity now{};
+            if (win::name_equals(name, rec.kernel_name)) {
+                // The same name. An overwrite in place keeps the name, so confirm by id when it can be read.
+                if (rec.id_known && mapped_file_id(alloc, now)) stale = !same_file(now, rec.id);
                 return true;
             }
-            // The same name. An overwrite in place keeps the name, so confirm by id when it can be read.
-            trust::FileIdentity now{};
-            if (rec.id_known && mapped_file_id(alloc, now)) stale = !same_file(now, rec.id);
+            // Another name. A record without an id has nothing but the name to tell by: another file.
+            if (!rec.id_known) {
+                stale = true;
+                return true;
+            }
+            // With an id, the file under that name says which it is. One that does not read is looked at
+            // again over the settle window (a file being moved opens a moment later), and counts as
+            // another file if it never reads: a different file swapped in at this base has a different
+            // name even when its own file cannot be opened to compare ids (a cheat unmapping a trusted
+            // DLL by a direct syscall, mapping its own there, and keeping that file unreadable).
+            if (!mapped_file_id(alloc, now)) {
+                other_name_unread = true;
+                return false;
+            }
+            stale = !same_file(now, rec.id);
+            if (!stale) modules::moved(alloc, rec.serial, name);  // the same file, renamed: the record follows it
             return true;
         }
         trust::FileIdentity now{};
@@ -569,9 +591,10 @@ bool record_holds(std::uintptr_t alloc, const modules::Record& rec) {
     };
     // Never closed for a file that could not be read — whoever mapped it decides when it opens, and
     // an honest module whose file was locked or whose share dropped was closed for it. Stale only on
-    // positive evidence; a brief settle window lets a transient read succeed.
+    // positive evidence — another file's id, or another name with no id to be read under it; a brief
+    // settle window lets a transient read succeed.
     if (!look()) still_there(look);
-    return !stale;
+    return !stale && !other_name_unread;
 }
 
 void sweep_memory(SweepMode mode) {

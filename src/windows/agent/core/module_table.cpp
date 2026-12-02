@@ -164,6 +164,17 @@ void prove_identity(std::uintptr_t base, std::uint64_t serial, const trust::File
     ReleaseSRWLockExclusive(&n.lock);
 }
 
+void moved(std::uintptr_t base, std::uint64_t serial, const std::wstring& name) {
+    Names& n = names();
+    AcquireSRWLockExclusive(&n.lock);
+    auto it = n.records.find(base);
+    if (it != n.records.end() && it->second.serial == serial) {
+        it->second.kernel_name = name;
+        it->second.path = name;
+    }
+    ReleaseSRWLockExclusive(&n.lock);
+}
+
 bool record_at(std::uintptr_t base, Record* out) {
     Names& n = names();
     AcquireSRWLockShared(&n.lock);

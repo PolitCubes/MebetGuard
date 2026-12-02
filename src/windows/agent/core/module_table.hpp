@@ -12,7 +12,10 @@
 //     meanwhile keeps its own record. Not at the loader's unload notification: the image is still
 //     mapped then;
 //   - a view unmapped past the hooks leaves its record behind: the sweep drops a record whose image
-//     is gone, and one whose base now holds another file (scans.cpp record_holds).
+//     is gone, and one whose base now holds another file (scans.cpp record_holds);
+//   - a file renamed while it is mapped is the same file, and its view the same view: the record stays
+//     and takes the new name (moved). Which file is mapped is told by the file's id; the name only
+//     where there is no id to ask.
 //
 // An image without a record is not thereby foreign — the hook mapping it may be a moment from
 // recording it. Nothing here tries to tell: the sweep judges such an image by its file.
@@ -58,6 +61,11 @@ bool record_at(std::uintptr_t base, Record* out);
 void remove_if(std::uintptr_t base, std::uint64_t serial);
 // The sweep has proven which file the record `serial` at `base` (made without an id) is about.
 void prove_identity(std::uintptr_t base, std::uint64_t serial, const trust::FileIdentity& id);
+// The sweep has proven, by the file's id, that the file of the record `serial` at `base` is still the
+// one mapped there and now has another name (renamed while mapped — how a library in use is updated).
+// The record takes that name, as the kernel gives it, for both of its own: the next look compares
+// names again, and whoever opens the module's file opens it where it is now.
+void moved(std::uintptr_t base, std::uint64_t serial, const std::wstring& name);
 // A view whose file is being judged right now (the load gate's slow path): the sweep leaves it alone
 // for a while — not for good: a judging thread that never finishes (suspended, killed, a file that
 // never opens) must not leave an image unjudged. Cleared by add() and remove().
