@@ -13,6 +13,7 @@ namespace mebet::jvmargs {
 namespace {
 
 bool starts(std::string_view s, std::string_view p) { return s.size() >= p.size() && s.compare(0, p.size(), p) == 0; }
+bool ends(std::string_view s, std::string_view p) { return s.size() >= p.size() && s.compare(s.size() - p.size(), p.size(), p) == 0; }
 
 // Options that take their value as the next argument (JDK java.c IsWhiteSpaceOption).
 bool takes_separate_value(std::string_view a) {
@@ -114,13 +115,17 @@ Inspection inspect(const std::vector<std::string>& argv) {
         auto add = [&](Kind k, std::string target) { r.findings.push_back({k, i, std::string(a), std::move(target)}); };
 
         if (a.empty()) continue;
+        // The launcher starts the game by its main class from the class path. The JDK's other ways to
+        // name the program — a jar, a module, a file of source code — are not on the list: a jar's
+        // manifest opens packages and starts an agent with no option at all, and source code is
+        // compiled and run straight from a file that is none of the client's.
         if (a[0] != '-') {  // the main class; behind -jar, the jar
+            // By its name alone, as the JDK tells one (java.c, IsSourceFile); the JDK also wants the
+            // file to exist, and a file can appear after this check.
+            if (ends(a, ".java")) add(Kind::unlisted, "source file");
             r.first_app_arg = i;
             break;
         }
-        // The launcher starts the game by its main class from the class path. The other ways to name
-        // the program are not on the list: a jar's manifest opens packages and starts an agent with
-        // no option at all.
         if (a == "-jar") {
             // Not the end of the options: the JDK reads them on, up to the jar itself (java.c,
             // ParseArguments), and so does this loop — an option there is judged like any other.

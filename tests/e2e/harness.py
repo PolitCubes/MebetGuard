@@ -1219,6 +1219,16 @@ SCENARIOS = [
         marker="ATTACK system class loader ran",
         build=lambda ctx, native, jar: dict(
             jvm_args=["-jar", "-Djava.system.class.loader=MebetMarkerLoader", str(ctx.target_jar)])),
+    # A file of source code where the main class goes: the JDK compiles it in memory and runs it, with
+    # no option at all, so the program is none of the files the launcher handed over. It is the last
+    # way to name a program that is no main class. (What the harness adds after the file — "-cp
+    # <classes> MebetTarget" — is the program's arguments here. The JDK needs its compiler for this;
+    # the one the fixtures are built with has it.)
+    _sc(id="jvm_options_source_file", kind="attack", module="jvm_options", guard="close:foreign_agent_arg",
+        title="Исходник .java вместо главного класса (JDK сам компилирует и запускает его)",
+        marker="ATTACK source file ran",
+        build=lambda ctx, native, jar: dict(
+            jvm_args=["-cp", str(ctx.classes), str(HERE / "attacks" / "MebetSourceMain.java")])),
     # A library put into the process before any of the guard's code (LD_PRELOAD): its constructor runs
     # whatever happens — that is the proof it got in — and the game must not start after it.
     _sc(id="preload_foreign", kind="attack", module="posix_preload", os={"linux"}, needs_native=True,

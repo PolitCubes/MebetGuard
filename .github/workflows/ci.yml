@@ -369,7 +369,7 @@ jobs:
     with:
       group: "атаки на запуск: JVM и точки расширения ОС"
       shards: >-
-        [{"name": "start", "features": ["env_hardening_jto", "env_hardening_jdk", "jvm_agents_javaagent", "jvm_agents_agentpath", "jvm_options_unlisted", "jvm_options_after_jar", "appcert_dll", "appinit_dll"]},
+        [{"name": "start", "features": ["env_hardening_jto", "env_hardening_jdk", "jvm_agents_javaagent", "jvm_agents_agentpath", "jvm_options_unlisted", "jvm_options_after_jar", "jvm_options_source_file", "appcert_dll", "appinit_dll"]},
          {"name": "dev-mode", "features": ["dev_mode"], "variant": "prod", "extra": "--expect-dev-mode"}]
 
   e2e-win-code:

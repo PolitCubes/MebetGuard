@@ -103,7 +103,7 @@
   `config/jvm_options.json` стража. Новая опция без строки там закроет клиент с кодом 208 —
   сначала строка и пересборка стража, потом профиль. Игра запускается главным классом
   (`-cp … <класс>` или `-Djava.class.path=… <класс>`, как это делает `ClientLauncherProcess`):
-  запуск через `-jar`, `-m` или `--module` страж закрывает тем же кодом.
+  запуск через `-jar`, `-m`, `--module` или файлом-исходником `.java` страж закрывает тем же кодом.
 - Профили: `-XX:-EnableDynamicAgentLoading`; `-Dorg.lwjgl.opengl.libname` с полным путём к
   `opengl32.dll` из System32; `-Dsun.java2d.d3d=false`; токен ванильного главного класса
   в командной строке (`-DFabricMcEmu= net.minecraft.client.main.Main `) — для профиля
