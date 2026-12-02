@@ -241,6 +241,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `jvm_agents` | `-agentpath` чужой нативный агент | закрыть | 208 | ✅ |
 | `env_hardening` | чужой агент через `JDK_JAVA_OPTIONS` | нейтрализовать | — | ✅ |
 | `jvm_agents` | агент-модуль JDK в рантайме (`System.loadLibrary("instrument")`) | закрыть | 217 | ✅ (Windows) |
+| `jvm_agent_exports` | тот же файл под другим именем (`System.load` копии `instrument.dll`): агента выдают его экспорты | закрыть (в release пока отчёт) | 217 | ✅ (Windows) |
 | `jvm_agents` | внешний attach к JVM | закрыть | 216 | ⬜ |
 | `proxy_dll` | прокси-DLL рядом с exe | закрыть | 206 | ⬜ (Windows) |
 | `proxy_dll` | лишний файл рядом с exe | закрыть | 207 | ⬜ (Windows) |
@@ -255,6 +256,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `module_trust` | FFM: образ неподписанной DLL через `CreateFileMapping2` + `MapViewOfFile3` (`NtCreateSectionEx` / `NtMapViewOfSectionEx`), выход до обхода | хук → закрыть | 210 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | FFM: образ доверенной DLL снят `UnmapViewOfFile` (`NtUnmapViewOfSectionEx`), на его адресе шелл-код, выход до обхода | хук → закрыть | 215 | ✅ (Windows x64/arm64) |
 | `foreign_exec_memory` | FFM: `VirtualAllocEx(RWX)` через хэндл своего процесса с одним `PROCESS_VM_OPERATION` (id процесса по нему не узнать), выход до обхода | хук → закрыть | 215 | ✅ (Windows x64/arm64) |
+| `module_trust` | FFM: подписанная DLL в папке, куда пишет пользователь, загружена и выгружена; 16 байт в середине файла переписаны (через хэндл с возвратом mtime или через отображение без хэндлов) и DLL загружена снова | вердикт для такого файла не хранится → закрыть | 210 | ✅ (Windows x64/arm64) |
 | `module_trust` | легит: ресурсы неподписанного файла (иконка, версия) — `LoadLibraryEx(AS_IMAGE_RESOURCE)` | не мешать | — | ✅ (Windows x64/arm64) |
 | `hook_self_check` | снос хуков стража в ntdll | закрыть | 219 | ⬜ (Windows, натив) |
 | `guard_watchdog` | заморозить потоки стража (`SuspendThread`, админ + SeDebugPrivilege), затем чужой натив | закрыть | 225 | ✅ (Windows x64/arm64) |
@@ -272,6 +274,12 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `foreign_threads` | special user APC: `NtQueueApcThreadEx`, без экспортированной функции | закрыть (слой, который увидит) | 213/215/227 | ✅ (Windows x64/arm64) |
 | `foreign_threads` | перехват потока: контекст работающего потока уведён на загрузчик и возвращён | закрыть (слой, который увидит) | 210/213/215/227 | ✅ (Windows) |
 | `hidden_images` | ручной маппинг: образ из файла кладёт ядро (`NtCreateSection` SEC_IMAGE + `NtMapViewOfSection`), лоадер не участвует | закрыть | 214/213/215/227 | ✅ (Windows x64) |
+| `hidden_images` | образ неподписанной DLL отображён мимо хуков и оставлен в игре, без потока (хуки «не видят» файл: `MEBET_TEST_BLIND_IMAGE` тестовой сборки) — отвечает только обход, судит по файлу | закрыть | 214 | ✅ (Windows x64/arm64) |
+| `hidden_images` | образ библиотеки самой Java отображён так же: файл разрешён | пустить, записать | — | ✅ (Windows x64/arm64) |
+| `image_origin` | образ библиотеки Java отображён так же, но код в нём не из её файла (тестовая сборка меняет 32 байта кода при отображении: `MEBET_TEST_BLIND_PATCH`) — обход сверяет код с файлом и модулем его не записывает | закрыть (в release пока отчёт) | 228 | ✅ (Windows x64/arm64) |
+| `image_origin` | то же с библиотекой самой Windows (копия `dbghelp.dll` из System32; на Windows on Arm это файл ARM64X со своей записью в таблице правок ядра) | обход сверяет код и с ней → закрыть (в release пока отчёт) | 228 | ✅ (Windows x64/arm64) |
+| `image_exec_pages` | чужая программа (админ с SeDebugPrivilege) делает страницу данных `jvm.dll` игры исполняемой мимо всех хуков — ни байта кода не изменено, память не выделялась | обход образов → закрыть (в release пока отчёт) | 228 | ✅ (Windows, админ) |
+| `image_exec_pages` | то же под флагом `PAGE_GUARD` (страница релокаций `jvm.dll`, которой игра не касается): страница станет исполняемой с первым касанием, флаг её не прячет | обход образов → закрыть (в release пока отчёт) | 228 | ✅ (Windows, админ) |
 | `foreign_threads` | библиотека загружена лоадером, её экспорт запущен потоком мимо лоадера | закрыть | 213/215/227 | ✅ (Windows x64/arm64) |
 | `extension_point_disable` | `AppCertDlls`: систему заставляет грузить библиотеку в каждый новый процесс | не пустить или закрыть | 210 | ✅ (Windows, админ) |
 | `extension_point_disable` | `AppInit_DLLs`: библиотеку грузит `user32` игры | не пустить или закрыть | 210 | ✅ (Windows, админ) |
@@ -289,7 +297,9 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 продолжение (Windows: «Приостановить» в диспетчере — сторож потоков не должен принять это за
 остановку стража), библиотеки самой Java грузятся и выгружаются 45 с подряд на нескольких
 потоках (Windows, FFM: обход памяти не должен принять образ, который хук ещё записывает, за
-скрытый).
+скрытый), файл загруженной библиотеки переименован, пока в ней стартуют потоки (Windows, FFM: так
+обновляют занятый файл; запись модуля остаётся при образе, игра идёт дальше, и об «образе мимо
+хуков» страж не сообщает).
 
 Сборка Linux дополнительно проверяется `tools/ci/check-glibc.sh`: бинарники не должны требовать
 glibc новее 2.28 и C++-рантайма новее GCC 8 — иначе на Debian 10 / RHEL 8 / Ubuntu 18.10 страж не

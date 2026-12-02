@@ -347,6 +347,20 @@ void signal(config::Module m, config::Reason reason, const std::wstring& detail,
     }
 }
 
+void signal(config::Module m, config::Reason reason, const std::wstring& detail, std::function<report::Event()> build) {
+    switch (config::level(m)) {
+        case config::Level::close:
+            signal(m, reason, detail, build());
+            break;
+        case config::Level::report:
+            defer([m, reason, detail, build = std::move(build)] { signal(m, reason, detail, build()); });
+            break;
+        case config::Level::on:
+        case config::Level::off:
+            break;
+    }
+}
+
 void add_periodic(const char* name, unsigned interval_ms, Task task, config::Module m) {
     core().periodic.push_back(Periodic{name, interval_ms, task, m, win::now_ms() + interval_ms});
 }
