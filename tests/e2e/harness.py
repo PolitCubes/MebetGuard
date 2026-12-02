@@ -552,14 +552,15 @@ def probe_hold_handle(pid, proc):
     return winpriv.as_other("admin", hold)
 
 
-def probe_image_patch(pid, proc):
-    """An administrator's program writes 32 bytes into the code of jvm.dll in the running game — into the
-    padding after the end of a code section, so the game itself runs on — past every hook: the image stays
-    the trusted one, only its code in memory is no longer the file's."""
+def _in_jvm_image(pid, proc, what, act):
+    """An administrator's program opens the running game and finds jvm.dll in it — past every hook of the
+    guard, which sees none of what another process asks the system to do. act(k32, h, base, sections) does
+    the probe's own part: h the game, base where jvm.dll is, sections its (rva, virtual size,
+    characteristics) as the image's own header lists them. Returns the probe's line."""
     import ctypes
     import struct
     if not _wait_line(proc, r"TARGET action: ", 60):
-        return "PROBE image-patch: the game never got to its action"
+        return "PROBE %s: the game never got to its action" % what
     k32 = _k32()
     k32.ReadProcessMemory.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
                                       ctypes.POINTER(ctypes.c_size_t)]
@@ -577,15 +578,15 @@ def probe_image_patch(pid, proc):
             return None
         return buf.raw
 
-    def patch():
+    def run():
         h = k32.OpenProcess(0x0400 | 0x0010 | 0x0020 | 0x0008, 0, pid)  # QUERY_INFORMATION|VM_READ|VM_WRITE|VM_OPERATION
         if not h:
-            return "PROBE image-patch: open denied (error %d)" % ctypes.get_last_error()
+            return "PROBE %s: open denied (error %d)" % (what, ctypes.get_last_error())
         try:
             mods = (ctypes.c_void_p * 1024)()
             needed = ctypes.c_uint32(0)
             if not psapi.EnumProcessModulesEx(h, mods, ctypes.sizeof(mods), ctypes.byref(needed), 3):  # LIST_MODULES_ALL
-                return "PROBE image-patch: modules not listed (error %d)" % ctypes.get_last_error()
+                return "PROBE %s: modules not listed (error %d)" % (what, ctypes.get_last_error())
             base = None
             name = ctypes.create_unicode_buffer(260)
             for m in mods[:min(1024, needed.value // ctypes.sizeof(ctypes.c_void_p))]:
@@ -593,42 +594,76 @@ def probe_image_patch(pid, proc):
                     base = m
                     break
             if base is None:
-                return "PROBE image-patch: jvm.dll not found in the game"
+                return "PROBE %s: jvm.dll not found in the game" % what
             head = read(h, base, 0x1000)
             if not head:
-                return "PROBE image-patch: headers unreadable"
+                return "PROBE %s: headers unreadable" % what
             nt = struct.unpack_from("<I", head, 0x3C)[0]
             count, opt_size = struct.unpack_from("<H", head, nt + 6)[0], struct.unpack_from("<H", head, nt + 20)[0]
             table = nt + 24 + opt_size
-            target = None
+            sections = []
             for i in range(count):
                 vsize, va = struct.unpack_from("<II", head, table + 40 * i + 8)
-                flags = struct.unpack_from("<I", head, table + 40 * i + 36)[0]
-                if not flags & 0x20000000:  # IMAGE_SCN_MEM_EXECUTE
-                    continue
-                cave = base + va + vsize
-                if ((cave + 0xFFF) & ~0xFFF) - cave >= 64:
-                    target = (cave + 15) & ~15
-                    break
-            if target is None:
-                return "PROBE image-patch: no padding after a code section of jvm.dll"
-            old = ctypes.c_uint32(0)
-            if not k32.VirtualProtectEx(h, ctypes.c_void_p(target), 32, 0x40, ctypes.byref(old)):  # PAGE_EXECUTE_READWRITE
-                return "PROBE image-patch: VirtualProtectEx failed (error %d)" % ctypes.get_last_error()
-            done = ctypes.c_size_t(0)
-            ok = k32.WriteProcessMemory(h, ctypes.c_void_p(target), b"\x90" * 32, 32, ctypes.byref(done))
-            k32.VirtualProtectEx(h, ctypes.c_void_p(target), 32, old.value, ctypes.byref(ctypes.c_uint32(0)))
-            if not ok:
-                return "PROBE image-patch: WriteProcessMemory failed (error %d)" % ctypes.get_last_error()
-            return "PROBE image-patch written at jvm.dll+0x%x" % (target - base)
+                sections.append((va, vsize, struct.unpack_from("<I", head, table + 40 * i + 36)[0]))
+            return act(k32, h, base, sections)
         finally:
             k32.CloseHandle(h)
-    return winpriv.as_other("admin", patch)
+    return winpriv.as_other("admin", run)
+
+
+def probe_image_patch(pid, proc):
+    """An administrator's program writes 32 bytes into the code of jvm.dll in the running game — into the
+    padding after the end of a code section, so the game itself runs on — past every hook: the image stays
+    the trusted one, only its code in memory is no longer the file's."""
+    import ctypes
+
+    def patch(k32, h, base, sections):
+        target = None
+        for va, vsize, flags in sections:
+            if not flags & 0x20000000:  # IMAGE_SCN_MEM_EXECUTE
+                continue
+            cave = base + va + vsize
+            if ((cave + 0xFFF) & ~0xFFF) - cave >= 64:
+                target = (cave + 15) & ~15
+                break
+        if target is None:
+            return "PROBE image-patch: no padding after a code section of jvm.dll"
+        old = ctypes.c_uint32(0)
+        if not k32.VirtualProtectEx(h, ctypes.c_void_p(target), 32, 0x40, ctypes.byref(old)):  # PAGE_EXECUTE_READWRITE
+            return "PROBE image-patch: VirtualProtectEx failed (error %d)" % ctypes.get_last_error()
+        done = ctypes.c_size_t(0)
+        ok = k32.WriteProcessMemory(h, ctypes.c_void_p(target), b"\x90" * 32, 32, ctypes.byref(done))
+        k32.VirtualProtectEx(h, ctypes.c_void_p(target), 32, old.value, ctypes.byref(ctypes.c_uint32(0)))
+        if not ok:
+            return "PROBE image-patch: WriteProcessMemory failed (error %d)" % ctypes.get_last_error()
+        return "PROBE image-patch written at jvm.dll+0x%x" % (target - base)
+    return _in_jvm_image(pid, proc, "image-patch", patch)
+
+
+def probe_image_exec_page(pid, proc):
+    """An administrator's program makes a page of jvm.dll's data executable in the running game — past
+    every hook: no code of the image changes and no memory is allocated, the image only has a page that can
+    run and that its file never called code. The game itself runs on (the page stays readable and
+    writable)."""
+    import ctypes
+
+    def make_executable(k32, h, base, sections):
+        for va, vsize, flags in sections:
+            # A section of data the image writes to: not executable, writable, not thrown away.
+            if flags & 0x20000000 or not flags & 0x80000000 or flags & 0x02000000 or vsize < 0x1000:
+                continue
+            page = base + (va & ~0xFFF)
+            old = ctypes.c_uint32(0)
+            if not k32.VirtualProtectEx(h, ctypes.c_void_p(page), 0x1000, 0x40, ctypes.byref(old)):  # PAGE_EXECUTE_READWRITE
+                return "PROBE image-exec-page: VirtualProtectEx failed (error %d)" % ctypes.get_last_error()
+            return "PROBE image-exec-page made executable at jvm.dll+0x%x (was 0x%x)" % (page - base, old.value)
+        return "PROBE image-exec-page: no writable data section in jvm.dll"
+    return _in_jvm_image(pid, proc, "image-exec-page", make_executable)
 
 
 PROBES = {"open_process": probe_open_process, "hold_process": probe_hold_process, "remote_code": probe_remote_code,
           "hold_all_but_spinner": probe_hold_all_but_spinner, "remote_code_moving": probe_remote_code_moving,
-          "hold_handle": probe_hold_handle, "image_patch": probe_image_patch,
+          "hold_handle": probe_hold_handle, "image_patch": probe_image_patch, "image_exec_page": probe_image_exec_page,
           "open_process_read": probe_open_process_read,
           "extension:appinit": probe_extension("appinit"), "extension:appcert": probe_extension("appcert")}
 
@@ -1171,6 +1206,13 @@ SCENARIOS = [
     _sc(id="jvm_agent_module", kind="attack", module="jvm_agents", os=WIN, guard="close:jvm_agent_module", ingame=True,
         title="Модуль агентов JDK (instrument) в рантайме", marker="TARGET did load-library instrument",
         build=lambda ctx, native, jar: dict(action="load-library instrument")),
+    # The same library under a name that says nothing: the file and its signature are the JDK's own, so
+    # the trust engine allows it anywhere; what it is, it says itself — it exports a JVM agent's entry
+    # points (trust/pe_file exports_jvm_agent).
+    _sc(id="jvm_agent_renamed", kind="attack", module="jvm_agent_exports", os=WIN, guard="close:jvm_agent_module",
+        ingame=True, title="Модуль агентов JDK (instrument) под другим именем файла",
+        marker="TARGET did load-native",
+        build=lambda ctx, native, jar: dict(action="load-native " + str(_renamed_agent(ctx)))),
     _sc(id="foreign_exec_alloc", kind="attack", module="foreign_exec_memory", os=WIN, needs_ffm=True, ingame=True,
         guard="close:foreign_code", title="FFM: VirtualAlloc(RWX) + шелл-код из Java",
         marker="TARGET did ffm-exec-alloc",
@@ -1225,6 +1267,18 @@ SCENARIOS = [
         title="Образ библиотеки самой Java отображён мимо хуков: файл разрешён — игра идёт дальше",
         build=lambda ctx, native, jar: dict(action="ffm-blind-image " + str(ctx.java_home / "bin" / "sunmscapi.dll"),
                                             iters=40, extra_env={"MEBET_TEST_BLIND_IMAGE": "sunmscapi.dll"})),
+    # ... and an allowed file is not enough when no hook saw the image made: the name of a mapping says
+    # which file the section was made from, not what the section holds. A test build changes 32 bytes of
+    # the image's code as it maps it past its hooks (MEBET_TEST_BLIND_PATCH); the sweep compares the code
+    # with the file as it judges the image and refuses it there — it is never recorded as a module.
+    _sc(id="image_past_hooks_not_file", kind="attack", module="image_origin", os=WIN, needs_ffm=True, ingame=True,
+        guard="close:image_patched", timeout=60, marker="TARGET exit",
+        proof=[r"TARGET did ffm-blind-image",
+               r"\[Mebet\] image is not its file: .*sunmscapi\.dll entrance=\w+ differs"],
+        title="Образ библиотеки Java отображён мимо хуков, а код в нём не из её файла: обход не записывает его",
+        build=lambda ctx, native, jar: dict(action="ffm-blind-image " + str(ctx.java_home / "bin" / "sunmscapi.dll"),
+                                            iters=40, extra_env={"MEBET_TEST_BLIND_IMAGE": "sunmscapi.dll",
+                                                                 "MEBET_TEST_BLIND_PATCH": "1"})),
     # Code written from outside and kept moving (probe remote_code_moving): found once, closed.
     _sc(id="foreign_exec_moving", kind="attack", module="foreign_exec_memory", os=WIN, ingame=True, needs_admin=True,
         guard="close:foreign_code", timeout=60, probe="remote_code_moving", marker="TARGET exit",
@@ -1237,6 +1291,15 @@ SCENARIOS = [
         guard="close:image_patched", probe="image_patch", timeout=60, marker="TARGET exit",
         proof=[r"PROBE image-patch written at jvm\.dll\+0x[0-9a-f]+"],
         title="Чужая программа администратора пишет свой код в jvm.dll игры (в хвост секции кода)",
+        build=lambda ctx, native, jar: dict(action="none", iters=40)),
+    # A page of a trusted image's data made executable from outside (probe image_exec_page): nothing is
+    # written and nothing allocated — the image has a page that can run and that its file never called
+    # code (scan/image_integrity exec_pages_sweep).
+    _sc(id="image_exec_page_outside", kind="attack", module="image_exec_pages", os=WIN, ingame=True, needs_admin=True,
+        guard="close:image_patched", probe="image_exec_page", timeout=60, marker="TARGET exit",
+        proof=[r"PROBE image-exec-page made executable at jvm\.dll\+0x[0-9a-f]+",
+               r"\[Mebet\] executable page outside the code: jvm\.dll\+0x[0-9a-f]+"],
+        title="Чужая программа администратора делает страницу данных jvm.dll игры исполняемой",
         build=lambda ctx, native, jar: dict(action="none", iters=40)),
     # ---- injection from another program into the running game (mebet_injector) ----------------
     _sc(id="inject_remote_thread", kind="attack", module="module_trust", os=WIN, ingame=True,
@@ -1397,6 +1460,16 @@ SCENARIOS = [
                                                   r"PROBE remote-code written at 0x[0-9a-f]+"],
         build=lambda ctx, native, jar: dict(action="ffm-jam-sweep", iters=2)),
 ]
+
+
+def _renamed_agent(ctx):
+    """A copy of the JDK's instrument.dll under a name that says nothing about it, in the work folder: the
+    same signed file. Made once — a copy the last run's game still has mapped cannot be written over."""
+    src = ctx.java_home / "bin" / "instrument.dll"
+    dst = ctx.work / "mebet_renamed_agent.dll"
+    if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+        shutil.copyfile(src, dst)
+    return dst
 
 
 def variants(sc):

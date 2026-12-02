@@ -25,7 +25,8 @@ LEVEL = {"user": "пользователь", "admin": "админ", "admin_nodeb
 CASES = [(sc, v, side) for sc in harness.SCENARIOS for v in harness.variants(sc) for side in SIDES]
 IDS = ["-".join(x for x in (sc["id"], side, harness.variant_id(v)) if x) for sc, v, side in CASES]
 EVIDENCE = re.compile(r"TARGET (did|froze|killed|called|foreign|action-failed)|\[Mebet\] closed|PROBE "
-                      r"|ATTACK injected |INJECTOR extension game|\[Mebet\] image no hook recorded")
+                      r"|ATTACK injected |INJECTOR extension game|\[Mebet\] image no hook recorded"
+                      r"|\[Mebet\] image is not its file|\[Mebet\] executable page outside the code")
 
 
 def _label(side, variant):

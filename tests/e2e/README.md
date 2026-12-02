@@ -241,6 +241,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `jvm_agents` | `-agentpath` чужой нативный агент | закрыть | 208 | ✅ |
 | `env_hardening` | чужой агент через `JDK_JAVA_OPTIONS` | нейтрализовать | — | ✅ |
 | `jvm_agents` | агент-модуль JDK в рантайме (`System.loadLibrary("instrument")`) | закрыть | 217 | ✅ (Windows) |
+| `jvm_agent_exports` | тот же файл под другим именем (`System.load` копии `instrument.dll`): агента выдают его экспорты | закрыть (в release пока отчёт) | 217 | ✅ (Windows) |
 | `jvm_agents` | внешний attach к JVM | закрыть | 216 | ⬜ |
 | `proxy_dll` | прокси-DLL рядом с exe | закрыть | 206 | ⬜ (Windows) |
 | `proxy_dll` | лишний файл рядом с exe | закрыть | 207 | ⬜ (Windows) |
@@ -274,6 +275,8 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `hidden_images` | ручной маппинг: образ из файла кладёт ядро (`NtCreateSection` SEC_IMAGE + `NtMapViewOfSection`), лоадер не участвует | закрыть | 214/213/215/227 | ✅ (Windows x64) |
 | `hidden_images` | образ неподписанной DLL отображён мимо хуков и оставлен в игре, без потока (хуки «не видят» файл: `MEBET_TEST_BLIND_IMAGE` тестовой сборки) — отвечает только обход, судит по файлу | закрыть | 214 | ✅ (Windows x64/arm64) |
 | `hidden_images` | образ библиотеки самой Java отображён так же: файл разрешён | пустить, записать | — | ✅ (Windows x64/arm64) |
+| `image_origin` | образ библиотеки Java отображён так же, но код в нём не из её файла (тестовая сборка меняет 32 байта кода при отображении: `MEBET_TEST_BLIND_PATCH`) — обход сверяет код с файлом и модулем его не записывает | закрыть (в release пока отчёт) | 228 | ✅ (Windows x64/arm64) |
+| `image_exec_pages` | чужая программа (админ с SeDebugPrivilege) делает страницу данных `jvm.dll` игры исполняемой мимо всех хуков — ни байта кода не изменено, память не выделялась | обход образов → закрыть (в release пока отчёт) | 228 | ✅ (Windows, админ) |
 | `foreign_threads` | библиотека загружена лоадером, её экспорт запущен потоком мимо лоадера | закрыть | 213/215/227 | ✅ (Windows x64/arm64) |
 | `extension_point_disable` | `AppCertDlls`: систему заставляет грузить библиотеку в каждый новый процесс | не пустить или закрыть | 210 | ✅ (Windows, админ) |
 | `extension_point_disable` | `AppInit_DLLs`: библиотеку грузит `user32` игры | не пустить или закрыть | 210 | ✅ (Windows, админ) |
