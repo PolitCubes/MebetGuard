@@ -12,7 +12,15 @@ set(MEBET_WINNT_DEFS ${MEBET_WINNT_DEFS} PARENT_SCOPE)
 include("${CMAKE_SOURCE_DIR}/cmake/Detours.cmake")
 
 set(MEBET_WIN_DEFS WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE ${MEBET_WINNT_DEFS})
-set(MEBET_WIN_CFLAGS /utf-8 /permissive- /W4 /wd4100 /wd4201 /wd4505 /Zi /Gy /guard:cf /EHsc)
+# Debug info: by default in a PDB the compiler shares between files (/Zi). A compiler cache (sccache, CI)
+# can cache only an object that carries its own (/Z7); the linker makes the same PDBs from them either way.
+option(MEBET_MSVC_Z7 "MSVC: debug info inside each object (/Z7) instead of a shared compiler PDB (/Zi)" OFF)
+if(MEBET_MSVC_Z7)
+    set(_mebet_debug_info /Z7)
+else()
+    set(_mebet_debug_info /Zi)
+endif()
+set(MEBET_WIN_CFLAGS /utf-8 /permissive- /W4 /wd4100 /wd4201 /wd4505 ${_mebet_debug_info} /Gy /guard:cf /EHsc)
 set(MEBET_WIN_LFLAGS /DEBUG /OPT:REF /OPT:ICF /guard:cf /DYNAMICBASE /NXCOMPAT)
 if(MEBET_ARCH STREQUAL "x64" OR MEBET_ARCH STREQUAL "x86")
     list(APPEND MEBET_WIN_LFLAGS /CETCOMPAT:NO)  # the JVM rewrites its own stacks
