@@ -15,7 +15,9 @@
 //
 // The rule is asked of the file itself each time, when a decision is kept and when a kept one is used:
 // a file made anew under the old one's id, size and time belongs to whoever made it, and that is not
-// the system. The system volume alone, because any other can be taken out, changed and put back.
+// the system. The system volume alone, because any other can be taken out, changed and put back; and
+// it is known by its device, not by its serial number — whoever can change a volume elsewhere writes
+// any number on it.
 #pragma once
 
 #include <string>

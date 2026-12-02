@@ -29,8 +29,7 @@ struct State {
     std::vector<std::wstring> display_dirs;  // WHQL rule (ТЗ §6 «Правила сверки подписей»)
     FileIdentity self_id{}, exe_id{};
     bool self_known = false, exe_known = false;
-    std::uint64_t system_volume = 0;  // the volume Windows runs from: the only one decisions are kept for
-    bool system_volume_known = false;
+    std::wstring system_device;  // the volume Windows runs from, by its device: decisions are kept for it alone
     bool catalog_broken = false;
 };
 
@@ -105,8 +104,8 @@ bool only_admins_write(HANDLE file) {
 
 // Nobody but an administrator can change the content of this file: a decision about it may be kept,
 // and a kept one used for it (engine.hpp).
-bool content_stays(const State& st, HANDLE file, const FileIdentity& id) {
-    return st.system_volume_known && id.volume == st.system_volume && only_admins_write(file);
+bool content_stays(const State& st, HANDLE file) {
+    return !st.system_device.empty() && volume_device(file) == st.system_device && only_admins_write(file);
 }
 
 // --- Collected list: native libraries by SHA-256 (ТЗ §6) ---------------------------------
@@ -358,9 +357,10 @@ void init_engine(const std::wstring& java_home) {
     const DWORD self_err = GetLastError();
     s.exe_known = identity_of_path(win::module_path(nullptr), s.exe_id);
     const DWORD exe_err = GetLastError();
-    FileIdentity system_file{};
-    s.system_volume_known = identity_of_path(win::image_system_dir() + L"\\ntdll.dll", system_file);
-    s.system_volume = system_file.volume;
+    if (const HANDLE ntdll = open_read(win::image_system_dir() + L"\\ntdll.dll"); ntdll != INVALID_HANDLE_VALUE) {
+        s.system_device = volume_device(ntdll);
+        CloseHandle(ntdll);
+    }
     // Test builds: say when our own files cannot be identified — they would be refused next.
     if (config::kTestBuild && (!s.self_known || !s.exe_known)) {
         std::fprintf(stderr, "[Mebet] own identity: agent=%s (error %lu) exe=%s (error %lu) %s\n",
@@ -490,7 +490,7 @@ Decision decide(HANDLE file, const std::wstring& path_hint) {
         Decision cached;
         if (kept) cached = it->second;
         ReleaseSRWLockShared(&st.lock);
-        if (kept && content_stays(st, file, f.identity)) return cached;
+        if (kept && content_stays(st, file)) return cached;
         if (st.self_known && f.identity == st.self_id) {
             d.verdict.allowed = true;
             d.verdict.trust = Trust::self;
@@ -586,7 +586,7 @@ Decision decide(HANDLE file, const std::wstring& path_hint) {
     }
 
     // Kept only for a file whose content cannot change under the verdict (engine.hpp).
-    if (f.identity_known && v.reason != config::Reason::verify_timeout && content_stays(st, file, f.identity)) {
+    if (f.identity_known && v.reason != config::Reason::verify_timeout && content_stays(st, file)) {
         AcquireSRWLockExclusive(&st.lock);
         st.cache.insert_or_assign(f.identity, d);
         ReleaseSRWLockExclusive(&st.lock);

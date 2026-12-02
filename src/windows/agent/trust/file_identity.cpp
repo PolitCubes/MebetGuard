@@ -2,6 +2,8 @@
 // Copyright (c) 2026 PolitCubes
 #include "trust/file_identity.hpp"
 
+#include <cwchar>
+
 #include "core/watchdog.hpp"
 #include "core/win_util.hpp"
 
@@ -127,6 +129,26 @@ std::wstring final_path(HANDLE file) {
     if (p.compare(0, 8, L"\\\\?\\UNC\\") == 0) return L"\\\\" + p.substr(8);
     if (p.compare(0, 4, L"\\\\?\\") == 0) return p.substr(4);
     return p;
+}
+
+std::wstring volume_device(HANDLE file) {
+    constexpr DWORD kSmall = MAX_PATH + 64;
+    constexpr DWORD kHow = FILE_NAME_OPENED | VOLUME_NAME_NT;  // "\Device\<volume>\<path as opened>"
+    wchar_t small[kSmall];
+    std::wstring big;
+    const wchar_t* p = small;
+    DWORD n = GetFinalPathNameByHandleW(file, small, kSmall, kHow);
+    if (n >= kSmall) {  // did not fit: n is the room it needs
+        big.resize(n);
+        n = GetFinalPathNameByHandleW(file, &big[0], static_cast<DWORD>(big.size()), kHow);
+        if (n >= big.size()) return {};
+        p = big.c_str();
+    }
+    constexpr DWORD kPrefix = 8;  // L"\\Device\\"
+    if (n <= kPrefix || std::wmemcmp(p, L"\\Device\\", kPrefix) != 0) return {};
+    for (DWORD i = kPrefix; i < n; ++i)
+        if (p[i] == L'\\') return std::wstring(p, i + 1);
+    return {};
 }
 
 HANDLE open_read(const std::wstring& path) {
