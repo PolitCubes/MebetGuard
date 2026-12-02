@@ -334,6 +334,9 @@ Compared compare_code(std::uintptr_t base, std::size_t extent, const pe::Bytes& 
 
 Origin view_is_file(std::uintptr_t base, std::size_t extent, HANDLE file, Mismatch* where) {
     timing::Scope scope(config::Module::image_origin);
+    // Every page of the file's code is read here, through a view of the file: a page not in memory
+    // waits on the file's device, and a share or a removable disk can keep it waiting for long.
+    watchdog::SlowWork slow;
     const pe::Bytes f(file);
     pe::Layout l = pe::read_layout(f);
     if (!l.read) return Origin::unread;
@@ -497,6 +500,7 @@ Known* known_layout(const modules::Record& r) {
     Known k;
     k.serial = r.serial;
     {
+        watchdog::SlowWork slow;  // the headers are read from the file: the read can wait on its device
         const pe::Bytes f(h);
         k.layout = pe::read_layout(f);
     }
@@ -662,11 +666,17 @@ void sweep() {
         if (seen != j.end() && seen->second == h) continue;
 
         pe::Layout& l = layouts()[r.base].layout;
-        const pe::Bytes* f = open.of(where[p].record, r);
-        if (!f || !pe::load_fixups(*f, l)) continue;  // the file does not open or read now: next sweep
-        const Built built = l.relocs_whole ? expected(*f, l, r.base, rva, kPage, room, file.data()) : Built::unknown;
+        Built built = Built::unread;
+        {
+            // The module's file is read here — its relocations once, then the page — and a read can
+            // wait on the file's device.
+            watchdog::SlowWork slow;
+            const pe::Bytes* f = open.of(where[p].record, r);
+            if (f && pe::load_fixups(*f, l))
+                built = l.relocs_whole ? expected(*f, l, r.base, rva, kPage, room, file.data()) : Built::unknown;
+        }
         watchdog::worker_beat();
-        if (built == Built::unread) continue;
+        if (built == Built::unread) continue;  // the file does not open or read now: next sweep
         if (built == Built::unknown) {
             j[key] = h;  // cannot be rebuilt (an unknown relocation kind): not judged, not retried
             continue;
@@ -723,7 +733,11 @@ void exec_pages_sweep() {
                 for (std::uintptr_t page = at; page < stop && !found;) {
                     const std::uint64_t rva = page - r.base;
                     if (const std::uint32_t code = code_end(k->code, rva)) {
-                        page = r.base + code;  // the file's code: the rest of that range with it
+                        // The file's code: the rest of that range with it. Where the range ends is the
+                        // file's word, the image's size is the kernel's: a file that names code past
+                        // what is mapped must not carry the walk past the image — in a 32-bit process
+                        // the sum wraps, and the walk went on over somebody else's memory.
+                        page = code < r.size ? r.base + code : end;
                         continue;
                     }
                     page += kPage;

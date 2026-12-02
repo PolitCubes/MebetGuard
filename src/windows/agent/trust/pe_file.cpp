@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <new>
 
 namespace mebet::pe {
 
@@ -143,7 +144,12 @@ Bytes::Bytes(HANDLE file) : file_(file) {
     if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0) return;
     size_ = static_cast<std::uint64_t>(size.QuadPart);
     if (size_ > SIZE_MAX) return;
-    map_ = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    // The mapping is asked for exactly the size just read, not "as big as the file is": the bounds of
+    // every read are that size, and a file that changed length between the two calls would have a view
+    // of another. One cut short meanwhile cannot back a read-only mapping of the old size — the call
+    // fails, and the reads go through the handle and fail past the end; one that grew is seen up to
+    // the size read.
+    map_ = CreateFileMappingW(file, nullptr, PAGE_READONLY, static_cast<DWORD>(size.HighPart), size.LowPart, nullptr);
     if (map_) view_ = static_cast<const unsigned char*>(MapViewOfFile(map_, FILE_MAP_READ, 0, 0, 0));
 }
 
@@ -235,7 +241,12 @@ bool file_view(const Bytes& f, const Layout& l, std::uint32_t from, std::uint32_
     return true;
 }
 
-bool load_fixups(const Bytes& f, Layout& l) {
+// The buffers here are as big as the file's own tables say — megabytes for a large library — and this
+// runs inside the load hook too, where nothing above catches an exception: one thrown there ends the
+// game with a crash. A 32-bit process short of address space does not always have such a buffer to
+// give. Then the tables were not read now, as with a file that did not read: the image is answered for
+// as one that could not be compared, by the level of its check.
+bool load_fixups(const Bytes& f, Layout& l) try {
     if (l.fixups_loaded) return true;
     const bool whole = l.relocs_dir.size <= (16u << 20);
     std::vector<unsigned char> relocs;
@@ -253,6 +264,8 @@ bool load_fixups(const Bytes& f, Layout& l) {
     l.kernel_known = table != Table::strange;
     l.fixups_loaded = true;
     return true;
+} catch (const std::bad_alloc&) {
+    return false;
 }
 
 bool relocate(const Layout& l, std::uint64_t actual, std::uint32_t from, std::uint32_t n, unsigned char* buf) {
@@ -262,7 +275,9 @@ bool relocate(const Layout& l, std::uint64_t actual, std::uint32_t from, std::ui
     while (off + sizeof(IMAGE_BASE_RELOCATION) <= l.relocs.size()) {
         IMAGE_BASE_RELOCATION blk;
         std::memcpy(&blk, l.relocs.data() + off, sizeof(blk));
-        if (blk.SizeOfBlock < sizeof(blk) || off + blk.SizeOfBlock > l.relocs.size()) break;
+        // By what is left, not by the sum: in a 32-bit process `off + SizeOfBlock` wraps for a block
+        // that claims nearly 4 GiB, and the walk then never ended or read far past the table.
+        if (blk.SizeOfBlock < sizeof(blk) || blk.SizeOfBlock > l.relocs.size() - off) break;
         // A block covers one page; an entry near its end can reach into the next.
         if (std::uint64_t{blk.VirtualAddress} + kPage + 8 > from && blk.VirtualAddress < std::uint64_t{from} + n) {
             const std::size_t entries = (blk.SizeOfBlock - sizeof(blk)) / sizeof(WORD);
