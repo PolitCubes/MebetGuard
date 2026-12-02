@@ -241,7 +241,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `jvm_agents` | `-agentpath` чужой нативный агент | закрыть | 208 | ✅ |
 | `jvm_options` | опция не из `config/jvm_options.json`: свой системный загрузчик классов (`-Djava.system.class.loader`) | закрыть | 208 | ✅ |
 | `jvm_options` | та же опция после `-jar`: JDK читает опции и за ним, до самого jar | закрыть | 208 | ✅ |
-| `jvm_options` | исходник `.java` на месте главного класса: JDK сам компилирует и запускает его | закрыть | 208 | ✅ |
+| `jvm_options` | исходник `.java` на месте главного класса (расширение в любом регистре): JDK сам компилирует и запускает его | закрыть | 208 | ✅ |
 | `env_hardening` | чужой агент через `JDK_JAVA_OPTIONS` | нейтрализовать | — | ✅ |
 | `jvm_agents` | агент-модуль JDK в рантайме (`System.loadLibrary("instrument")`) | закрыть | 217 | ✅ (Windows) |
 | `jvm_agent_exports` | тот же файл под другим именем (`System.load` копии `instrument.dll`): агента выдают его экспорты | закрыть (в release пока отчёт) | 217 | ✅ (Windows) |

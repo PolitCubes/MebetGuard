@@ -108,6 +108,9 @@ class Ctx:
         self.classes = self.work / "classes"
         self.marker_jar = self.work / "mebet-marker.jar"
         self.target_jar = self.work / "mebet-target.jar"  # the target's classes as a jar to run (-jar)
+        # A program as source code to run (java … <file>). The extension is not in lower case on
+        # purpose: the JDK tells a source file by its extension in any case.
+        self.source_file = self.work / "MebetSourceMain.Java"
         self.native = None  # filled by build_fixtures()
         self.extension = None  # the AppInit/AppCert helper exe
         self.extension_dll = None  # the library it registers (the same source)
@@ -746,6 +749,9 @@ def build_fixtures(ctx):
                         os.environ.copy(), 120)
     if r != 0:
         raise RuntimeError("jar (target) failed:\n" + out)
+    # And a program that stays source code: the JDK compiles it itself when it is named where the
+    # main class goes. Not compiled here.
+    shutil.copyfile(HERE / "attacks" / "MebetSourceMain.java", ctx.source_file)
 
     tmp = ctx.work / "marker"
     tmp.mkdir(parents=True, exist_ok=True)
@@ -1221,14 +1227,14 @@ SCENARIOS = [
             jvm_args=["-jar", "-Djava.system.class.loader=MebetMarkerLoader", str(ctx.target_jar)])),
     # A file of source code where the main class goes: the JDK compiles it in memory and runs it, with
     # no option at all, so the program is none of the files the launcher handed over. It is the last
-    # way to name a program that is no main class. (What the harness adds after the file — "-cp
-    # <classes> MebetTarget" — is the program's arguments here. The JDK needs its compiler for this;
-    # the one the fixtures are built with has it.)
+    # way to name a program that is no main class. The JDK tells such a file by its extension in any
+    # case, and the file here is "….Java". (What the harness adds after the file — "-cp <classes>
+    # MebetTarget" — is the program's arguments here. The JDK needs its compiler for this; the one
+    # the fixtures are built with has it.)
     _sc(id="jvm_options_source_file", kind="attack", module="jvm_options", guard="close:foreign_agent_arg",
         title="Исходник .java вместо главного класса (JDK сам компилирует и запускает его)",
         marker="ATTACK source file ran",
-        build=lambda ctx, native, jar: dict(
-            jvm_args=["-cp", str(ctx.classes), str(HERE / "attacks" / "MebetSourceMain.java")])),
+        build=lambda ctx, native, jar: dict(jvm_args=["-cp", str(ctx.classes), str(ctx.source_file)])),
     # A library put into the process before any of the guard's code (LD_PRELOAD): its constructor runs
     # whatever happens — that is the proof it got in — and the game must not start after it.
     _sc(id="preload_foreign", kind="attack", module="posix_preload", os={"linux"}, needs_native=True,

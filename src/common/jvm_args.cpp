@@ -13,7 +13,11 @@ namespace mebet::jvmargs {
 namespace {
 
 bool starts(std::string_view s, std::string_view p) { return s.size() >= p.size() && s.compare(0, p.size(), p) == 0; }
-bool ends(std::string_view s, std::string_view p) { return s.size() >= p.size() && s.compare(s.size() - p.size(), p.size(), p) == 0; }
+
+// A file of source code in the main class's place, told the way the JDK tells one (libjli:
+// IsSourceFile, JLI_HasSuffix): by the extension of the name, in any case. The JDK also wants the
+// file to exist; that is not asked here — a file can appear after the check.
+bool names_source_file(std::string_view a) { return a.size() >= 5 && iequals_ascii(a.substr(a.size() - 5), ".java"); }
 
 // Options that take their value as the next argument (JDK java.c IsWhiteSpaceOption).
 bool takes_separate_value(std::string_view a) {
@@ -120,9 +124,7 @@ Inspection inspect(const std::vector<std::string>& argv) {
         // manifest opens packages and starts an agent with no option at all, and source code is
         // compiled and run straight from a file that is none of the client's.
         if (a[0] != '-') {  // the main class; behind -jar, the jar
-            // By its name alone, as the JDK tells one (java.c, IsSourceFile); the JDK also wants the
-            // file to exist, and a file can appear after this check.
-            if (ends(a, ".java")) add(Kind::unlisted, "source file");
+            if (names_source_file(a)) add(Kind::unlisted, "source file");
             r.first_app_arg = i;
             break;
         }
