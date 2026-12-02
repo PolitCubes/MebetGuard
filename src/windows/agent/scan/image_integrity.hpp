@@ -24,8 +24,8 @@
 //   3. A page that is not the file's code was made executable: a data page, the headers, the room
 //      after the image. Nothing compares it with anything — data differs from the file by right — and
 //      to the memory sweep it is a page of a recorded image. The periodic sweep walks the executable
-//      pages of every trusted image and reports the ones outside the file's code sections — behind
-//      a guard (PAGE_GUARD) or not: a guarded page is executable the moment something touches it.
+//      pages of every trusted image and reports a module with one outside the file's code sections,
+//      once — behind a guard (PAGE_GUARD) or not: a guarded page is executable when first touched.
 //      Module image_exec_pages — a report in release, like the first.
 //
 // One comparison serves 1 and 2. The file's bytes are laid out as the image maps them, its base

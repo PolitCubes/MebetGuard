@@ -458,9 +458,10 @@ std::map<std::pair<std::uintptr_t, std::uint32_t>, std::uint64_t>& judged() {
     static auto* m = new std::map<std::pair<std::uintptr_t, std::uint32_t>, std::uint64_t>();
     return *m;
 }
-// (module base, page rva) of the executable pages outside the code already reported.
-std::set<std::pair<std::uintptr_t, std::uint32_t>>& reported_pages() {
-    static auto* s = new std::set<std::pair<std::uintptr_t, std::uint32_t>>();
+// Bases of the modules whose executable page outside the code is already reported. One finding per
+// module: a further page of it says nothing new, and a report reads the module's whole file (its card).
+std::set<std::uintptr_t>& reported_exec() {
+    static auto* s = new std::set<std::uintptr_t>();
     return *s;
 }
 
@@ -476,8 +477,7 @@ void forget_gone(const std::vector<modules::Record>& recs) {
         }
         auto& j = judged();
         for (auto k = j.begin(); k != j.end();) k = k->first.first == it->first ? j.erase(k) : std::next(k);
-        auto& rp = reported_pages();
-        for (auto k = rp.begin(); k != rp.end();) k = k->first == it->first ? rp.erase(k) : std::next(k);
+        reported_exec().erase(it->first);
         it = known.erase(it);
     }
 }
@@ -699,7 +699,7 @@ void exec_pages_sweep() {
     forget_gone(recs);
     for (const modules::Record& r : recs) {
         if (guard::closing()) return;
-        if (!watched(r)) continue;
+        if (!watched(r) || reported_exec().count(r.base)) continue;
         const Known* k = known_layout(r);
         if (!k || !k->comparable) continue;
         const std::uintptr_t end = r.base + r.size;
@@ -722,8 +722,6 @@ void exec_pages_sweep() {
                         continue;
                     }
                     page += kPage;
-                    const auto key = std::make_pair(r.base, static_cast<std::uint32_t>(rva));
-                    if (reported_pages().count(key)) continue;
                     // After the image as its file declares it, Windows keeps a page of its own (the
                     // jumps of the function overrides lead there): shared, like every page nobody
                     // wrote, and with no guard on it. One written to, or one somebody put a guard on,
@@ -732,9 +730,9 @@ void exec_pages_sweep() {
                     const bool past_image = rva >= k->layout.size_of_image;
                     if (past_image && !guarded && !own_copy(r.base + static_cast<std::uintptr_t>(rva))) continue;
                     if (!still_mapped(r)) break;  // unloaded under the walk: another image's page
-                    reported_pages().insert(key);
+                    reported_exec().insert(r.base);
                     close_exec_page(r, static_cast<std::uint32_t>(rva), m.Protect, past_image);
-                    found = true;  // one finding per module and sweep
+                    found = true;  // one finding per module
                 }
             }
             at = stop;
