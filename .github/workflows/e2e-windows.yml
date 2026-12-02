@@ -61,6 +61,7 @@ jobs:
           - { arch: x86, feature: whole_game_held_ended }
           - { arch: x86, feature: whole_game_held_new }
           - { arch: x86, feature: tamper_freeze_guard }
+          - { arch: x86, feature: tamper_freeze_guard_decoys }
           - { arch: x86, feature: tamper_kill_guard }
           - { arch: x86, feature: tamper_unload_guard }
           - { arch: x86, feature: tamper_jam_sweep }
