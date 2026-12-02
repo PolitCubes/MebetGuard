@@ -14,6 +14,7 @@
 #include "json_writer.hpp"
 #include "mebet_trust_data.hpp"
 #include "report/cards.hpp"
+#include "scan/image_integrity.hpp"
 #include "strings.hpp"
 
 namespace mebet::gate {
@@ -164,18 +165,22 @@ VOID NTAPI on_loader_event(ULONG reason, const nt::LdrDllNotificationData* data,
     if (reason != nt::kLdrDllNotificationLoaded) return;
     if (modules::find(base)) return;  // mapped through our hook: already decided
     // Mapped past the hooks (a direct system call, a view another process mapped): decide now. The DLL
-    // entry point has not run yet; the close is requested before it can matter much.
+    // entry point has not run yet; the close is requested before it can matter much. No hook saw the
+    // section made, so the file's verdict alone says nothing about what the image holds: its code is
+    // compared with the file (scan/image_integrity.hpp).
     std::wstring path = win::mapped_file_name(data->DllBase);
     if (path.empty() && data->FullDllName && data->FullDllName->Buffer)
         path.assign(data->FullDllName->Buffer, data->FullDllName->Length / sizeof(wchar_t));
     timing::Scope scope(config::Module::module_trust);
-    const trust::Decision d = trust::decide_path(path);
+    const std::size_t extent = win::image_extent(base);  // what the kernel has mapped, not the loader's data
+    const integrity::Judged j = integrity::judge_view(base, extent, path);
+    const trust::Decision& d = j.d;
     if (!d.verdict.allowed) {
         deny_module(d, d.verdict.reason, "loader_notification");
-    } else if (admit(d)) {
-        // The size the kernel has mapped, not the one in the loader's data.
-        if (const std::size_t extent = win::image_extent(base))
-            modules::add(base, extent, d.verdict.trust, d.facts.path, d.facts.identity_known ? &d.facts.identity : nullptr);
+    } else if (admit(d) && extent &&
+               (j.clean() || !integrity::refuse_foreign(base, d, j.origin, j.where, "loader_notification"))) {
+        modules::add(base, extent, d.verdict.trust, d.facts.path, d.facts.identity_known ? &d.facts.identity : nullptr);
+        report_past_hooks(d, base, "loader_notification");
     }
 }
 
@@ -193,6 +198,34 @@ bool admit(const trust::Decision& d) {
     }
     report_inventory(d);
     return true;
+}
+
+void report_past_hooks(const trust::Decision& d, std::uintptr_t base, const char* entrance) {
+    const std::string file = to_utf8(lower_ascii(win::file_name_of(d.facts.path)));
+    const std::string by = entrance;
+    trust::Decision copy = d;
+    guard::defer([copy, file, by, base]() {
+        if (config::kTestBuild) {  // test builds: which image, so an e2e run can tell it was reported
+            std::fprintf(stderr, "[Mebet] image past the hooks, reported: %s (%s)\n", to_utf8(copy.facts.path).c_str(),
+                         by.c_str());
+            std::fflush(stderr);
+        }
+        report::Event ev;
+        ev.type = "report.image_past_hooks";
+        ev.level = report::Level::warning;
+        ev.title = "Signal: allowed image mapped past the hooks " + cards::file_label(copy);
+        ev.tags.emplace_back("module", config::module(config::Module::hidden_images).id);
+        ev.fingerprint = {"report.image_past_hooks", file};
+        ev.dedupe_key = "image_past_hooks:" + file;
+        JsonWriter w;
+        w.begin_object();
+        w.key("file").raw(cards::file_card_json(copy));
+        w.field("base", cards::address_hex(base));
+        w.field("entrance", by);
+        w.end_object();
+        ev.extra_json = w.take();
+        report::Reporter::instance().submit(std::move(ev));
+    });
 }
 
 OwnReadScope::OwnReadScope() { ++t_own_read; }
@@ -275,15 +308,20 @@ bool on_image_view(HANDLE section, void* base, SIZE_T size) {
     // on a cold disk, and the sweep must not take the view for an image mapped around the loader
     // meanwhile: it is marked as being judged. Not recorded: a record would exempt it from every
     // later sweep, and a judging thread that never finishes would leave it so for good.
+    //
+    // This hook did not see the section made — nothing ties what it holds to the file but the mapping's
+    // name. So the view is admitted on the file's verdict and on its code being that file's code
+    // (scan/image_integrity.hpp): nothing has run in it yet, and nobody has written to it.
     const std::wstring path = win::mapped_file_name(base);
     modules::add_pending(b);
-    trust::Decision d;
+    integrity::Judged j;
     {
         timing::Scope scope(config::Module::module_trust);
-        d = trust::decide_path(path);
+        j = integrity::judge_view(b, size, path);
     }
+    const trust::Decision& d = j.d;
     if (d.verdict.allowed) {
-        if (admit(d)) {
+        if (admit(d) && (j.clean() || !integrity::refuse_foreign(b, d, j.origin, j.where, "map"))) {
             modules::add(b, size, d.verdict.trust, d.facts.path, d.facts.identity_known ? &d.facts.identity : nullptr);
             return true;
         }
@@ -307,10 +345,10 @@ void register_loader_notifications() {
     if (a.LdrRegisterDllNotification) a.LdrRegisterDllNotification(0, &on_loader_event, nullptr, &g_cookie);
 }
 
-trust::Decision decide_loaded_module(std::uintptr_t base, std::size_t, const std::wstring& peb_name) {
+trust::Decision decide_loaded_module(std::uintptr_t base, std::size_t, const std::wstring& peb_name, HANDLE* judged) {
     std::wstring path = win::mapped_file_name(reinterpret_cast<void*>(base));
     if (path.empty()) path = peb_name;
-    return trust::decide_path(path);
+    return trust::decide_path(path, judged);
 }
 
 void deny_module(const trust::Decision& d, config::Reason reason, const char* phase) {

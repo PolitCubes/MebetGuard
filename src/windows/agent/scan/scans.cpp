@@ -27,6 +27,7 @@
 #include "json_writer.hpp"
 #include "process/dacl.hpp"
 #include "report/cards.hpp"
+#include "scan/image_integrity.hpp"
 #include "strings.hpp"
 #include "trust/file_identity.hpp"
 
@@ -354,15 +355,21 @@ bool same_file(const trust::FileIdentity& a, const trust::FileIdentity& b) {
 // knowing what happened when, between its own looks and hooks at work on other threads, and every such
 // guess has lost a race on a busy machine (games closed for loading and unloading their own libraries).
 // It judges what is there instead — the file mapped as that image, by the gate's own rule:
-//   allowed     recorded like any module. A hook on its way records the same; an image that was never
-//               to pass a hook is, from now on, watched like any other (its code against its file).
+//   allowed     recorded like any module — once its code is that file's code. No hook saw this image
+//               made, so nothing but the mapping's name ties it to the file, and the name says which
+//               file the section was made from, not what the section holds: every page of the file's
+//               code is compared with the image (scan/image_integrity.hpp). A hook on its way records
+//               the same image without that: it judged the file through the very handle the section
+//               was made from. An image whose code is not its file's answers to image_origin; where
+//               that only reports, it is recorded as before.
 //   refused     the game closes: as an image around the loader (hidden_image) when the loader does not
 //               list it, by the file's own refusal when it does.
 //   unreadable  looked at again over the settle window (a file locked for a moment reads a moment
 //               later); still an image of code with no file to read after it — refused the same.
 // An image gone before it could be looked at leaves nothing to judge: the walk answers for what is in
-// memory. One whose file was read and refused was there — refused, whatever becomes of the image next
-// (one that vanished the moment its file was opened escaped every sweep).
+// memory. One whose file was read and refused was there, and is refused even if the image is gone by
+// then (one that vanished the moment its file was opened escaped every sweep) — unless a hook has taken
+// the image over meanwhile: the hook has the last word, it records the image or refuses it itself.
 
 // The name of the file mapped as an image of code at `alloc`. The walk read this region a moment ago,
 // and libraries come and go meanwhile: by now a view of another kind may sit at the base (a library
@@ -380,34 +387,85 @@ bool code_image_name(std::uintptr_t alloc, std::wstring* name) {
 
 enum class Seen { nothing, allowed, refused, unread };
 
-// One look at the image at `alloc`. nothing: a hook has it now (recorded meanwhile, or its file is being
-// judged by the gate this moment), or no image of code is there any more.
-Seen look_at_image(std::uintptr_t alloc, std::wstring* name, trust::Decision* d) {
+// One look at the image at `alloc`: its file judged and, when the file is allowed, its code compared with
+// it. nothing: a hook has it now (recorded meanwhile, or its file is being judged by the gate this
+// moment), or no image of code is there any more. unread: the file cannot be read now — or it is allowed
+// and the image's code could not be read to compare.
+Seen look_at_image(std::uintptr_t alloc, std::wstring* name, integrity::Judged* j) {
     if (modules::find(alloc) || modules::pending_within(alloc, pending_max_ms())) return Seen::nothing;
     if (!code_image_name(alloc, name)) return Seen::nothing;
-    *d = trust::decide_path(*name);
-    if (d->verdict.allowed) return Seen::allowed;
-    return d->facts.identity_known ? Seen::refused : Seen::unread;
+    const std::size_t extent = win::image_extent(alloc);
+    if (!extent) return Seen::nothing;
+    *j = integrity::judge_view(alloc, extent, *name);
+    if (j->d.verdict.allowed) return j->origin == integrity::Origin::unread ? Seen::unread : Seen::allowed;
+    return j->d.facts.identity_known ? Seen::refused : Seen::unread;
+}
+
+// The file judged as `d` — by its id, as the trust engine judged it — is still mapped at `alloc` as an
+// image of code. Libraries come and go between a look and what follows from it.
+bool still_judged_file(std::uintptr_t alloc, const trust::Decision& d) {
+    trust::FileIdentity now{};
+    return d.facts.identity_known && !code_image_gone(alloc) && mapped_file_id(alloc, now) &&
+           same_file(now, d.facts.identity);
+}
+
+// ---- Images the sweep recorded: which of them no hook ever claimed -----------------------------------
+// The sweep records an allowed image it finds without a record, and most of the time a hook on another
+// thread is a moment from recording that image itself (its record then replaces the sweep's). One the
+// sweep's own record still stands for a while later came into the game past the hooks: allowed, so
+// nothing to close for — and worth a report (gate::report_past_hooks).
+struct Admitted {
+    std::uint64_t serial = 0, at_ms = 0;
+    trust::Decision d;
+};
+struct AdmittedImages {
+    SRWLOCK lock = SRWLOCK_INIT;
+    std::map<std::uintptr_t, Admitted> by_base;
+};
+AdmittedImages& admitted() {
+    static AdmittedImages* a = new AdmittedImages();
+    return *a;
+}
+// How long a hook that was mapping the image when the sweep saw it may take to record it.
+constexpr std::uint64_t kHookWordMs = 2000;
+
+void report_images_past_hooks() {
+    std::vector<std::pair<std::uintptr_t, Admitted>> due;
+    AdmittedImages& a = admitted();
+    const std::uint64_t now = win::now_ms();
+    AcquireSRWLockExclusive(&a.lock);
+    for (auto it = a.by_base.begin(); it != a.by_base.end();) {
+        if (now - it->second.at_ms < kHookWordMs) {
+            ++it;
+            continue;
+        }
+        due.emplace_back(it->first, std::move(it->second));
+        it = a.by_base.erase(it);
+    }
+    ReleaseSRWLockExclusive(&a.lock);
+    for (const auto& [base, image] : due) {
+        modules::Record rec;
+        if (modules::record_at(base, &rec) && rec.serial == image.serial) gate::report_past_hooks(image.d, base, "sweep");
+    }
 }
 
 // The image at `alloc` was judged allowed: recorded as a module. The verdict is about the file that was
-// mapped when its name was read, and libraries come and go meanwhile: recorded only if that very file —
-// by its id, as the trust engine judged it — is still mapped there as code, never over a record a hook
-// has made meanwhile (add_if_absent), and taken back if the image went in between.
+// mapped when its name was read, and libraries come and go meanwhile: recorded only if that very file is
+// still mapped there as code, never over a record a hook has made meanwhile (add_if_absent), and taken
+// back if the image went in between.
 void record_judged_image(std::uintptr_t alloc, const trust::Decision& d) {
-    auto still_it = [&] {
-        trust::FileIdentity now{};
-        return d.facts.identity_known && !code_image_gone(alloc) && mapped_file_id(alloc, now) &&
-               same_file(now, d.facts.identity);
-    };
     const std::size_t extent = win::image_extent(alloc);
-    if (!extent || !still_it()) return;
+    if (!extent || !still_judged_file(alloc, d)) return;
     const std::uint64_t serial = modules::add_if_absent(alloc, extent, d.verdict.trust, d.facts.path, &d.facts.identity);
     if (!serial) return;  // a hook recorded it meanwhile
-    if (!still_it()) {
+    if (!still_judged_file(alloc, d)) {
         modules::remove_if(alloc, serial);
         return;
     }
+    AdmittedImages& a = admitted();
+    AcquireSRWLockExclusive(&a.lock);
+    a.by_base[alloc] = Admitted{serial, win::now_ms(), d};
+    ReleaseSRWLockExclusive(&a.lock);
     if (config::kTestBuild) {  // test builds: the sweep, not a hook, admitted this image (e2e image_past_hooks_trusted)
         std::fprintf(stderr, "[Mebet] image no hook recorded, admitted: %s (%s)\n", to_utf8(d.facts.path).c_str(),
                      trust::trust_name(d.verdict.trust));
@@ -418,12 +476,29 @@ void record_judged_image(std::uintptr_t alloc, const trust::Decision& d) {
 void judge_unrecorded_image(std::uintptr_t alloc, const char* when) {
     if (wow64_layer_image(alloc)) return;
     std::wstring name;
-    trust::Decision d;
-    Seen seen = look_at_image(alloc, &name, &d);
-    if (seen == Seen::unread) still_there([&] { return (seen = look_at_image(alloc, &name, &d)) != Seen::unread; });
+    integrity::Judged j;
+    Seen seen = look_at_image(alloc, &name, &j);
+    if (seen == Seen::unread) still_there([&] { return (seen = look_at_image(alloc, &name, &j)) != Seen::unread; });
     if (guard::closing() || seen == Seen::nothing) return;
-    if (seen == Seen::allowed) {
-        if (gate::admit(d)) record_judged_image(alloc, d);
+    const trust::Decision& d = j.d;
+    if (d.verdict.allowed) {
+        if (!gate::admit(d)) return;
+        if (j.clean()) {
+            record_judged_image(alloc, d);
+            return;
+        }
+        // The file is allowed and the image does not hold its code — or the code could not be read to
+        // tell. Only for the image that was looked at: a hook that took it over since has the last word,
+        // and one that went meanwhile, or gave its place to another, is judged when it is seen again.
+        if (modules::find(alloc) || modules::pending_within(alloc, pending_max_ms())) return;
+        if (!still_judged_file(alloc, d)) return;
+        if (integrity::refuse_foreign(alloc, d, j.origin, j.where, when)) {
+            // Closing for it. The loader does not list it: nothing but a thread already inside runs
+            // its code — stopped like an image mapped around the loader.
+            if (guard::armed() && !loader_knows(alloc)) stop::hidden_image(alloc);
+            return;
+        }
+        record_judged_image(alloc, d);  // reported only: recorded as before
         return;
     }
     // Refused. A hook that took the image over since has the last word: it records it or refuses it itself.
@@ -501,6 +576,7 @@ bool record_holds(std::uintptr_t alloc, const modules::Record& rec) {
 
 void sweep_memory(SweepMode mode) {
     const bool periodic = mode == SweepMode::periodic;
+    report_images_past_hooks();
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     auto addr = reinterpret_cast<std::uintptr_t>(si.lpMinimumApplicationAddress);
@@ -626,7 +702,13 @@ std::vector<std::wstring> known_dll_names() {
     return out;
 }
 
-void check_loaded_module(HMODULE m, const std::vector<std::wstring>& known) {
+// A module that was in the process before the guard, as the start-up check recorded it.
+struct Early {
+    std::uintptr_t base = 0;             // 0: not recorded here as trusted (a hook has it, refused, gone)
+    HANDLE file = INVALID_HANDLE_VALUE;  // the handle its file was judged through; none for a KnownDLL
+};
+
+void check_loaded_module(HMODULE m, const std::vector<std::wstring>& known, Early* early) {
     const auto base = reinterpret_cast<std::uintptr_t>(m);
     if (modules::find(base)) return;  // mapped through the hook already
     const std::size_t extent = win::image_extent(base);  // the kernel's, not the loader's entry
@@ -637,45 +719,69 @@ void check_loaded_module(HMODULE m, const std::vector<std::wstring>& known) {
         for (const auto& k : known) {
             if (name == k) {
                 modules::add(base, extent, trust::Trust::known_dll, path);
+                early->base = base;
                 return;
             }
         }
     }
-    const trust::Decision d = gate::decide_loaded_module(base, extent, win::module_path(m));
-    if (d.verdict.allowed) {
+    const trust::Decision d = gate::decide_loaded_module(base, extent, win::module_path(m), &early->file);
+    // The gate's last word, as for every other way into the process: a JVM agent library that was here
+    // before the guard is one all the same.
+    if (d.verdict.allowed && gate::admit(d)) {
         modules::add(base, extent, d.verdict.trust, d.facts.path, d.facts.identity_known ? &d.facts.identity : nullptr);
+        early->base = base;
+    } else if (d.verdict.allowed) {
+        modules::add(base, extent, trust::Trust::unknown, d.facts.path);  // refused by the gate: no trusted code
     } else if (config::enabled(config::Module::startup_self_check)) {
         modules::add(base, extent, trust::Trust::unknown, d.facts.path);
         gate::deny_module(d, config::Reason::early_module, "startup");
     }
 }
 
+// fn(0) … fn(n - 1), on this thread and a few helpers: the checks are independent (ТЗ §2: speed).
+template <typename Fn>
+void on_a_few_threads(DWORD n, Fn fn) {
+    std::atomic<DWORD> next{0};
+    auto work = [&]() {
+        for (DWORD i = next.fetch_add(1); i < n && !guard::closing(); i = next.fetch_add(1)) fn(i);
+    };
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const unsigned helpers = si.dwNumberOfProcessors > 4 ? 3u : si.dwNumberOfProcessors > 1 ? si.dwNumberOfProcessors - 1 : 0u;
+    std::vector<std::thread> pool;
+    for (unsigned h = 0; h < helpers; ++h) pool.emplace_back(work);
+    work();
+    for (auto& t : pool) t.join();
+}
+
 }  // namespace
 
 void startup_check() {
-    // 1. Every module in the loader list, by the same rule as new loads (ТЗ §5). The
-    //    signature checks are independent, so they run on a few threads (ТЗ §2: speed).
+    // 1. Every module in the loader list, by the same rule as new loads (ТЗ §5).
     HMODULE mods[1024];
     DWORD needed = 0;
-    if (EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &needed)) {
-        const DWORD n = needed / sizeof(HMODULE) < 1024 ? needed / sizeof(HMODULE) : 1024;
+    DWORD n = 0;
+    if (EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &needed))
+        n = needed / sizeof(HMODULE) < 1024 ? needed / sizeof(HMODULE) : 1024;
+    std::vector<Early> early(n);
+    {
         const std::vector<std::wstring> known = known_dll_names();
-        std::atomic<DWORD> next{0};
-        auto work = [&]() {
-            for (DWORD i = next.fetch_add(1); i < n && !guard::closing(); i = next.fetch_add(1))
-                check_loaded_module(mods[i], known);
-        };
-        SYSTEM_INFO si{};
-        GetSystemInfo(&si);
-        const unsigned helpers = si.dwNumberOfProcessors > 4 ? 3u : si.dwNumberOfProcessors > 1 ? si.dwNumberOfProcessors - 1 : 0u;
-        std::vector<std::thread> pool;
-        for (unsigned h = 0; h < helpers; ++h) pool.emplace_back(work);
-        work();
-        for (auto& t : pool) t.join();
+        on_a_few_threads(n, [&](DWORD i) { check_loaded_module(mods[i], known, &early[i]); });
     }
-    // 2. One full pass over memory and threads (ТЗ §5): early injections before the agent.
+    // 2. One full pass over memory (ТЗ §5): early injections before the agent.
     execguard::judge_pending();
     sweep_memory(SweepMode::startup);
+    // 3. The modules of step 1 were mapped before there was a hook to see it: recorded on their files'
+    //    verdicts, each now proves it holds its file's code (scan/image_integrity.hpp). After step 2,
+    //    not before: a jump another program has put into one of them — an antivirus — is honest by
+    //    where it leads, and that is known once every module and every piece of executable memory that
+    //    was here has been judged.
+    on_a_few_threads(n, [&](DWORD i) {
+        if (early[i].base) integrity::prove_loaded(early[i].base, early[i].file);
+    });
+    for (Early& e : early)
+        if (e.file != INVALID_HANDLE_VALUE) CloseHandle(e.file);
+    // 4. The threads that were here.
     sweep_threads(SweepMode::startup);
     guard::arm();
 }

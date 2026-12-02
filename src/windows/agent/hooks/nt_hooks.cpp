@@ -59,6 +59,38 @@ bool test_blind(const std::wstring& path) {
     return config::kTestBuild && g_test_blind_image && iequals_ascii(win::file_name_of(path), *g_test_blind_image);
 }
 
+// Test builds: MEBET_TEST_BLIND_PATCH (any value), with MEBET_TEST_BLIND_IMAGE: the image the hooks look
+// away from also gets 32 bytes of its code changed as it is mapped — the last bytes of the last page of
+// its first code section, past the end of the code, where nothing runs. To the guard: an image that came
+// past its hooks and does not hold the code of the allowed file it is mapped from. The sweep must not
+// record it on the file's verdict alone (e2e image_past_hooks_not_file). Read once at install; release
+// builds never read it.
+bool g_test_blind_patch = false;
+
+// In a function of its own: structured exception handling cannot share one with objects that have
+// destructors.
+void test_patch_blind(void* base, nt::NtProtectVirtualMemoryFn protect) {
+    __try {
+        const auto b = reinterpret_cast<std::uintptr_t>(base);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(b);
+        const auto* nth = reinterpret_cast<const IMAGE_NT_HEADERS*>(b + static_cast<std::uintptr_t>(dos->e_lfanew));
+        const IMAGE_SECTION_HEADER* s = IMAGE_FIRST_SECTION(nth);
+        for (WORD i = 0; i < nth->FileHeader.NumberOfSections; ++i, ++s) {
+            if (!(s->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+            const std::uintptr_t end = b + ((std::uintptr_t{s->VirtualAddress} + s->Misc.VirtualSize + 0xFFF) & ~std::uintptr_t{0xFFF});
+            auto* at = reinterpret_cast<unsigned char*>(end - 32);
+            PVOID page = at;
+            SIZE_T n = 32;
+            ULONG old = 0;
+            if (!nt::ok(protect(nt::current_process(), &page, &n, PAGE_EXECUTE_READWRITE, &old))) return;
+            for (int k = 0; k < 32; ++k) at[k] ^= 0x5A;
+            protect(nt::current_process(), &page, &n, old, &old);
+            return;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 // Canary tokens: an argument pointer only the self-check passes (ТЗ §7 «канарейка»).
 // With our hook in place the call never reaches the kernel; without it the kernel sees
 // arguments that fail validation and does nothing.
@@ -222,6 +254,7 @@ NTSTATUS map_view(const char* operation, HANDLE section, HANDLE process, PVOID* 
     }
     if (k == View::code_image) {
         if (config::kTestBuild && g_test_blind_image && test_blind(win::mapped_file_name(lbase))) {
+            if (g_test_blind_patch) test_patch_blind(lbase, real_NtProtectVirtualMemory);
             exec::op_end(op);  // see g_test_blind_image: mapped, and neither judged nor recorded
             give_back(out_base, out_size);
             return s;
@@ -484,6 +517,7 @@ bool install(std::string* failed) {
         g_test_unmap_delay_ms = delay.empty() ? 0 : static_cast<DWORD>(std::wcstoul(delay.c_str(), nullptr, 10));
         const std::wstring blind = win::env(L"MEBET_TEST_BLIND_IMAGE");
         if (!blind.empty()) g_test_blind_image = new std::wstring(blind);
+        g_test_blind_patch = !win::env(L"MEBET_TEST_BLIND_PATCH").empty();
     }
     const auto& a = nt::api();
     real_NtCreateSection = a.NtCreateSection;

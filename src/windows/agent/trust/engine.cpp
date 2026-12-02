@@ -594,18 +594,23 @@ Decision decide(HANDLE file, const std::wstring& path_hint) {
     return d;
 }
 
-Decision decide_path(const std::wstring& path) {
+Decision decide_path(const std::wstring& path, HANDLE* judged) {
     watchdog::SlowWork slow;  // the open itself can wait on a slow disk
-    HANDLE f = open_read(path);
-    if (f == INVALID_HANDLE_VALUE) {
+    *judged = open_read(path);
+    if (*judged == INVALID_HANDLE_VALUE) {
         Decision d;
         d.facts.path = path;
         d.verdict.allowed = false;
         d.verdict.rule = "unreadable";
         return d;
     }
-    Decision d = decide(f, path);
-    CloseHandle(f);
+    return decide(*judged, path);
+}
+
+Decision decide_path(const std::wstring& path) {
+    HANDLE f = INVALID_HANDLE_VALUE;
+    Decision d = decide_path(path, &f);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
     return d;
 }
 

@@ -56,6 +56,10 @@ void init_engine(const std::wstring& java_home);
 Decision decide(HANDLE file, const std::wstring& path_hint);
 // Decision for a file by path (mapped images found later, proxy-DLL check).
 Decision decide_path(const std::wstring& path);
+// The same, and the handle the file was judged through is the caller's to read on and close — what it
+// reads then is the file that was judged. INVALID_HANDLE_VALUE: the file did not open (the decision
+// says "unreadable").
+Decision decide_path(const std::wstring& path, HANDLE* judged);
 
 // SHA-256 of a whole file through a handle (reports, hash list).
 bool sha256_of(HANDLE file, Sha256Digest& out, std::uint64_t max_bytes);

@@ -6,12 +6,15 @@
 
 #include <psapi.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
 #include <map>
+#include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,6 +22,7 @@
 #include "config.hpp"
 #include "core/guard.hpp"
 #include "core/module_table.hpp"
+#include "core/timing.hpp"
 #include "core/watchdog.hpp"
 #include "core/win_util.hpp"
 #include "hooks/nt_hooks.hpp"
@@ -27,13 +31,17 @@
 #include "scan/scans.hpp"
 #include "strings.hpp"
 #include "trust/file_identity.hpp"
+#include "trust/pe_file.hpp"
 
 namespace mebet::integrity {
 
 namespace {
 
-constexpr std::uint32_t kPage = 0x1000;
+using pe::kPage;
 
+// Only images of our own machine type are compared: an ARM64X image in an emulated x64 process, or
+// the native WOW64 layer in a 32-bit one, is laid out in memory by rules this comparison does not
+// follow.
 #if defined(_M_X64)
 constexpr USHORT kOwnMachine = IMAGE_FILE_MACHINE_AMD64;
 #elif defined(_M_ARM64)
@@ -42,49 +50,31 @@ constexpr USHORT kOwnMachine = IMAGE_FILE_MACHINE_ARM64;
 constexpr USHORT kOwnMachine = IMAGE_FILE_MACHINE_I386;
 #endif
 
-struct Section {
-    std::uint32_t va, vsize, raw_ptr, raw_size, characteristics;
-};
-
-// What the file says, read once per module record (from the file, never from memory a cheat can write).
-struct Layout {
-    bool usable = false;
-    std::uint64_t image_base = 0;
-    std::uint32_t section_alignment = 0;
-    std::vector<Section> sections;
-    std::uint32_t reloc_rva = 0, reloc_size = 0;
-    bool relocs_loaded = false;
-    std::vector<unsigned char> relocs;  // the base relocation directory, read when first needed
-};
-
-struct Known {
-    std::uint64_t serial = 0;
-    Layout layout;
-};
-
-// Worker thread only.
-std::map<std::uintptr_t, Known>& layouts() {
-    static auto* m = new std::map<std::uintptr_t, Known>();
-    return *m;
-}
-// (module base, page rva) → hash of the content last judged honest: not compared again until it changes.
-std::map<std::pair<std::uintptr_t, std::uint32_t>, std::uint64_t>& judged() {
-    static auto* m = new std::map<std::pair<std::uintptr_t, std::uint32_t>, std::uint64_t>();
-    return *m;
-}
-
 std::uint64_t fnv(const unsigned char* p, std::size_t n) {
     std::uint64_t h = 1469598103934665603ull;
     for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
     return h;
 }
 
-bool read_at(HANDLE f, std::uint64_t offset, void* out, DWORD n) {
-    OVERLAPPED ov{};
-    ov.Offset = static_cast<DWORD>(offset);
-    ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
-    DWORD got = 0;
-    return ReadFile(f, out, n, &got, &ov) && got == n;
+bool read_self(std::uintptr_t addr, void* out, std::size_t n) {
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(addr), out, n, &got) && got == n;
+}
+
+std::string hex_bytes(const unsigned char* p, std::size_t n) {
+    static const char d[] = "0123456789abcdef";
+    std::string s;
+    for (std::size_t i = 0; i < n; ++i) {
+        s += d[p[i] >> 4];
+        s += d[p[i] & 15];
+    }
+    return s;
+}
+
+std::string hex_of(std::uint64_t v) {
+    char at[32];
+    std::snprintf(at, sizeof(at), "0x%llx", static_cast<unsigned long long>(v));
+    return at;
 }
 
 // Opens the module's file and proves it is the one recorded (by id, when the record has one).
@@ -101,138 +91,61 @@ HANDLE open_module_file(const modules::Record& rec) {
     return h;
 }
 
-Layout read_layout(HANDLE f) {
-    Layout l;
-    IMAGE_DOS_HEADER dos{};
-    if (!read_at(f, 0, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 ||
-        dos.e_lfanew > 0x10000)
-        return l;
-    const auto nt_off = static_cast<std::uint64_t>(dos.e_lfanew);
-    DWORD sig = 0;
-    IMAGE_FILE_HEADER fh{};
-    if (!read_at(f, nt_off, &sig, sizeof(sig)) || sig != IMAGE_NT_SIGNATURE ||
-        !read_at(f, nt_off + 4, &fh, sizeof(fh)))
-        return l;
-    // Only images of our own machine type: an ARM64X image in an emulated x64 process, or the native
-    // WOW64 layer in a 32-bit one, is laid out in memory by rules this comparison does not follow.
-    if (fh.Machine != kOwnMachine || fh.NumberOfSections == 0 || fh.NumberOfSections > 96) return l;
-    const std::uint64_t opt_off = nt_off + 4 + sizeof(fh);
-    WORD magic = 0;
-    if (!read_at(f, opt_off, &magic, sizeof(magic))) return l;
-    IMAGE_DATA_DIRECTORY reloc{};
-    if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        IMAGE_OPTIONAL_HEADER64 oh{};
-        if (fh.SizeOfOptionalHeader < offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory) ||
-            !read_at(f, opt_off, &oh, sizeof(oh)))
-            return l;
-        l.image_base = oh.ImageBase;
-        l.section_alignment = oh.SectionAlignment;
-        if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) reloc = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
-    } else if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
-        IMAGE_OPTIONAL_HEADER32 oh{};
-        if (fh.SizeOfOptionalHeader < offsetof(IMAGE_OPTIONAL_HEADER32, DataDirectory) ||
-            !read_at(f, opt_off, &oh, sizeof(oh)))
-            return l;
-        l.image_base = oh.ImageBase;
-        l.section_alignment = oh.SectionAlignment;
-        if (oh.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) reloc = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
-    } else {
-        return l;
+// ---- What the file says the image holds ---------------------------------------------------------------
+
+struct Range {
+    std::uint32_t begin, end;  // RVAs, whole pages
+};
+
+// The pages of the file's code: every section the file marks executable.
+std::vector<Range> code_ranges(const pe::Layout& l) {
+    std::vector<Range> out;
+    for (const pe::Section& s : l.sections) {
+        if (!(s.characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        const std::uint64_t end = (std::uint64_t{s.va} + (s.vsize ? s.vsize : s.raw_size) + kPage - 1) & ~std::uint64_t{kPage - 1};
+        if (end > 0xFFFF0000ull) continue;
+        out.push_back({s.va & ~(kPage - 1), static_cast<std::uint32_t>(end)});
     }
-    // Images whose sections are not page-aligned map pieces of several sections into one page.
-    if (l.section_alignment < kPage) return l;
-    std::vector<IMAGE_SECTION_HEADER> sh(fh.NumberOfSections);
-    if (!read_at(f, opt_off + fh.SizeOfOptionalHeader, sh.data(),
-                 static_cast<DWORD>(sh.size() * sizeof(IMAGE_SECTION_HEADER))))
-        return l;
-    for (const auto& s : sh)
-        l.sections.push_back({s.VirtualAddress, s.Misc.VirtualSize, s.PointerToRawData, s.SizeOfRawData, s.Characteristics});
-    l.reloc_rva = reloc.VirtualAddress;
-    l.reloc_size = reloc.Size;
-    l.usable = true;
-    return l;
-}
-
-std::uint32_t align_up(std::uint32_t v, std::uint32_t a) { return (v + a - 1) & ~(a - 1); }
-
-// File bytes as the image maps them at rva [from, from + n): a section's raw data up to its raw size
-// (capped by its aligned virtual size), zero after it and between sections.
-bool file_view(HANDLE f, const Layout& l, std::uint32_t from, std::uint32_t n, unsigned char* out) {
-    std::memset(out, 0, n);
-    for (const Section& s : l.sections) {
-        const std::uint32_t mapped = s.raw_size < align_up(s.vsize ? s.vsize : s.raw_size, l.section_alignment)
-                                         ? s.raw_size
-                                         : align_up(s.vsize ? s.vsize : s.raw_size, l.section_alignment);
-        const std::uint64_t b = s.va > from ? s.va : from;
-        const std::uint64_t e = std::uint64_t{s.va} + mapped < std::uint64_t{from} + n ? std::uint64_t{s.va} + mapped
-                                                                                      : std::uint64_t{from} + n;
-        if (b >= e || !s.raw_ptr) continue;
-        if (!read_at(f, s.raw_ptr + (b - s.va), out + (b - from), static_cast<DWORD>(e - b))) return false;
+    std::sort(out.begin(), out.end(), [](const Range& a, const Range& b) { return a.begin < b.begin; });
+    std::vector<Range> merged;
+    for (const Range& r : out) {
+        if (!merged.empty() && r.begin <= merged.back().end) merged.back().end = std::max(merged.back().end, r.end);
+        else merged.push_back(r);
     }
-    return true;
+    return merged;
 }
 
-bool load_relocs(HANDLE f, Layout& l) {
-    if (l.relocs_loaded) return true;
-    l.relocs_loaded = true;
-    if (!l.reloc_rva || !l.reloc_size || l.reloc_size > (16u << 20)) return true;  // none: nothing to apply
-    l.relocs.resize(l.reloc_size);
-    if (!file_view(f, l, l.reloc_rva, l.reloc_size, l.relocs.data())) {
-        l.relocs.clear();
-        return false;
-    }
-    return true;
+enum class Built { yes, unread, unknown };
+
+// The bytes an image of this file holds at rva [rva, rva + n) once prepared for the base `as_base`: the
+// file's, its base relocations applied. Built with a margin on both sides, so a pointer that straddles
+// the edge of the range is whole — a page built alone kept half of such a pointer unmoved, and the half
+// then stood as a change. unread: the file did not read now; unknown: it has a relocation of a kind
+// this does not know.
+Built expected(const pe::Bytes& f, const pe::Layout& l, std::uint64_t as_base, std::uint32_t rva, std::uint32_t n,
+               std::vector<unsigned char>& room, unsigned char* out) {
+    constexpr std::uint32_t kMargin = 8;
+    const std::uint32_t lead = rva < kMargin ? rva : kMargin;
+    if (std::uint64_t{rva} + n + kMargin > 0xFFFFFFFFull) return Built::unknown;
+    room.resize(std::size_t{lead} + n + kMargin);
+    const auto whole = static_cast<std::uint32_t>(room.size());
+    if (!pe::file_view(f, l, rva - lead, whole, room.data())) return Built::unread;
+    if (!pe::relocate(l, as_base, rva - lead, whole, room.data())) return Built::unknown;
+    std::memcpy(out, room.data() + lead, n);
+    return Built::yes;
 }
 
-// Applies the base relocations of the blocks that touch rva [from, from + n) to `buf`, as the loader
-// would for an image at `actual`. False on a relocation kind this comparison does not know.
-bool relocate(const Layout& l, std::uint64_t actual, std::uint32_t from, std::uint32_t n, unsigned char* buf) {
-    const std::uint64_t delta = actual - l.image_base;
-    if (!delta) return true;
-    std::size_t off = 0;
-    while (off + sizeof(IMAGE_BASE_RELOCATION) <= l.relocs.size()) {
-        IMAGE_BASE_RELOCATION blk;
-        std::memcpy(&blk, l.relocs.data() + off, sizeof(blk));
-        if (blk.SizeOfBlock < sizeof(blk) || off + blk.SizeOfBlock > l.relocs.size()) break;
-        // A block covers one page; an entry near its end can reach into the next.
-        if (blk.VirtualAddress + kPage + 8 > from && blk.VirtualAddress < from + n) {
-            const std::size_t entries = (blk.SizeOfBlock - sizeof(blk)) / sizeof(WORD);
-            for (std::size_t i = 0; i < entries; ++i) {
-                WORD e;
-                std::memcpy(&e, l.relocs.data() + off + sizeof(blk) + i * sizeof(WORD), sizeof(e));
-                const int type = e >> 12;
-                const std::uint64_t rva = std::uint64_t{blk.VirtualAddress} + (e & 0xFFF);
-                int width = 0;
-                if (type == IMAGE_REL_BASED_ABSOLUTE) continue;
-                if (type == IMAGE_REL_BASED_HIGHLOW) width = 4;
-                else if (type == IMAGE_REL_BASED_DIR64) width = 8;
-                else return false;
-                // The part of the value inside the buffer; a value split by the buffer's edge is
-                // rebuilt from what is inside only when it is whole.
-                if (rva < from || rva + width > std::uint64_t{from} + n) continue;
-                unsigned char* p = buf + (rva - from);
-                if (width == 4) {
-                    std::uint32_t v;
-                    std::memcpy(&v, p, 4);
-                    v += static_cast<std::uint32_t>(delta);
-                    std::memcpy(p, &v, 4);
-                } else {
-                    std::uint64_t v;
-                    std::memcpy(&v, p, 8);
-                    v += delta;
-                    std::memcpy(p, &v, 8);
-                }
-            }
-        }
-        off += blk.SizeOfBlock;
-    }
-    return true;
+// The places the file hands to the kernel hold what the kernel wrote there: taken as they are.
+void take_kernel_sites(const pe::Layout& l, std::uint32_t rva, std::uint32_t n, const unsigned char* mem,
+                       unsigned char* file) {
+    const std::uint64_t end = std::uint64_t{rva} + n;
+    auto it = std::lower_bound(l.kernel_sites.begin(), l.kernel_sites.end(), rva < 3 ? 0u : rva - 3);
+    for (; it != l.kernel_sites.end() && *it < end; ++it)
+        for (std::uint64_t at = *it; at < std::uint64_t{*it} + 4; ++at)
+            if (at >= rva && at < end) file[at - rva] = mem[at - rva];
 }
 
-bool read_self(std::uintptr_t addr, void* out, std::size_t n) {
-    SIZE_T got = 0;
-    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(addr), out, n, &got) && got == n;
-}
+// ---- What honest programs write into code -------------------------------------------------------------
 
 bool leads_to_allowed(std::uintptr_t target) { return target && scan::allowed_code(target); }
 
@@ -312,9 +225,10 @@ bool honest_jump(const unsigned char* mem, std::uint32_t at, std::uint32_t run_e
 #endif
 }
 
-// One run of changed bytes [s, e) of the page: honest, or not.
+// One run of changed bytes [s, e) of the page: honest, or not. `image_size`: how much of the image is
+// mapped.
 bool honest_run(const unsigned char* mem, const unsigned char* file, std::uint32_t s, std::uint32_t e,
-                std::uintptr_t page, std::uintptr_t base) {
+                std::uintptr_t page, std::size_t image_size) {
     if (hooks::in_own_patch(page + s, page + e)) return true;
     // The whole run is a table of pointers (an import table inside a code section, a hook's slot) and
     // every slot it touches is honest: into allowed code, or a system RVA of the file turned into a
@@ -332,8 +246,7 @@ bool honest_run(const unsigned char* mem, const unsigned char* file, std::uint32
         std::memcpy(&v, mem + slot, sizeof(v));
         if (leads_to_allowed(v)) continue;
         std::memcpy(&fv, file + slot, sizeof(fv));
-        modules::Record rec;
-        all = fv >= 0x1000 && fv < (modules::record_at(base, &rec) ? rec.size : 0) && v >= 0x10000 && v != fv;
+        all = fv >= 0x1000 && fv < image_size && v >= 0x10000 && v != fv;
     }
     if (all) return true;
     if (e - s > 24) return false;  // longer than any hook: code laid in, a body rewritten
@@ -347,7 +260,7 @@ struct Finding {
 };
 
 // The first dishonest run of changed bytes in the page, if any.
-bool foreign_change(const unsigned char* mem, const unsigned char* file, std::uintptr_t page, std::uintptr_t base,
+bool foreign_change(const unsigned char* mem, const unsigned char* file, std::uintptr_t page, std::size_t image_size,
                     Finding* out) {
     std::uint32_t i = 0;
     while (i < kPage) {
@@ -359,7 +272,7 @@ bool foreign_change(const unsigned char* mem, const unsigned char* file, std::ui
         // Runs a few equal bytes apart are one change (a jump whose displacement keeps a byte).
         for (std::uint32_t j = e; j < kPage && j < e + 8; ++j)
             if (mem[j] != file[j]) e = j + 1;
-        if (!honest_run(mem, file, i, e, page, base)) {
+        if (!honest_run(mem, file, i, e, page, image_size)) {
             out->at = i;
             out->len = e - i;
             return true;
@@ -369,37 +282,297 @@ bool foreign_change(const unsigned char* mem, const unsigned char* file, std::ui
     return false;
 }
 
-std::string hex_bytes(const unsigned char* p, std::size_t n) {
-    static const char d[] = "0123456789abcdef";
-    std::string s;
-    for (std::size_t i = 0; i < n; ++i) {
-        s += d[p[i] >> 4];
-        s += d[p[i] & 15];
-    }
-    return s;
+Mismatch mismatch_at(std::uint64_t page_rva, const Finding& f, const unsigned char* mem, const unsigned char* file) {
+    Mismatch m;
+    m.rva = static_cast<std::uint32_t>(page_rva + f.at);
+    m.length = f.len;
+    const std::uint32_t show = f.len < 32 ? f.len : 32;
+    m.memory_bytes = hex_bytes(mem + f.at, show);
+    m.file_bytes = hex_bytes(file + f.at, show);
+    return m;
 }
 
-void close_patched(const modules::Record& rec, std::uint32_t rva, const Finding& f, const unsigned char* mem,
-                   const unsigned char* file) {
+// ---- 1. The image is its file's: every page of the code, once ------------------------------------------
+
+enum class Compared { same, differs, unread, unknown };
+
+// Every page of the file's code inside the mapped `extent` of the image at `base`, against the file as
+// an image prepared for `as_base`.
+Compared compare_code(std::uintptr_t base, std::size_t extent, const pe::Bytes& f, const pe::Layout& l,
+                      const std::vector<Range>& code, std::uint64_t as_base, Mismatch* where) {
+    constexpr std::uint32_t kChunk = 16 * kPage;
+    std::vector<unsigned char> mem(kChunk), file(kChunk), room;
+    const std::uint64_t mapped = extent & ~std::uint64_t{kPage - 1};
+    for (const Range& r : code) {
+        const std::uint64_t end = r.end < mapped ? r.end : mapped;
+        for (std::uint64_t rva = r.begin; rva < end;) {
+            const auto n = static_cast<std::uint32_t>(end - rva < kChunk ? end - rva : kChunk);
+            if (!read_self(base + static_cast<std::uintptr_t>(rva), mem.data(), n)) return Compared::unread;
+            const Built b = expected(f, l, as_base, static_cast<std::uint32_t>(rva), n, room, file.data());
+            if (b == Built::unread) return Compared::unread;
+            if (b == Built::unknown) return Compared::unknown;
+            take_kernel_sites(l, static_cast<std::uint32_t>(rva), n, mem.data(), file.data());
+            if (std::memcmp(mem.data(), file.data(), n) != 0) {
+                for (std::uint32_t p = 0; p < n; p += kPage) {
+                    Finding found;
+                    if (std::memcmp(mem.data() + p, file.data() + p, kPage) == 0 ||
+                        !foreign_change(mem.data() + p, file.data() + p, base + static_cast<std::uintptr_t>(rva) + p, extent,
+                                        &found))
+                        continue;
+                    if (where) *where = mismatch_at(rva + p, found, mem.data() + p, file.data() + p);
+                    return Compared::differs;
+                }
+            }
+            rva += n;
+            watchdog::worker_beat();
+        }
+    }
+    return Compared::same;
+}
+
+}  // namespace
+
+Origin view_is_file(std::uintptr_t base, std::size_t extent, HANDLE file, Mismatch* where) {
+    timing::Scope scope(config::Module::image_origin);
+    const pe::Bytes f(file);
+    pe::Layout l = pe::read_layout(f);
+    if (!l.read) return Origin::unread;
+    if (!l.usable || l.machine != kOwnMachine) return Origin::unknown;
+    if (!pe::load_fixups(f, l)) return Origin::unread;
+    if (!l.relocs_whole || !l.kernel_known) return Origin::unknown;
+    const std::vector<Range> code = code_ranges(l);
+    // The base the image's pointers were prepared for. Where the image sits — or, for a view mapped
+    // somewhere else than the section was made for and not moved by a loader since, the base the kernel
+    // wrote into the image's own header. Both are tried, each for the whole image: whichever it is, the
+    // code must be the file's prepared for one base.
+    std::uint64_t bases[2] = {base, 0};
+    int count = 1;
+    std::uint64_t header = 0;
+    if (std::uint64_t{l.image_base_at} + 8 <= extent && read_self(base + l.image_base_at, &header, l.pe64 ? 8 : 4) &&
+        header && header != base)
+        bases[count++] = header;
+    // A difference seen once is looked at again a moment later: a hook being written this instant is
+    // half a jump.
+    for (int look = 0; look < 2; ++look) {
+        if (look) Sleep(20);
+        Mismatch first;
+        bool differs = true;
+        for (int i = 0; i < count && differs; ++i) {
+            Mismatch m;
+            const Compared c = compare_code(base, extent, f, l, code, bases[i], &m);
+            if (c == Compared::unread) return Origin::unread;
+            if (c == Compared::unknown) return Origin::unknown;
+            differs = c == Compared::differs;
+            if (differs && i == 0) first = m;
+        }
+        if (!differs) return Origin::file;
+        if (where) *where = first;
+    }
+    return Origin::foreign;
+}
+
+Judged judge_view(std::uintptr_t base, std::size_t extent, const std::wstring& path) {
+    Judged j;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    j.d = trust::decide_path(path, &file);
+    if (file == INVALID_HANDLE_VALUE) return j;
+    if (j.d.verdict.allowed && extent && config::enabled(config::Module::image_origin))
+        j.origin = view_is_file(base, extent, file, &j.where);
+    CloseHandle(file);
+    return j;
+}
+
+bool refuse_foreign(std::uintptr_t base, const trust::Decision& d, Origin origin, const Mismatch& where,
+                    const char* entrance) {
+    const std::wstring name = win::file_name_of(d.facts.path);
+    const bool differs = origin == Origin::foreign;
+    // Test builds: what differs and where, so a failed e2e run says it. Not into a console: this can run
+    // inside the load hook, and a console held by a text selection would hold the loading thread with it.
+    if (config::kTestBuild && !win::stderr_is_console()) {
+        std::fprintf(stderr, "[Mebet] image is not its file: %s entrance=%s %s +0x%x mem %s file %s\n",
+                     to_utf8(d.facts.path).c_str(), entrance, differs ? "differs" : "unread",
+                     static_cast<unsigned>(where.rva), where.memory_bytes.c_str(), where.file_bytes.c_str());
+        std::fflush(stderr);
+    }
+    report::Event ev;
+    ev.type = "close.image_not_file";
+    ev.level = report::Level::error;
+    ev.title = std::string(differs ? "Closed: image does not hold the code of its file "
+                                   : "Closed: image whose code could not be compared with its file ") +
+               to_utf8(name);
+    JsonWriter w;
+    w.begin_object();
+    w.key("file").raw(cards::file_card_json(d));
+    w.field("base", cards::address_hex(base));
+    w.field("entrance", entrance);
+    w.field("kind", differs ? "image_not_file" : "image_unread");
+    if (differs) {
+        w.field("rva", hex_of(where.rva));
+        w.field("length", static_cast<std::uint64_t>(where.length));
+        w.field("memory_bytes", where.memory_bytes);
+        w.field("file_bytes", where.file_bytes);
+    }
+    w.end_object();
+    ev.extra_json = w.take();
+    ev.fingerprint = {"close.image_not_file", to_utf8(lower_ascii(name))};
+    guard::signal(config::Module::image_origin, config::Reason::image_patched, name, std::move(ev));
+    return config::closes(config::Module::image_origin);
+}
+
+void prove_loaded(std::uintptr_t base, HANDLE file) {
+    if (!config::enabled(config::Module::image_origin)) return;
+    modules::Record rec;
+    if (!modules::record_at(base, &rec) || rec.trust == trust::Trust::unknown || !rec.size) return;
+    const HANDLE own = file == INVALID_HANDLE_VALUE ? open_module_file(rec) : INVALID_HANDLE_VALUE;
+    const HANDLE f = file == INVALID_HANDLE_VALUE ? own : file;
+    if (f == INVALID_HANDLE_VALUE) return;
+    Mismatch where;
+    const Origin origin = view_is_file(base, rec.size, f, &where);
+    // The report shows the file as the trust engine sees it (a module trusted without reading its file
+    // is judged for that now). The record stays: the module is the loader's, and the close, when the
+    // level asks for one, is on its way.
+    if (origin == Origin::foreign || origin == Origin::unread)
+        refuse_foreign(base, trust::decide(f, rec.path), origin, where, "startup");
+    if (own != INVALID_HANDLE_VALUE) CloseHandle(own);
+}
+
+namespace {
+
+// ---- 2 and 3. The periodic look at every trusted module ------------------------------------------------
+
+// What the file says, read once per module record.
+struct Known {
+    std::uint64_t serial = 0;
+    pe::Layout layout;
+    bool comparable = false;  // a usable layout of this machine
+    std::vector<Range> code;  // of a comparable layout
+};
+
+// Worker thread only.
+std::map<std::uintptr_t, Known>& layouts() {
+    static auto* m = new std::map<std::uintptr_t, Known>();
+    return *m;
+}
+// (module base, page rva) → hash of the content last judged honest: not compared again until it changes.
+std::map<std::pair<std::uintptr_t, std::uint32_t>, std::uint64_t>& judged() {
+    static auto* m = new std::map<std::pair<std::uintptr_t, std::uint32_t>, std::uint64_t>();
+    return *m;
+}
+// (module base, page rva) of the executable pages outside the code already reported.
+std::set<std::pair<std::uintptr_t, std::uint32_t>>& reported_pages() {
+    static auto* s = new std::set<std::pair<std::uintptr_t, std::uint32_t>>();
+    return *s;
+}
+
+// Forgets the modules that are gone (a base reused by another image is another record).
+void forget_gone(const std::vector<modules::Record>& recs) {
+    auto& known = layouts();
+    for (auto it = known.begin(); it != known.end();) {
+        bool live = false;
+        for (const auto& r : recs) live = live || (r.base == it->first && r.serial == it->second.serial);
+        if (live) {
+            ++it;
+            continue;
+        }
+        auto& j = judged();
+        for (auto k = j.begin(); k != j.end();) k = k->first.first == it->first ? j.erase(k) : std::next(k);
+        auto& rp = reported_pages();
+        for (auto k = rp.begin(); k != rp.end();) k = k->first == it->first ? rp.erase(k) : std::next(k);
+        it = known.erase(it);
+    }
+}
+
+// The layout of the record's file. nullptr: the file did not open or read now — tried again next sweep.
+Known* known_layout(const modules::Record& r) {
+    auto& known = layouts();
+    const auto it = known.find(r.base);
+    if (it != known.end() && it->second.serial == r.serial) return &it->second;
+    const HANDLE h = open_module_file(r);
+    if (h == INVALID_HANDLE_VALUE) return nullptr;
+    Known k;
+    k.serial = r.serial;
+    {
+        const pe::Bytes f(h);
+        k.layout = pe::read_layout(f);
+    }
+    CloseHandle(h);
+    watchdog::worker_beat();
+    if (!k.layout.read) return nullptr;
+    k.comparable = k.layout.usable && k.layout.machine == kOwnMachine;
+    if (k.comparable) k.code = code_ranges(k.layout);
+    return &known.insert_or_assign(r.base, std::move(k)).first->second;
+}
+
+bool watched(const modules::Record& r) { return r.trust != trust::Trust::unknown && !r.path.empty() && r.size; }
+
+// The file of the module whose pages are being compared: opened when its first changed page is met and
+// kept until the sweep moves on to another module — one open and one view per module, not per page.
+struct ModuleFile {
+    std::size_t record = static_cast<std::size_t>(-1);
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    std::unique_ptr<pe::Bytes> bytes;
+
+    ~ModuleFile() { close(); }
+    void close() {
+        bytes.reset();
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        handle = INVALID_HANDLE_VALUE;
+    }
+    // nullptr: the file does not open now.
+    const pe::Bytes* of(std::size_t index, const modules::Record& rec) {
+        if (index != record) {
+            close();
+            record = index;
+            handle = open_module_file(rec);
+            if (handle != INVALID_HANDLE_VALUE) bytes = std::make_unique<pe::Bytes>(handle);
+        }
+        return bytes.get();
+    }
+};
+
+void close_patched(const modules::Record& rec, const Mismatch& m) {
     report::Event ev;
     ev.type = "close.image_patched";
     ev.level = report::Level::error;
     const std::wstring name = win::file_name_of(rec.path);
     ev.title = "Closed: code changed in memory inside " + to_utf8(name);
-    const std::uint32_t show = f.len < 32 ? f.len : 32;
     JsonWriter w;
     w.begin_object();
     w.key("module").raw(cards::file_card_json(rec.path));
-    char at[32];
-    std::snprintf(at, sizeof(at), "0x%x", static_cast<unsigned>(rva + f.at));
-    w.field("rva", at);
-    w.field("length", static_cast<std::uint64_t>(f.len));
-    w.field("memory_bytes", hex_bytes(mem + f.at, show));
-    w.field("file_bytes", hex_bytes(file + f.at, show));
+    w.field("rva", hex_of(m.rva));
+    w.field("length", static_cast<std::uint64_t>(m.length));
+    w.field("memory_bytes", m.memory_bytes);
+    w.field("file_bytes", m.file_bytes);
     w.end_object();
     ev.extra_json = w.take();
     ev.fingerprint = {"close.image_patched", to_utf8(lower_ascii(name))};
     guard::signal(config::Module::image_integrity, config::Reason::image_patched, name, std::move(ev));
+}
+
+void close_exec_page(const modules::Record& rec, std::uint32_t rva, DWORD protect, bool past_image) {
+    const std::wstring name = win::file_name_of(rec.path);
+    unsigned char head[32] = {};
+    const bool read = read_self(rec.base + rva, head, sizeof(head));
+    if (config::kTestBuild) {
+        std::fprintf(stderr, "[Mebet] executable page outside the code: %s+0x%x protect 0x%x%s\n", to_utf8(name).c_str(),
+                     static_cast<unsigned>(rva), static_cast<unsigned>(protect), past_image ? " (after the image)" : "");
+        std::fflush(stderr);
+    }
+    report::Event ev;
+    ev.type = "close.image_exec_page";
+    ev.level = report::Level::error;
+    ev.title = "Closed: executable page outside the code of " + to_utf8(name);
+    JsonWriter w;
+    w.begin_object();
+    w.key("module").raw(cards::file_card_json(rec.path));
+    w.field("rva", hex_of(rva));
+    w.field("protect", hex_of(protect));
+    w.field("where", past_image ? "after the image" : "inside the image, not a code section of the file");
+    if (read) w.field("memory_bytes", hex_bytes(head, sizeof(head)));
+    w.end_object();
+    ev.extra_json = w.take();
+    ev.fingerprint = {"close.image_exec_page", to_utf8(lower_ascii(name))};
+    guard::signal(config::Module::image_exec_pages, config::Reason::image_patched, name, std::move(ev));
 }
 
 // The image recorded at rec.base is still the one mapped there (not unloaded, not replaced).
@@ -414,6 +587,24 @@ bool still_mapped(const modules::Record& rec) {
     return win::name_equals(name, rec.path) || win::same_path(name, rec.path);
 }
 
+// The page is the process's own copy (written to), not one shared with the file's other mappings.
+// False also when that cannot be said now.
+bool own_copy(std::uintptr_t page) {
+    unsigned char b;
+    PSAPI_WORKING_SET_EX_INFORMATION q{};
+    q.VirtualAddress = reinterpret_cast<void*>(page);
+    // Read first: a page not in the working set says nothing about itself.
+    return read_self(page, &b, 1) && QueryWorkingSetEx(GetCurrentProcess(), &q, sizeof(q)) && q.VirtualAttributes.Valid &&
+           !q.VirtualAttributes.Shared;
+}
+
+// Where the code range that holds `rva` ends; 0 when the page is not the file's code.
+std::uint32_t code_end(const std::vector<Range>& code, std::uint64_t rva) {
+    for (const Range& r : code)
+        if (rva >= r.begin && rva < r.end) return r.end;
+    return 0;
+}
+
 struct Candidate {
     std::size_t record;
     std::uint32_t rva;
@@ -424,48 +615,22 @@ struct Candidate {
 void sweep() {
     if (!config::enabled(config::Module::image_integrity)) return;
     const std::vector<modules::Record> recs = modules::all();
-    auto& known = layouts();
+    forget_gone(recs);
 
-    // Forget modules that are gone (a base reused by another image is another record).
-    for (auto it = known.begin(); it != known.end();) {
-        bool live = false;
-        for (const auto& r : recs) live = live || (r.base == it->first && r.serial == it->second.serial);
-        if (!live) {
-            auto& j = judged();
-            for (auto k = j.begin(); k != j.end();) k = k->first.first == it->first ? j.erase(k) : std::next(k);
-            it = known.erase(it);
-        } else {
-            ++it;
-        }
-    }
-
-    // Every executable page of every trusted module, in one query.
+    // Every code page of every trusted module, in one query.
     std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages;
     std::vector<Candidate> where;
     for (std::size_t i = 0; i < recs.size(); ++i) {
         const modules::Record& r = recs[i];
-        if (r.trust == trust::Trust::unknown || r.path.empty() || !r.size) continue;
-        auto it = known.find(r.base);
-        if (it == known.end() || it->second.serial != r.serial) {
-            const HANDLE f = open_module_file(r);
-            if (f == INVALID_HANDLE_VALUE) continue;  // tried again next sweep
-            Known k;
-            k.serial = r.serial;
-            k.layout = read_layout(f);
-            CloseHandle(f);
-            it = known.insert_or_assign(r.base, std::move(k)).first;
-            watchdog::worker_beat();
-        }
-        const Layout& l = it->second.layout;
-        if (!l.usable) continue;
-        for (const Section& s : l.sections) {
-            if (!(s.characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
-            const std::uint32_t end = s.va + align_up(s.vsize ? s.vsize : s.raw_size, kPage);
-            for (std::uint32_t rva = s.va & ~(kPage - 1); rva < end && rva < r.size; rva += kPage) {
+        if (!watched(r)) continue;
+        const Known* k = known_layout(r);
+        if (!k || !k->comparable) continue;
+        for (const Range& c : k->code) {
+            for (std::uint64_t rva = c.begin; rva < c.end && rva < r.size; rva += kPage) {
                 PSAPI_WORKING_SET_EX_INFORMATION q{};
-                q.VirtualAddress = reinterpret_cast<void*>(r.base + rva);
+                q.VirtualAddress = reinterpret_cast<void*>(r.base + static_cast<std::uintptr_t>(rva));
                 pages.push_back(q);
-                where.push_back({i, rva});
+                where.push_back({i, static_cast<std::uint32_t>(rva)});
             }
         }
     }
@@ -475,7 +640,8 @@ void sweep() {
         return;
     watchdog::worker_beat();
 
-    std::vector<unsigned char> mem(kPage), file(kPage);
+    ModuleFile open;
+    std::vector<unsigned char> mem(kPage), file(kPage), room;
     for (std::size_t p = 0; p < pages.size() && !guard::closing(); ++p) {
         const auto& a = pages[p].VirtualAttributes;
         if (!a.Valid || a.Shared) continue;  // shared with the file's other mappings: unchanged
@@ -489,19 +655,19 @@ void sweep() {
         const auto seen = j.find(key);
         if (seen != j.end() && seen->second == h) continue;
 
-        Layout& l = known[r.base].layout;
-        const HANDLE f = open_module_file(r);
-        if (f == INVALID_HANDLE_VALUE) continue;
-        const bool built = file_view(f, l, rva, kPage, file.data()) && load_relocs(f, l) &&
-                           relocate(l, r.base, rva, kPage, file.data());
-        CloseHandle(f);
+        pe::Layout& l = layouts()[r.base].layout;
+        const pe::Bytes* f = open.of(where[p].record, r);
+        if (!f || !pe::load_fixups(*f, l)) continue;  // the file does not open or read now: next sweep
+        const Built built = l.relocs_whole ? expected(*f, l, r.base, rva, kPage, room, file.data()) : Built::unknown;
         watchdog::worker_beat();
-        if (!built) {
+        if (built == Built::unread) continue;
+        if (built == Built::unknown) {
             j[key] = h;  // cannot be rebuilt (an unknown relocation kind): not judged, not retried
             continue;
         }
+        take_kernel_sites(l, rva, kPage, mem.data(), file.data());
         Finding found;
-        if (!foreign_change(mem.data(), file.data(), page, r.base, &found)) {
+        if (!foreign_change(mem.data(), file.data(), page, r.size, &found)) {
             j[key] = h;
             continue;
         }
@@ -510,19 +676,66 @@ void sweep() {
         // at its base are no patch of it.
         Sleep(20);
         if (!still_mapped(r) || !read_self(page, mem.data(), kPage)) continue;
-        if (!foreign_change(mem.data(), file.data(), page, r.base, &found)) continue;
+        take_kernel_sites(l, rva, kPage, mem.data(), file.data());
+        if (!foreign_change(mem.data(), file.data(), page, r.size, &found)) continue;
+        const Mismatch m = mismatch_at(rva, found, mem.data(), file.data());
         if (config::kTestBuild) {
             // Which bytes and at which RVA: the report has them, the launcher log is what a failed
             // e2e run shows.
-            std::fprintf(stderr, "[Mebet] integrity: %s+0x%x mem %s file %s\n",
-                         to_utf8(win::file_name_of(r.path)).c_str(), static_cast<unsigned>(rva + found.at),
-                         hex_bytes(mem.data() + found.at, found.len < 32 ? found.len : 32).c_str(),
-                         hex_bytes(file.data() + found.at, found.len < 32 ? found.len : 32).c_str());
+            std::fprintf(stderr, "[Mebet] integrity: %s+0x%x mem %s file %s\n", to_utf8(win::file_name_of(r.path)).c_str(),
+                         static_cast<unsigned>(m.rva), m.memory_bytes.c_str(), m.file_bytes.c_str());
             std::fflush(stderr);
         }
-        close_patched(r, rva, found, mem.data(), file.data());
+        close_patched(r, m);
         j[key] = fnv(mem.data(), kPage);  // report mode: once per change
         if (config::closes(config::Module::image_integrity)) return;
+    }
+}
+
+void exec_pages_sweep() {
+    if (!config::enabled(config::Module::image_exec_pages)) return;
+    const std::vector<modules::Record> recs = modules::all();
+    forget_gone(recs);
+    for (const modules::Record& r : recs) {
+        if (guard::closing()) return;
+        if (!watched(r)) continue;
+        const Known* k = known_layout(r);
+        if (!k || !k->comparable) continue;
+        const std::uintptr_t end = r.base + r.size;
+        bool found = false;
+        for (std::uintptr_t at = r.base; at < end && !found;) {
+            MEMORY_BASIC_INFORMATION m{};
+            if (!VirtualQuery(reinterpret_cast<void*>(at), &m, sizeof(m)) || m.Type != MEM_IMAGE ||
+                reinterpret_cast<std::uintptr_t>(m.AllocationBase) != r.base)
+                break;  // the image went under the walk: the memory sweep lets its record go
+            const std::uintptr_t region_end = reinterpret_cast<std::uintptr_t>(m.BaseAddress) + m.RegionSize;
+            if (region_end <= at) break;
+            const std::uintptr_t stop = region_end < end ? region_end : end;
+            if (m.State == MEM_COMMIT && (m.Protect & 0xF0) && !(m.Protect & PAGE_GUARD)) {
+                for (std::uintptr_t page = at; page < stop && !found;) {
+                    const std::uint64_t rva = page - r.base;
+                    if (const std::uint32_t code = code_end(k->code, rva)) {
+                        page = r.base + code;  // the file's code: the rest of that range with it
+                        continue;
+                    }
+                    page += kPage;
+                    const auto key = std::make_pair(r.base, static_cast<std::uint32_t>(rva));
+                    if (reported_pages().count(key)) continue;
+                    // After the image as its file declares it, Windows keeps a page of its own (the
+                    // jumps of the function overrides lead there): shared, like every page nobody
+                    // wrote. One written to is not the kernel's.
+                    const bool past_image = rva >= k->layout.size_of_image;
+                    if (past_image && !own_copy(r.base + static_cast<std::uintptr_t>(rva))) continue;
+                    if (!still_mapped(r)) break;  // unloaded under the walk: another image's page
+                    reported_pages().insert(key);
+                    close_exec_page(r, static_cast<std::uint32_t>(rva), m.Protect, past_image);
+                    found = true;  // one finding per module and sweep
+                }
+            }
+            at = stop;
+        }
+        watchdog::worker_beat();
+        if (found && config::closes(config::Module::image_exec_pages)) return;
     }
 }
 
