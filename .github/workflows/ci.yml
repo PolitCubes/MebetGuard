@@ -179,7 +179,6 @@ jobs:
           path: e2e-fixture/arm64/mebet_fake_cheat.dll
 
   build-linux-binaries:
-    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ
     name: linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -254,7 +253,6 @@ jobs:
           path: dist/devtest/
 
   build-macos-binaries:
-    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ
     name: macos
     # An Intel Mac: GitHub is short of arm64 Macs (its own notice: "longer queue times" for macOS arm64)
     # — the build waited there for a runner for many minutes and held up every macOS test. Building
@@ -319,7 +317,6 @@ jobs:
   # The account runs at most 20 jobs at once (GitHub's free plan): the longest groups go first, so
   # they are not the ones left waiting at the end.
   e2e-win-guard:
-    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ
     needs: build-windows-binaries
     name: "windows · атаки на сам страж"
     uses: ./.github/workflows/e2e-windows.yml
@@ -329,7 +326,6 @@ jobs:
         [{"name": "guard", "features": ["close_window_timeout", "tamper_freeze_guard", "tamper_kill_guard", "tamper_unload_guard", "tamper_jam_sweep", "whole_game_held", "whole_game_held_ended", "whole_game_held_new"]}]
 
   e2e-win-outside:
-    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ
     needs: build-windows-binaries
     name: "windows · внедрение из другой программы"
     uses: ./.github/workflows/e2e-windows.yml
@@ -343,7 +339,6 @@ jobs:
   # players have, and the scenarios a folder's name can change (paths.SCENARIOS) run from there —
   # without the guard and through it. A job per variant, x64.
   e2e-win-paths:
-    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ
     needs: build-windows-binaries
     name: "windows · неудобные пути"
     uses: ./.github/workflows/e2e-windows.yml
@@ -356,7 +351,6 @@ jobs:
          {"name": "paths-beyond", "paths": "beyond", "features": []}]
 
   e2e-win-legit:
-    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ
     needs: build-windows-binaries
     name: "windows · игра работает (легит)"
     uses: ./.github/workflows/e2e-windows.yml
@@ -369,7 +363,6 @@ jobs:
   # any of the game's code, so only the wrapper's mitigation policy can stop it (HKLM-wide, so
   # administrator only; those two run alone, conftest.py). dev_mode runs the prod build.
   e2e-win-start:
-    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ
     needs: build-windows-binaries
     name: "windows · атаки на запуск: JVM и точки расширения ОС"
     uses: ./.github/workflows/e2e-windows.yml
@@ -385,16 +378,14 @@ jobs:
     uses: ./.github/workflows/e2e-windows.yml
     with:
       group: чужие модули и чужой код в памяти
-      archs: '["arm64"]'  # ВРЕМЕННО, НЕ ВЛИВАТЬ
       shards: >-
-        [{"name": "code", "features": ["image_past_hooks_not_file", "image_past_hooks_system_not_file"]}]
+        [{"name": "code", "features": ["module_trust_load", "jvm_agent_module", "jvm_agent_renamed", "ex_image_map", "overwrite_cached_dll", "cached_dll_patched_inplace", "cached_dll_patched_mapped", "image_past_hooks", "image_past_hooks_trusted", "image_past_hooks_not_file", "image_past_hooks_system_not_file", "foreign_exec_alloc", "foreign_exec_protect", "ex_exec_alloc", "stale_unmap_exec", "limited_handle_exec", "image_page_protect", "foreign_exec_moving", "image_patch_outside", "image_exec_page_outside", "image_exec_page_guarded"]}]
 
   # Linux and macOS: a job per arch running every scenario of the OS (-k "not dev_mode": harness.py
   # deselects the ones not for this OS), and one job running all five awkward-path variants one after
   # another (paths.SCENARIOS) — a few seconds per scenario here, so a job per scenario was mostly its
   # own setup.
   e2e-linux:
-    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ
     needs: build-linux-binaries
     name: linux ${{ matrix.arch }} ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
@@ -493,7 +484,6 @@ jobs:
           retention-days: 14
 
   e2e-macos:
-    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ
     needs: build-macos-binaries
     name: macos ${{ matrix.arch }} ${{ matrix.name }}
     # arm64 on the project's own Macs (self-hosted runners, label self-hosted-macos-arm64): GitHub is
@@ -605,7 +595,6 @@ jobs:
   # One straight line: build -> e2e -> ci-ok -> perf. Only after a green ci-ok: started beside the
   # e2e jobs they took 7 of the 20 runners and held the e2e back.
   perf-windows:
-    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ
     needs: ci-ok
     name: perf windows ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
@@ -659,7 +648,6 @@ jobs:
           path: perf.json
 
   perf-linux:
-    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ
     needs: ci-ok
     name: perf linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
@@ -709,7 +697,6 @@ jobs:
           path: perf.json
 
   perf-macos:
-    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ
     needs: ci-ok
     name: perf macos ${{ matrix.arch }}
     # arm64 on our own Macs, x64 on GitHub's Intel Mac (see e2e-macos).
@@ -770,7 +757,7 @@ jobs:
   # updated by every run — what a reviewer reads without opening the run.
   e2e-report:
     name: e2e-report
-    if: false  # ВРЕМЕННО, НЕ ВЛИВАТЬ
+    if: always()
     needs: [e2e-win-legit, e2e-win-start, e2e-win-code, e2e-win-outside,
             e2e-win-guard, e2e-win-paths, e2e-linux, e2e-macos]
     runs-on: ubuntu-24.04
@@ -856,7 +843,8 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [e2e-win-code]  # ВРЕМЕННО, НЕ ВЛИВАТЬ
+    needs: [e2e-win-legit, e2e-win-start, e2e-win-code, e2e-win-outside,
+            e2e-win-guard, e2e-win-paths, e2e-linux, e2e-macos]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
