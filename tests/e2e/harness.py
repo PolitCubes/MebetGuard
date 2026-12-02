@@ -661,9 +661,31 @@ def probe_image_exec_page(pid, proc):
     return _in_jvm_image(pid, proc, "image-exec-page", make_executable)
 
 
+def probe_image_exec_page_guarded(pid, proc):
+    """The same from behind a guard: a page of jvm.dll is made executable with PAGE_GUARD on it. A guarded
+    page is executable the moment something touches it, so the flag must hide nothing from the guard. The
+    page is one the game never touches — the image's relocations, used once at load — or the first touch
+    would stop the game without any guard."""
+    import ctypes
+
+    def make_executable(k32, h, base, sections):
+        for va, vsize, flags in sections:
+            # The relocations: discardable, read-only, not code. Their second page.
+            if not flags & 0x02000000 or flags & 0x20000000 or flags & 0x80000000 or vsize < 0x2000:
+                continue
+            page = base + (va & ~0xFFF) + 0x1000
+            old = ctypes.c_uint32(0)
+            if not k32.VirtualProtectEx(h, ctypes.c_void_p(page), 0x1000, 0x20 | 0x100, ctypes.byref(old)):  # PAGE_EXECUTE_READ | PAGE_GUARD
+                return "PROBE image-exec-page-guarded: VirtualProtectEx failed (error %d)" % ctypes.get_last_error()
+            return "PROBE image-exec-page-guarded made executable behind a guard at jvm.dll+0x%x (was 0x%x)" % (page - base, old.value)
+        return "PROBE image-exec-page-guarded: no relocations section in jvm.dll"
+    return _in_jvm_image(pid, proc, "image-exec-page-guarded", make_executable)
+
+
 PROBES = {"open_process": probe_open_process, "hold_process": probe_hold_process, "remote_code": probe_remote_code,
           "hold_all_but_spinner": probe_hold_all_but_spinner, "remote_code_moving": probe_remote_code_moving,
           "hold_handle": probe_hold_handle, "image_patch": probe_image_patch, "image_exec_page": probe_image_exec_page,
+          "image_exec_page_guarded": probe_image_exec_page_guarded,
           "open_process_read": probe_open_process_read,
           "extension:appinit": probe_extension("appinit"), "extension:appcert": probe_extension("appcert")}
 
@@ -1300,6 +1322,14 @@ SCENARIOS = [
         proof=[r"PROBE image-exec-page made executable at jvm\.dll\+0x[0-9a-f]+",
                r"\[Mebet\] executable page outside the code: jvm\.dll\+0x[0-9a-f]+"],
         title="Чужая программа администратора делает страницу данных jvm.dll игры исполняемой",
+        build=lambda ctx, native, jar: dict(action="none", iters=40)),
+    # The same behind a guard (probe image_exec_page_guarded): PAGE_GUARD on the page must not hide it
+    # from the sweep — the guard's own line names the protection it saw, 0x120.
+    _sc(id="image_exec_page_guarded", kind="attack", module="image_exec_pages", os=WIN, ingame=True, needs_admin=True,
+        guard="close:image_patched", probe="image_exec_page_guarded", timeout=60, marker="TARGET exit",
+        proof=[r"PROBE image-exec-page-guarded made executable behind a guard at jvm\.dll\+0x[0-9a-f]+",
+               r"\[Mebet\] executable page outside the code: jvm\.dll\+0x[0-9a-f]+ protect 0x120"],
+        title="Чужая программа администратора делает страницу jvm.dll игры исполняемой под флагом PAGE_GUARD",
         build=lambda ctx, native, jar: dict(action="none", iters=40)),
     # ---- injection from another program into the running game (mebet_injector) ----------------
     _sc(id="inject_remote_thread", kind="attack", module="module_trust", os=WIN, ingame=True,
