@@ -32,9 +32,11 @@ void register_loader_notifications();
 trust::Decision decide_loaded_module(std::uintptr_t base, std::size_t size, const std::wstring& peb_name);
 
 // The gate's last word on a file the trust engine allows: the JVM's own debugging and instrumentation
-// agents are signed like the rest of the game's Java and never belong in the game (ТЗ §10). true: the
-// module is admitted, and goes to the inventory report. Whoever judges an image asks this — the section
-// and view hooks, the loader's notification, the sweep — so no way into the process is judged by less.
+// agents are signed like the rest of the game's Java and never belong in the game (ТЗ §10). Told by
+// what the library is, not by what it is called: one that exports an entry point of a JVM agent is an
+// agent under any file name. true: the module is admitted, and goes to the inventory report. Whoever
+// judges an image asks this — the section and view hooks, the loader's notification, the sweep — so no
+// way into the process is judged by less.
 bool admit(const trust::Decision& d);
 
 // Builds the "closed: module" report and asks the guard to close.

@@ -16,6 +16,7 @@
 #include "hooks/load_gate.hpp"
 #include "mebet_trust_data.hpp"
 #include "strings.hpp"
+#include "trust/pe_file.hpp"
 
 namespace mebet::trust {
 
@@ -576,6 +577,12 @@ Decision decide(HANDLE file, const std::wstring& path_hint) {
         v.allowed = false;
         v.reason = config::Reason::verify_timeout;
         v.rule = "timeout";
+    }
+
+    // What the library is, for the gate's last word on an allowed file (hooks/load_gate.cpp admit).
+    if (v.allowed) {
+        const pe::Bytes bytes(file);
+        f.jvm_agent = pe::exports_jvm_agent(bytes, pe::read_layout(bytes));
     }
 
     // Kept only for a file whose content cannot change under the verdict (engine.hpp).

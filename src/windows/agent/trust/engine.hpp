@@ -38,6 +38,8 @@ struct FileFacts {
                                      // file overwritten in place (same id and size) is judged afresh.
     Sha256Digest sha256{};
     Signatures sigs;
+    bool jvm_agent = false;  // an allowed library that exports an entry point of a JVM agent
+                             // (trust/pe_file.hpp): read from the file, so it is one under any name
 };
 
 struct Decision {

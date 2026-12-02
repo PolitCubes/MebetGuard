@@ -11,6 +11,7 @@
     { "id": "foreign_exec_memory",     "title": "Чужой код в памяти",                    "section": "5",  "release": "close",  "test": "close" },
     { "id": "image_integrity",         "title": "Изменённый код в образах модулей",      "section": "5",  "release": "close",  "test": "close" },
     { "id": "jvm_agents",              "title": "JVM: внешний attach и чужой агент",     "section": "10", "release": "close",  "test": "close" },
+    { "id": "jvm_agent_exports",       "title": "JVM: агент под чужим именем (экспорты)", "section": "10", "release": "report", "test": "close" },
     { "id": "jvm_classes",             "title": "JVM: классы, DefineClass",              "section": "10", "release": "close",  "test": "close" },
     { "id": "hook_self_check",         "title": "Самопроверка хуков",                    "section": "7",  "release": "close",  "test": "close" },
     { "id": "guard_watchdog",          "title": "Сторож потоков стража",                 "section": "7",  "release": "close",  "test": "close" },

@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PolitCubes
+#include "trust/pe_file.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstring>
+
+namespace mebet::pe {
+
+namespace {
+
+// In a function of its own: structured exception handling cannot share one with objects that have
+// destructors. A view of a file faults when the file is cut short under it.
+bool copy_guarded(void* out, const unsigned char* from, std::size_t n) {
+    __try {
+        std::memcpy(out, from, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+template <typename T>
+T at(const unsigned char* p) {
+    T v;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+// Where the load configuration keeps the dynamic value relocation table: DynamicValueRelocTableOffset
+// and DynamicValueRelocTableSection of IMAGE_LOAD_CONFIG_DIRECTORY64 / 32 (by number: the fields are
+// newer than some SDKs this builds with).
+constexpr std::uint32_t kDvrtOffset64 = 0xE0, kDvrtSection64 = 0xE4;
+constexpr std::uint32_t kDvrtOffset32 = 0x88, kDvrtSection32 = 0x8C;
+// IMAGE_DYNAMIC_RELOCATION_FUNCTION_OVERRIDE, and the kinds of place its records name
+// (IMAGE_FUNCTION_OVERRIDE_X64_REL32, _ARM64_BRANCH26): four bytes each — the displacement of a jump
+// or a call on x64, the branch instruction itself on ARM64.
+constexpr std::uint64_t kSymbolFunctionOverride = 7;
+constexpr int kOverrideRel32 = 1, kOverrideBranch26 = 2;
+constexpr std::uint32_t kMaxTable = 4u << 20;
+constexpr std::size_t kMaxSites = 1u << 16;
+
+// The places the file's function-override records hand to the kernel. False: the table is not one
+// this reader understands (another version, another kind of rewrite, a record that does not add up).
+bool override_sites(const unsigned char* t, std::size_t size, bool pe64, std::vector<std::uint32_t>& sites) {
+    const std::size_t head = pe64 ? 12 : 8;  // IMAGE_DYNAMIC_RELOCATION64 / 32: Symbol, BaseRelocSize
+    std::size_t p = 0;
+    while (p + head <= size) {
+        const std::uint64_t symbol = pe64 ? at<std::uint64_t>(t + p) : at<std::uint32_t>(t + p);
+        const std::uint32_t body = at<std::uint32_t>(t + p + head - 4);
+        p += head;
+        if (body > size - p || symbol != kSymbolFunctionOverride || body < 4) return false;
+        // IMAGE_FUNCTION_OVERRIDE_HEADER: FuncOverrideSize, the records, then the decision data.
+        const std::uint32_t records = at<std::uint32_t>(t + p);
+        if (records > body - 4) return false;
+        const std::size_t records_end = p + 4 + records;
+        std::size_t q = p + 4;
+        while (q + 16 <= records_end) {
+            // IMAGE_FUNCTION_OVERRIDE_DYNAMIC_RELOCATION: OriginalRva, BDDOffset, RvaSize, BaseRelocSize,
+            // the RVAs of the variants, then the places to point at the one picked — in the form of
+            // base relocation blocks.
+            const std::uint32_t rvas = at<std::uint32_t>(t + q + 8), blocks = at<std::uint32_t>(t + q + 12);
+            q += 16;
+            if (rvas % 4 || rvas > records_end - q || blocks > records_end - q - rvas) return false;
+            q += rvas;
+            const std::size_t blocks_end = q + blocks;
+            while (q + 8 <= blocks_end) {
+                const std::uint32_t page = at<std::uint32_t>(t + q), block = at<std::uint32_t>(t + q + 4);
+                if (block < 8 || block > blocks_end - q) return false;
+                for (std::size_t i = 8; i + 2 <= block; i += 2) {
+                    const std::uint16_t e = at<std::uint16_t>(t + q + i);
+                    const int kind = e >> 12;
+                    if (!kind) continue;  // padding
+                    if (kind != kOverrideRel32 && kind != kOverrideBranch26) return false;
+                    if (sites.size() >= kMaxSites) return false;
+                    sites.push_back(page + (e & 0xFFF));
+                }
+                q += block;
+            }
+            q = blocks_end;
+        }
+        p += body;
+    }
+    return true;
+}
+
+// The file's table of kernel rewrites: none, read into `sites`, one this reader does not understand
+// (strange), or not readable now.
+enum class Table { none, read, strange, unread };
+
+Table kernel_table(const Bytes& f, const Layout& l, std::vector<std::uint32_t>& sites) {
+    if (!l.load_config.rva) return Table::none;
+    std::uint32_t lc_size = 0;
+    if (!file_view(f, l, l.load_config.rva, 4, reinterpret_cast<unsigned char*>(&lc_size))) return Table::unread;
+    const std::uint32_t off_at = l.pe64 ? kDvrtOffset64 : kDvrtOffset32;
+    const std::uint32_t sec_at = l.pe64 ? kDvrtSection64 : kDvrtSection32;
+    if (lc_size < sec_at + 2) return Table::none;  // a load configuration older than the table
+    std::uint32_t offset = 0;
+    std::uint16_t section = 0;
+    if (!file_view(f, l, l.load_config.rva + off_at, 4, reinterpret_cast<unsigned char*>(&offset)) ||
+        !file_view(f, l, l.load_config.rva + sec_at, 2, reinterpret_cast<unsigned char*>(&section)))
+        return Table::unread;
+    if (!section) return Table::none;
+    if (section > l.sections.size()) return Table::strange;
+    const std::uint32_t table = l.sections[section - 1].va + offset;
+    unsigned char head[8];  // IMAGE_DYNAMIC_RELOCATION_TABLE: Version, Size
+    if (!file_view(f, l, table, 8, head)) return Table::unread;
+    const std::uint32_t size = at<std::uint32_t>(head + 4);
+    if (at<std::uint32_t>(head) != 1 || size > kMaxTable) return Table::strange;
+    std::vector<unsigned char> body(size);
+    if (size && !file_view(f, l, table + 8, size, body.data())) return Table::unread;
+    if (!override_sites(body.data(), body.size(), l.pe64, sites)) return Table::strange;
+    std::sort(sites.begin(), sites.end());
+    return Table::read;
+}
+
+// `name` is the export `entry`, as it is or decorated for x86 (_entry@N), or entry_<library> — the
+// form a statically linked agent exports.
+bool is_entry(const char* name, const char* entry) {
+    if (*name == '_') ++name;
+    const std::size_t n = std::strlen(entry);
+    return std::strncmp(name, entry, n) == 0 && (name[n] == 0 || name[n] == '@' || name[n] == '_');
+}
+
+}  // namespace
+
+Bytes::Bytes(HANDLE file) : file_(file) {
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0) return;
+    size_ = static_cast<std::uint64_t>(size.QuadPart);
+    if (size_ > SIZE_MAX) return;
+    map_ = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (map_) view_ = static_cast<const unsigned char*>(MapViewOfFile(map_, FILE_MAP_READ, 0, 0, 0));
+}
+
+Bytes::~Bytes() {
+    if (view_) UnmapViewOfFile(view_);
+    if (map_) CloseHandle(map_);
+}
+
+bool Bytes::read(std::uint64_t offset, void* out, std::size_t n) const {
+    if (offset > size_ || n > size_ - offset) return false;
+    if (view_) return copy_guarded(out, view_ + offset, n);
+    OVERLAPPED ov{};
+    ov.Offset = static_cast<DWORD>(offset);
+    ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
+    DWORD got = 0;
+    return n <= 0xFFFFFFFFu && ReadFile(file_, out, static_cast<DWORD>(n), &got, &ov) && got == n;
+}
+
+std::uint32_t align_up(std::uint32_t v, std::uint32_t a) { return (v + a - 1) & ~(a - 1); }
+
+Layout read_layout(const Bytes& f) {
+    Layout l;
+    // Every read goes through this: a layout that is not usable because the file did not read is told
+    // from one that is not usable because of what the file holds.
+    l.read = true;
+    auto rd = [&](std::uint64_t offset, void* out, std::size_t n) {
+        if (!f.read(offset, out, n)) l.read = false;
+        return l.read;
+    };
+    IMAGE_DOS_HEADER dos{};
+    if (!rd(0, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 || dos.e_lfanew > 0x10000)
+        return l;
+    const auto nt_off = static_cast<std::uint64_t>(dos.e_lfanew);
+    DWORD sig = 0;
+    IMAGE_FILE_HEADER fh{};
+    if (!rd(nt_off, &sig, sizeof(sig)) || sig != IMAGE_NT_SIGNATURE || !rd(nt_off + 4, &fh, sizeof(fh))) return l;
+    if (fh.NumberOfSections == 0 || fh.NumberOfSections > 96) return l;
+    l.machine = fh.Machine;
+    const std::uint64_t opt_off = nt_off + 4 + sizeof(fh);
+    WORD magic = 0;
+    if (!rd(opt_off, &magic, sizeof(magic))) return l;
+    IMAGE_DATA_DIRECTORY dirs[IMAGE_NUMBEROF_DIRECTORY_ENTRIES] = {};
+    if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        IMAGE_OPTIONAL_HEADER64 oh{};
+        if (fh.SizeOfOptionalHeader < offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory) || !rd(opt_off, &oh, sizeof(oh)))
+            return l;
+        l.pe64 = true;
+        l.image_base = oh.ImageBase;
+        l.image_base_at = static_cast<std::uint32_t>(opt_off + offsetof(IMAGE_OPTIONAL_HEADER64, ImageBase));
+        l.size_of_image = oh.SizeOfImage;
+        l.section_alignment = oh.SectionAlignment;
+        for (DWORD i = 0; i < oh.NumberOfRvaAndSizes && i < IMAGE_NUMBEROF_DIRECTORY_ENTRIES; ++i) dirs[i] = oh.DataDirectory[i];
+    } else if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
+        IMAGE_OPTIONAL_HEADER32 oh{};
+        if (fh.SizeOfOptionalHeader < offsetof(IMAGE_OPTIONAL_HEADER32, DataDirectory) || !rd(opt_off, &oh, sizeof(oh)))
+            return l;
+        l.image_base = oh.ImageBase;
+        l.image_base_at = static_cast<std::uint32_t>(opt_off + offsetof(IMAGE_OPTIONAL_HEADER32, ImageBase));
+        l.size_of_image = oh.SizeOfImage;
+        l.section_alignment = oh.SectionAlignment;
+        for (DWORD i = 0; i < oh.NumberOfRvaAndSizes && i < IMAGE_NUMBEROF_DIRECTORY_ENTRIES; ++i) dirs[i] = oh.DataDirectory[i];
+    } else {
+        return l;
+    }
+    // Images whose sections are not page-aligned map pieces of several sections into one page.
+    if (l.section_alignment < kPage) return l;
+    std::vector<IMAGE_SECTION_HEADER> sh(fh.NumberOfSections);
+    if (!rd(opt_off + fh.SizeOfOptionalHeader, sh.data(), sh.size() * sizeof(IMAGE_SECTION_HEADER))) return l;
+    for (const auto& s : sh)
+        l.sections.push_back({s.VirtualAddress, s.Misc.VirtualSize, s.PointerToRawData, s.SizeOfRawData, s.Characteristics});
+    l.relocs_dir = {dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress, dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size};
+    l.load_config = {dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress, dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size};
+    l.exports = {dirs[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress, dirs[IMAGE_DIRECTORY_ENTRY_EXPORT].Size};
+    l.usable = true;
+    return l;
+}
+
+bool file_view(const Bytes& f, const Layout& l, std::uint32_t from, std::uint32_t n, unsigned char* out) {
+    std::memset(out, 0, n);
+    for (const Section& s : l.sections) {
+        const std::uint32_t span = align_up(s.vsize ? s.vsize : s.raw_size, l.section_alignment);
+        const std::uint32_t mapped = s.raw_size < span ? s.raw_size : span;
+        const std::uint64_t b = s.va > from ? s.va : from;
+        const std::uint64_t e = std::uint64_t{s.va} + mapped < std::uint64_t{from} + n ? std::uint64_t{s.va} + mapped
+                                                                                      : std::uint64_t{from} + n;
+        if (b >= e || !s.raw_ptr) continue;
+        if (!f.read(s.raw_ptr + (b - s.va), out + (b - from), static_cast<std::size_t>(e - b))) return false;
+    }
+    return true;
+}
+
+bool load_fixups(const Bytes& f, Layout& l) {
+    if (l.fixups_loaded) return true;
+    const bool whole = l.relocs_dir.size <= (16u << 20);
+    std::vector<unsigned char> relocs;
+    if (l.relocs_dir.rva && l.relocs_dir.size && whole) {
+        relocs.resize(l.relocs_dir.size);
+        if (!file_view(f, l, l.relocs_dir.rva, l.relocs_dir.size, relocs.data())) return false;
+    }
+    std::vector<std::uint32_t> sites;
+    const Table table = kernel_table(f, l, sites);
+    if (table == Table::unread) return false;
+    if (table == Table::strange) sites.clear();
+    l.relocs = std::move(relocs);
+    l.relocs_whole = whole;
+    l.kernel_sites = std::move(sites);
+    l.kernel_known = table != Table::strange;
+    l.fixups_loaded = true;
+    return true;
+}
+
+bool relocate(const Layout& l, std::uint64_t actual, std::uint32_t from, std::uint32_t n, unsigned char* buf) {
+    const std::uint64_t delta = actual - l.image_base;
+    if (!delta) return true;
+    std::size_t off = 0;
+    while (off + sizeof(IMAGE_BASE_RELOCATION) <= l.relocs.size()) {
+        IMAGE_BASE_RELOCATION blk;
+        std::memcpy(&blk, l.relocs.data() + off, sizeof(blk));
+        if (blk.SizeOfBlock < sizeof(blk) || off + blk.SizeOfBlock > l.relocs.size()) break;
+        // A block covers one page; an entry near its end can reach into the next.
+        if (std::uint64_t{blk.VirtualAddress} + kPage + 8 > from && blk.VirtualAddress < std::uint64_t{from} + n) {
+            const std::size_t entries = (blk.SizeOfBlock - sizeof(blk)) / sizeof(WORD);
+            for (std::size_t i = 0; i < entries; ++i) {
+                WORD e;
+                std::memcpy(&e, l.relocs.data() + off + sizeof(blk) + i * sizeof(WORD), sizeof(e));
+                const int type = e >> 12;
+                const std::uint64_t rva = std::uint64_t{blk.VirtualAddress} + (e & 0xFFF);
+                int width = 0;
+                if (type == IMAGE_REL_BASED_ABSOLUTE) continue;
+                if (type == IMAGE_REL_BASED_HIGHLOW) width = 4;
+                else if (type == IMAGE_REL_BASED_DIR64) width = 8;
+                else return false;
+                if (rva < from || rva + width > std::uint64_t{from} + n) continue;  // not wholly inside
+                unsigned char* p = buf + (rva - from);
+                if (width == 4) {
+                    std::uint32_t v;
+                    std::memcpy(&v, p, 4);
+                    v += static_cast<std::uint32_t>(delta);
+                    std::memcpy(p, &v, 4);
+                } else {
+                    std::uint64_t v;
+                    std::memcpy(&v, p, 8);
+                    v += delta;
+                    std::memcpy(p, &v, 8);
+                }
+            }
+        }
+        off += blk.SizeOfBlock;
+    }
+    return true;
+}
+
+bool exports_jvm_agent(const Bytes& f, const Layout& l) {
+    if (!l.usable || !l.exports.rva || l.exports.size < sizeof(IMAGE_EXPORT_DIRECTORY)) return false;
+    IMAGE_EXPORT_DIRECTORY dir{};
+    if (!file_view(f, l, l.exports.rva, sizeof(dir), reinterpret_cast<unsigned char*>(&dir))) return false;
+    const std::uint32_t count = dir.NumberOfNames;
+    if (!count || count > (1u << 20) || !dir.AddressOfNames) return false;
+    std::vector<std::uint32_t> names(count);
+    if (!file_view(f, l, dir.AddressOfNames, count * 4, reinterpret_cast<unsigned char*>(names.data()))) return false;
+    // The names sit together: read as one piece, then looked at in memory.
+    const std::uint32_t lo = *std::min_element(names.begin(), names.end());
+    const std::uint32_t hi = *std::max_element(names.begin(), names.end());
+    constexpr std::uint32_t kLongest = 96;  // longer than any entry point looked for
+    if (hi - lo > (8u << 20)) return false;
+    std::vector<unsigned char> text(hi - lo + kLongest + 1);
+    if (!file_view(f, l, lo, static_cast<std::uint32_t>(text.size() - 1), text.data())) return false;
+    text.back() = 0;
+    for (const std::uint32_t rva : names) {
+        const char* name = reinterpret_cast<const char*>(text.data() + (rva - lo));
+        if (is_entry(name, "Agent_OnLoad") || is_entry(name, "Agent_OnAttach") || is_entry(name, "jdwpTransport_OnLoad"))
+            return true;
+        if (*name == '_') ++name;
+        if (std::strncmp(name, "Java_sun_tools_attach_", 22) == 0) return true;
+    }
+    return false;
+}
+
+}  // namespace mebet::pe

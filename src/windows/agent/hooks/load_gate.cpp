@@ -120,6 +120,8 @@ void report_inventory(const trust::Decision& d) {
 
 // ТЗ §10: the JVM's own debugging and instrumentation agents are signed by BellSoft like
 // the rest of our Java, so the publisher rule would let them in; they never belong in the game.
+// By name here; by what the library exports — the same five in every JDK measured, and under any
+// name — in the trust engine's facts (FileFacts::jvm_agent).
 bool java_agent_module(const std::wstring& path) {
     static const wchar_t* const kNames[] = {L"instrument.dll", L"jdwp.dll", L"attach.dll", L"dt_socket.dll",
                                             L"dt_shmem.dll"};
@@ -129,7 +131,7 @@ bool java_agent_module(const std::wstring& path) {
     return false;
 }
 
-void deny_java_agent(const trust::Decision& d) {
+void deny_java_agent(const trust::Decision& d, config::Module m, const char* told_by) {
     report::Event ev;
     ev.type = "close.jvm_agent_module";
     ev.level = report::Level::error;
@@ -137,11 +139,11 @@ void deny_java_agent(const trust::Decision& d) {
     JsonWriter w;
     w.begin_object();
     w.key("file").raw(cards::file_card_json(d));
+    w.field("told_by", told_by);
     w.end_object();
     ev.extra_json = w.take();
     ev.fingerprint = {"close.jvm_agent_module", to_utf8(lower_ascii(win::file_name_of(d.facts.path)))};
-    guard::signal(config::Module::jvm_agents, config::Reason::jvm_agent_module, win::file_name_of(d.facts.path),
-                  std::move(ev));
+    guard::signal(m, config::Reason::jvm_agent_module, win::file_name_of(d.facts.path), std::move(ev));
 }
 
 bool decide_and_apply(const trust::Decision& d, const char* phase) {
@@ -180,9 +182,14 @@ VOID NTAPI on_loader_event(ULONG reason, const nt::LdrDllNotificationData* data,
 }  // namespace
 
 bool admit(const trust::Decision& d) {
-    if (java_agent_module(d.facts.path) && config::enabled(config::Module::jvm_agents)) {
-        deny_java_agent(d);
-        return !config::closes(config::Module::jvm_agents);
+    // An agent library by its name answers to jvm_agents, as it always has; one told only by what it
+    // exports — under another name — to jvm_agent_exports, a report in release until the field shows
+    // no honest library exports such an entry point.
+    const bool named = java_agent_module(d.facts.path);
+    const config::Module m = named ? config::Module::jvm_agents : config::Module::jvm_agent_exports;
+    if ((named || d.facts.jvm_agent) && config::enabled(m)) {
+        deny_java_agent(d, m, named ? "name" : "exports");
+        return !config::closes(m);
     }
     report_inventory(d);
     return true;
