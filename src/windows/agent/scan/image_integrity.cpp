@@ -552,7 +552,8 @@ void close_patched(const modules::Record& rec, const Mismatch& m) {
 void close_exec_page(const modules::Record& rec, std::uint32_t rva, DWORD protect, bool past_image) {
     const std::wstring name = win::file_name_of(rec.path);
     unsigned char head[32] = {};
-    const bool read = read_self(rec.base + rva, head, sizeof(head));
+    // A page behind a guard is reported as it was found: reading it would take the guard off.
+    const bool read = !(protect & PAGE_GUARD) && read_self(rec.base + rva, head, sizeof(head));
     if (config::kTestBuild) {
         std::fprintf(stderr, "[Mebet] executable page outside the code: %s+0x%x protect 0x%x%s\n", to_utf8(name).c_str(),
                      static_cast<unsigned>(rva), static_cast<unsigned>(protect), past_image ? " (after the image)" : "");
@@ -711,7 +712,9 @@ void exec_pages_sweep() {
             const std::uintptr_t region_end = reinterpret_cast<std::uintptr_t>(m.BaseAddress) + m.RegionSize;
             if (region_end <= at) break;
             const std::uintptr_t stop = region_end < end ? region_end : end;
-            if (m.State == MEM_COMMIT && (m.Protect & 0xF0) && !(m.Protect & PAGE_GUARD)) {
+            // A guard on the page (PAGE_GUARD) hides nothing: it is executable the moment it is touched.
+            if (m.State == MEM_COMMIT && (m.Protect & 0xF0)) {
+                const bool guarded = (m.Protect & PAGE_GUARD) != 0;
                 for (std::uintptr_t page = at; page < stop && !found;) {
                     const std::uint64_t rva = page - r.base;
                     if (const std::uint32_t code = code_end(k->code, rva)) {
@@ -723,9 +726,11 @@ void exec_pages_sweep() {
                     if (reported_pages().count(key)) continue;
                     // After the image as its file declares it, Windows keeps a page of its own (the
                     // jumps of the function overrides lead there): shared, like every page nobody
-                    // wrote. One written to is not the kernel's.
+                    // wrote, and with no guard on it. One written to, or one somebody put a guard on,
+                    // is not the kernel's. (A guarded page is not asked whose copy it is: the answer
+                    // takes a read, and the read would take the guard off.)
                     const bool past_image = rva >= k->layout.size_of_image;
-                    if (past_image && !own_copy(r.base + static_cast<std::uintptr_t>(rva))) continue;
+                    if (past_image && !guarded && !own_copy(r.base + static_cast<std::uintptr_t>(rva))) continue;
                     if (!still_mapped(r)) break;  // unloaded under the walk: another image's page
                     reported_pages().insert(key);
                     close_exec_page(r, static_cast<std::uint32_t>(rva), m.Protect, past_image);
