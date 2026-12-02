@@ -1165,10 +1165,11 @@ SCENARIOS = [
     # it is renamed). The image is the one that was judged, its file is the same file under another
     # name: the record stays with it. A record dropped for the name left the library with none while it
     # was judged again as an image no hook had recorded — and a thread that started in it meanwhile
-    # closed the game.
+    # closed the game. What must not be said is said of this library under its new name: any other image
+    # the walk happens to record ahead of a hook is not this scenario's business.
     _sc(id="module_renamed_in_use", kind="legit", module="hidden_images", os=WIN, needs_ffm=True, guard="allow",
         timeout=90, title="Файл загруженной библиотеки переименован (обновление на ходу), в ней стартуют потоки",
-        marker="TARGET did ffm-rename-loaded", quiet=[r"\[Mebet\] image no hook recorded"],
+        marker="TARGET did ffm-rename-loaded", quiet=[r"\[Mebet\] image no hook recorded.*inuse-\d+\.dll\.old"],
         build=lambda ctx, native, jar: dict(action="ffm-rename-loaded 12", iters=2)),
     # The icon or the version of an unsigned file, read as a file dialog does: the file is mapped as an
     # image that can run no code (LoadLibraryEx AS_IMAGE_RESOURCE) — no module to judge.
