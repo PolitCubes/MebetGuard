@@ -51,7 +51,9 @@ set(MEBET_JNI_INCLUDES "${MEBET_JNI_INCLUDE}" "${MEBET_JNI_INCLUDE}/${MEBET_JNI_
 # --- Target OS / architecture for the generated tables ------------------------------------
 if(WIN32)
     set(MEBET_OS windows)
-    string(TOLOWER "${CMAKE_GENERATOR_PLATFORM}${CMAKE_VS_PLATFORM_NAME}" _plat)
+    # The Visual Studio generator names the arch (-A); with Ninja it is the compiler's own, set by the
+    # developer environment it runs in (vcvarsall x64_arm64): ARM64 has 8-byte pointers like x64.
+    string(TOLOWER "${CMAKE_GENERATOR_PLATFORM}${CMAKE_VS_PLATFORM_NAME}${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" _plat)
     if(_plat MATCHES "arm64")
         set(MEBET_ARCH arm64)
     elseif(_plat MATCHES "win32" OR CMAKE_SIZEOF_VOID_P EQUAL 4)
@@ -78,6 +80,15 @@ else()
     endif()
 endif()
 message(STATUS "Mebet: ${MEBET_OS}/${MEBET_ARCH}, build kind ${MEBET_BUILD_KIND}")
+
+# x86: keep frame pointers (/Oy-) in everything the guard links. Who asked for memory is told by walking
+# the caller's frames (the EBP chain), and with /O2 an x86 compiler omits them. The Visual Studio
+# generator passes /Oy- by itself (an MSBuild default), Ninja does not: an x86 guard built with it could
+# not name the module behind an allocation and closed an honest game at start with foreign_code (215).
+if(MSVC AND MEBET_ARCH STREQUAL "x86")
+    string(APPEND CMAKE_C_FLAGS " /Oy-")
+    string(APPEND CMAKE_CXX_FLAGS " /Oy-")
+endif()
 
 # The JNI/JVMTI calling convention is the machine's (__stdcall on Windows x86), and the headers
 # decide it: a 64-bit JDK's jni.h there declares JNICALL empty (jni_md.h is picked by arch), so an

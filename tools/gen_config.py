@@ -419,7 +419,8 @@ def main():
     h.append("inline constexpr const char* kBuildKind = %s;" % c_str(a.kind))
     h.append("inline constexpr bool kTestBuild = %s;" % ("true" if a.kind in ("test", "devtest") else "false"))
     h.append("inline constexpr const char* kVersion = %s;" % c_str(a.version))
-    h.append("inline constexpr const char* kCommit = %s;" % c_str(a.commit))
+    # No commit here: this header is in most sources, and a value that changes with every commit made
+    # each of them new to the compiler cache (CI). The commit is in the version resource (mebet_version.h).
     h.append("inline constexpr const char* kErrorsDsn = %s;" % c_str(rep["errors_dsn"]))
     h.append("inline constexpr const char* kReportsDsn = %s;" % c_str(rep["reports_dsn"]))
     for k, v in limits.items():
