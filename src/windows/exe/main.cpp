@@ -124,6 +124,10 @@ bool read_all(HANDLE f, std::string& out) {
 // suspended, inside a job that ends the game with it, keeps no more than SYNCHRONIZE |
 // PROCESS_QUERY_LIMITED_INFORMATION on it, lets it run and hands its exit code back. The game itself
 // lets nobody hold more (scan/handles.cpp has no exception for the parent any more).
+// While it creates the game this process holds that full handle itself: whatever is loaded into it then
+// is next to the game. So before it creates anything it lets in Windows' own libraries only
+// (only_system_libraries) — Windows brings a library of its extension points into whoever calls
+// CreateProcess.
 constexpr wchar_t kGameStageVar[] = L"MEBET_GAME_STAGE";
 
 bool game_stage() {
@@ -142,6 +146,7 @@ HANDLE inheritable(DWORD which) {
 }
 
 [[noreturn]] void run_launcher_stage(const std::wstring& exe) {
+    mebet::win::only_system_libraries();  // first: nothing of anyone else's is in here when the game is created
     SetEnvironmentVariableW(kGameStageVar, L"1");
     // Only the standard handles go to the game: the launcher's log pipes, nothing else this process has.
     const HANDLE std_in = inheritable(STD_INPUT_HANDLE), std_out = inheritable(STD_OUTPUT_HANDLE),
