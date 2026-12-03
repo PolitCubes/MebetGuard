@@ -248,6 +248,15 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     g_thread_hooks_ready.store(true);
     game_window::configure(win::wide(ctx.args.window_title), win::wide(ctx.args.window_icon), boot->exe_module);
 
+    // Who already holds the game open, before the JVM runs a line of it: a handle given when the process
+    // was created is there from the very start. Before the worker: the sweep keeps state of its own
+    // between runs.
+    {
+        timing::Scope scope(config::Module::foreign_handles);
+        handles::sweep();
+    }
+    stop_if_closing();
+
     const unsigned sweep = config::opt::sweep_interval_ms;
     guard::add_periodic("memory", sweep, &scan::memory_sweep, config::Module::foreign_exec_memory);
     guard::add_periodic("threads", sweep, &scan::thread_sweep, config::Module::foreign_threads);

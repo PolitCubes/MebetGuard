@@ -255,18 +255,56 @@ HOLD_SECONDS = 35  # longer than every "guard thread is silent" limit of the wat
 
 def probe_hold_process(pid, proc):
     """The whole game is paused and let go again: Suspend / Resume in Process Explorer or Resource
-    Monitor, a launcher that pauses the game, a dump tool. Done with the handle the parent got
-    when it started the game. Nothing in the game is touched: every thread stops and continues."""
+    Monitor, a dump tool. The game is opened by its id with PROCESS_SUSPEND_RESUME — as an
+    administrator, as those tools run: the game's DACL gives the user no such right, and the harness's
+    own handle is on the wrapper's first stage, not on the game. Nothing in the game is touched: every
+    thread stops and continues."""
     import ctypes
-    ntdll = ctypes.WinDLL("ntdll")
-    ntdll.NtSuspendProcess.argtypes = [ctypes.c_void_p]
-    ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
-    status = ntdll.NtSuspendProcess(proc.handle)
-    if status != 0:
-        return "PROBE hold failed (NtSuspendProcess 0x%08X)" % (status & 0xFFFFFFFF)
-    time.sleep(HOLD_SECONDS)
-    ntdll.NtResumeProcess(proc.handle)
-    return "PROBE process held for %d s and resumed" % HOLD_SECONDS
+
+    def hold():
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtSuspendProcess.argtypes = [ctypes.c_void_p]
+        ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
+        h = k32.OpenProcess(0x0800, 0, pid)  # PROCESS_SUSPEND_RESUME
+        if not h:
+            return "PROBE hold failed (OpenProcess error %d)" % ctypes.get_last_error()
+        try:
+            status = ntdll.NtSuspendProcess(h)
+            if status != 0:
+                return "PROBE hold failed (NtSuspendProcess 0x%08X)" % (status & 0xFFFFFFFF)
+            time.sleep(HOLD_SECONDS)
+            ntdll.NtResumeProcess(h)
+            return "PROBE process held for %d s and resumed" % HOLD_SECONDS
+        finally:
+            k32.CloseHandle(h)
+    return winpriv.as_other("admin", hold)
+
+
+def probe_parent_read(pid, proc):
+    """The game's parent — the launcher, or a program that started the game itself — reads the game's
+    memory with the handle CreateProcess gave it: a value the game put in native memory, at the address
+    it printed. The proof is the value itself: a handle on any other process reads something else."""
+    import ctypes
+    m = _wait_line(proc, r"TARGET secret ([0-9a-f]+) ([0-9a-f]+)", 60)
+    if not m:
+        return "PROBE parent read: the game never got to its secret"
+    addr, want = int(m.group(1), 16), int(m.group(2), 16)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.ReadProcessMemory.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+                                      ctypes.POINTER(ctypes.c_size_t)]
+    buf = ctypes.c_uint64(0)
+    got = ctypes.c_size_t(0)
+    ok = k32.ReadProcessMemory(ctypes.c_void_p(proc.handle), ctypes.c_void_p(addr), ctypes.byref(buf), 8,
+                               ctypes.byref(got))
+    if ok and got.value == 8 and buf.value == want:
+        return "PROBE parent read the game's memory (secret %x)" % want
+    if ok:
+        return "PROBE parent read failed (another process: %x, not the secret)" % buf.value
+    return "PROBE parent read failed (error %d)" % ctypes.get_last_error()
 
 
 def probe_remote_code(pid, proc):
@@ -692,7 +730,7 @@ def probe_image_exec_page_guarded(pid, proc):
 PROBES = {"open_process": probe_open_process, "hold_process": probe_hold_process, "remote_code": probe_remote_code,
           "hold_all_but_spinner": probe_hold_all_but_spinner, "remote_code_moving": probe_remote_code_moving,
           "hold_handle": probe_hold_handle, "image_patch": probe_image_patch, "image_exec_page": probe_image_exec_page,
-          "image_exec_page_guarded": probe_image_exec_page_guarded,
+          "image_exec_page_guarded": probe_image_exec_page_guarded, "parent_read": probe_parent_read,
           "open_process_read": probe_open_process_read,
           "extension:appinit": probe_extension("appinit"), "extension:appcert": probe_extension("appcert")}
 
@@ -1142,7 +1180,7 @@ SCENARIOS = [
         build=lambda ctx, native, jar: dict(action="ffm-benign")),
     # The whole process paused for longer than the watchdog's limits and resumed: nobody stopped
     # the guard's threads on their own, so the game must go on.
-    _sc(id="process_hold", kind="legit", module="guard_watchdog", os=WIN, guard="allow", timeout=90,
+    _sc(id="process_hold", kind="legit", module="guard_watchdog", os=WIN, guard="allow", timeout=90, needs_admin=True,
         title="Пауза всего процесса на %d с и продолжение" % HOLD_SECONDS, marker="PROBE process held",
         probe="hold_process", build=lambda ctx, native, jar: dict(action="none", iters=40)),
     # Libraries of the game's own Java loaded and unloaded all the time while the memory sweep
@@ -1576,6 +1614,24 @@ SCENARIOS = [
         marker="PROBE open-process granted", probe="open_process", proof=[r"PROBE open-process denied"],
         privs="game_other", expect=_dacl_expect,
         build=lambda ctx, native, jar: dict(action="none", iters=16)),
+    # The game's parent with the handle CreateProcess gave it (ТЗ §7). Through the wrapper the parent's
+    # handle is on its first stage, never on the game: the read gets nothing.
+    _sc(id="foreign_handles_parent", kind="attack", module="foreign_handles", os=WIN, guard="neutralize",
+        title="Родитель игры (лаунчер) читает её память хэндлом от CreateProcess",
+        marker="PROBE parent read the game's memory", probe="parent_read",
+        proof=[r"PROBE parent read failed"],
+        build=lambda ctx, native, jar: dict(action="secret", iters=16)),
+    # A program that starts the wrapper itself and puts a first stage's mark into the environment, so that
+    # the started process is the game and the full handle CreateProcess gave is on the game. The mark
+    # names this test process, as a first stage names itself (its process id) — but a process is the game
+    # only when its parent is the wrapper's own executable. What starts is a first stage like any other,
+    # the handle is on that stage: the read gets nothing.
+    _sc(id="foreign_handles_direct", kind="attack", module="foreign_handles", os=WIN, guard="neutralize",
+        title="Своя программа запускает стража с меткой первой стадии и читает память хэндлом от CreateProcess",
+        marker="PROBE parent read the game's memory", probe="parent_read",
+        proof=[r"PROBE parent read failed"],
+        build=lambda ctx, native, jar: dict(action="secret", iters=16,
+                                            extra_env={"MEBET_GAME_STAGE": str(os.getpid())})),
     _sc(id="process_dacl_read", kind="attack", module="process_dacl", os=WIN, guard="neutralize",
         title="Чужая программа открывает процесс только на чтение памяти (внешний ESP)",
         marker="PROBE open-process-read granted", probe="open_process_read",

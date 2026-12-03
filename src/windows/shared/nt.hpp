@@ -17,6 +17,8 @@
 #include <windows.h>
 #include <winternl.h>
 
+#include <string>
+
 namespace mebet::nt {
 
 constexpr NTSTATUS kStatusSuccess = 0x00000000L;
@@ -215,5 +217,10 @@ struct Api {
 
 // Resolves the table on first use; never fails (missing entries stay nullptr).
 const Api& api();
+
+// The executable of a process as the kernel names it — an NT path, the one the process was created
+// from — by the process's id (SystemProcessIdInformation). No handle on the process is needed, so it
+// answers for a process the caller may not open. Empty when the system does not say.
+std::wstring image_name_by_pid(ULONG_PTR pid);
 
 }  // namespace mebet::nt

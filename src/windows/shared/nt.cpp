@@ -47,4 +47,27 @@ const Api& api() {
     return a;
 }
 
+std::wstring image_name_by_pid(ULONG_PTR pid) {
+    const auto f = api().NtQuerySystemInformation;
+    if (!f) return std::wstring();
+    struct {
+        HANDLE process_id;
+        UNICODE_STRING image_name;
+    } info{};
+    std::wstring buf(1024, L'\0');
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        info.process_id = reinterpret_cast<HANDLE>(pid);
+        info.image_name.Length = 0;
+        info.image_name.MaximumLength = static_cast<USHORT>(buf.size() * sizeof(wchar_t));
+        info.image_name.Buffer = &buf[0];
+        const NTSTATUS s = f(88 /* SystemProcessIdInformation */, &info, sizeof(info), nullptr);
+        if (ok(s)) return std::wstring(buf.data(), info.image_name.Length / sizeof(wchar_t));
+        if (s != kStatusInfoLengthMismatch || info.image_name.MaximumLength <= buf.size() * sizeof(wchar_t) ||
+            info.image_name.MaximumLength > 0x7FFE)
+            return std::wstring();
+        buf.assign(info.image_name.MaximumLength / sizeof(wchar_t) + 1, L'\0');
+    }
+    return std::wstring();
+}
+
 }  // namespace mebet::nt

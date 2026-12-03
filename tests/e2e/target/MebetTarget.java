@@ -120,6 +120,17 @@ public class MebetTarget {
             } else if (action.startsWith("jit-hot ")) {
                 long ms = Long.parseLong(action.substring("jit-hot ".length()).trim());
                 System.out.println("TARGET did jit-hot " + jitHot(ms));
+            } else if (action.equals("secret")) {
+                // A value in native memory and its address, for a program that reads the game's memory
+                // (the parent-handle scenarios): it proves the read reached this very process.
+                java.lang.reflect.Field f = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+                f.setAccessible(true);
+                Object unsafe = f.get(null);
+                long addr = (Long) unsafe.getClass().getMethod("allocateMemory", long.class).invoke(unsafe, 8L);
+                long value = 0x4d6562657453L ^ System.nanoTime();
+                unsafe.getClass().getMethod("putLong", long.class, long.class).invoke(unsafe, addr, value);
+                System.out.println("TARGET secret " + Long.toHexString(addr) + " " + Long.toHexString(value));
+                System.out.println("TARGET did secret");
             } else if (action.startsWith("ffm-")) {
                 // Java 22+ only: the class is built only when the JDK has the FFM API.
                 Class<?> ffm = Class.forName("MebetFfm");
