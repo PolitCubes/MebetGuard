@@ -325,6 +325,76 @@ def gen_hashes(config_dir, target_os, arch):
     return ordered, profiles
 
 
+# Options no entry of jvm_options.json may allow, even by a prefix that covers them: agents,
+# attach, other JVM libraries, classes put before the game's, options read from files, commands
+# the JVM runs, diagnostics that open the VM, and the ways to start a program other than by its
+# main class (the guard closes those before it looks at the list: src/common/jvm_args.cpp). The
+# allowlist cannot be widened into them by mistake.
+NEVER_JVM = (
+    "-jar", "-m", "--module", "--source",
+    "-javaagent", "-agentpath", "-agentlib", "-Xrun", "-Xdebug", "-Xbootclasspath", "-Xshare",
+    "--patch-module", "--upgrade-module-path", "--module-path", "-p", "--limit-modules",
+    "-XX:+EnableDynamicAgentLoading", "-XX:-DisableAttachMechanism", "-XX:+StartAttachListener",
+    "-Djdk.attach", "-XX:VMOptionsFile", "-XX:Flags", "-XXaltjvm", "-J-XXaltjvm", "-Dsun.boot.library.path",
+    "-Djava.system.class.loader", "-Djava.security.manager", "-XX:+UnlockDiagnosticVMOptions",
+    "-XX:+EnableJVMCI", "-XX:+UseJVMCICompiler", "-XX:OnError", "-XX:OnOutOfMemoryError", "-XX:CompileCommand",
+    "-XX:SharedArchiveFile", "-XX:AOTCache", "-XX:+StartFlightRecording", "-XX:StartFlightRecording",
+    "-Dcom.sun.management", "-Djava.rmi.server", "-Djdk.internal",
+)
+JVM_VALUES = ("any", "size", "int")
+
+
+def gen_jvm_options(cfg, kind):
+    """Rows (option, match, value, next value) of the JVM option allowlist (ТЗ §4)."""
+    check_keys(cfg, "jvm_options.json", ["options", "test"])
+    sections = [("options", cfg["options"])]
+    if kind in ("test", "devtest"):
+        sections.append(("test", cfg["test"]))
+    rows = []
+    seen = set()
+    for name, entries in sections:
+        for i, e in enumerate(entries):
+            where = "jvm_options.json %s[%d]" % (name, i)
+            check_keys(e, where, ["why"], ["arg", "prefix", "value", "next"])
+            if ("arg" in e) == ("prefix" in e):
+                fail("%s: exactly one of 'arg' and 'prefix'" % where)
+            text = e.get("arg") or e.get("prefix")
+            if not isinstance(text, str) or not text.startswith("-"):
+                fail("%s: an option starts with '-'" % where)
+            for never in NEVER_JVM:
+                # An exact option that is one of them, or a prefix that would let one through.
+                if text.startswith(never) or ("prefix" in e and never.startswith(text)):
+                    fail("%s: '%s' covers '%s', which no build may allow" % (where, text, never))
+            if "prefix" in e:
+                if "next" in e:
+                    fail("%s: a prefix takes 'value', not 'next'" % where)
+                if e.get("value") not in JVM_VALUES:
+                    fail("%s: value must be one of %s" % (where, JVM_VALUES))
+                match = "prefix"
+                rows.append((text, match, e["value"], None))
+            elif "next" in e:
+                if "value" in e:
+                    fail("%s: an option with 'next' takes no 'value'" % where)
+                match = "next"
+                nxt = e["next"]
+                if nxt == "any":
+                    rows.append((text, match, "any", None))
+                elif isinstance(nxt, list) and nxt and all(isinstance(v, str) and v for v in nxt):
+                    for v in nxt:
+                        rows.append((text, match, "none", v))
+                else:
+                    fail("%s: next must be \"any\" or a list of exact values" % where)
+            else:
+                if "value" in e:
+                    fail("%s: an exact option takes no 'value'" % where)
+                match = "exact"
+                rows.append((text, match, "none", None))
+            if (text, match) in seen:
+                fail("%s: '%s' is listed twice" % (where, text))
+            seen.add((text, match))
+    return rows
+
+
 def read_dsn_file(path):
     """Non-empty DSNs from the file CMake writes out of the build environment."""
     out = {}
@@ -366,6 +436,7 @@ def main():
     cfg_dir = a.config
     modules, options = gen_modules(load(os.path.join(cfg_dir, "modules.json")), a.kind)
     reasons = gen_reasons(load(os.path.join(cfg_dir, "exit_codes.json")))
+    jvm_options = gen_jvm_options(load(os.path.join(cfg_dir, "jvm_options.json")), a.kind)
     rep = load(os.path.join(cfg_dir, "reporting.json"))
     check_keys(rep, "reporting.json", ["errors_dsn", "reports_dsn", "limits"])
     limits = rep["limits"]
@@ -427,6 +498,14 @@ def main():
         if not isinstance(v, int) or v <= 0:
             fail("reporting.json limits.%s must be a positive int" % k)
         h.append("inline constexpr unsigned kLimit_%s = %du;" % (k, v))
+    h.append("// Allowed JVM options (config/jvm_options.json): one row per option, per allowed value of an")
+    h.append("// option that takes one.")
+    h.append("inline constexpr JvmOptionDef kJvmOptions[] = {")
+    for text, match, value, nxt in jvm_options:
+        h.append("    { %s, OptMatch::%s, OptValue::%s, %s }," % (
+            c_str(text), match, "integer" if value == "int" else value, c_str(nxt) if nxt is not None else "nullptr"))
+    h.append("};")
+    h.append("inline constexpr unsigned kJvmOptionCount = %d;" % len(jvm_options))
     h.append("}  // namespace mebet::config")
     write(os.path.join(a.out, "mebet_config.hpp"), "\n".join(h) + "\n")
 

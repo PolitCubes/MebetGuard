@@ -25,6 +25,7 @@
 |---|---|
 | `env_hardening`, `extension_point_disable` | `shared/hardening.cpp` |
 | `jvm_launch` | `launch/launch.cpp` |
+| `jvm_options` | `src/common/jvm_args.cpp` (сверка со списком `config/jvm_options.json`), `launch/launch.cpp` и `src/posix/agent/entry.cpp` (`check_agent_args`) |
 | `startup_self_check` | `scan/scans.cpp` (`startup_check`), `entry.cpp` (`check_jvm_library`) |
 | `proxy_dll` | `launch/launch.cpp` (`check_files`) |
 | `module_trust` | `hooks/load_gate.cpp` (решение в потоке загрузки), `trust/*` (правила) |

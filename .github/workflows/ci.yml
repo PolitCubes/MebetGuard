@@ -369,7 +369,7 @@ jobs:
     with:
       group: "атаки на запуск: JVM и точки расширения ОС"
       shards: >-
-        [{"name": "start", "features": ["env_hardening_jto", "env_hardening_jdk", "jvm_agents_javaagent", "jvm_agents_agentpath", "appcert_dll", "appinit_dll"]},
+        [{"name": "start", "features": ["env_hardening_jto", "env_hardening_jdk", "env_hardening_aot", "jvm_agents_javaagent", "jvm_agents_agentpath", "jvm_options_unlisted", "jvm_options_after_jar", "jvm_options_source_file", "jvm_options_source_option", "jvm_options_value_is_option", "appcert_dll", "appinit_dll"]},
          {"name": "dev-mode", "features": ["dev_mode"], "variant": "prod", "extra": "--expect-dev-mode"}]
 
   e2e-win-code:
@@ -566,7 +566,7 @@ jobs:
             run -k 'not dev_mode' --guard "$(guard dev)" || status=1
             # The release build — what players get — on the start scenarios (no dev-mode modules off).
             echo "::group::prod build"
-            MEBET_BUILD=prod run -k 'clean_launch or env_hardening or jvm_agents' --guard "$(guard prod)" || status=1
+            MEBET_BUILD=prod run -k 'clean_launch or env_hardening or jvm_agents or jvm_options' --guard "$(guard prod)" || status=1
             echo "::endgroup::"
           fi
           exit $status

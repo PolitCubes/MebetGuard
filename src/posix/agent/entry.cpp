@@ -213,7 +213,19 @@ void report_libraries() {
 
 void check_agent_args(const jvmargs::Inspection& in, std::vector<int>& remove) {
     for (const auto& f : in.findings) {
-        if (f.kind == jvmargs::Kind::report_only) continue;
+        if (f.kind == jvmargs::Kind::unlisted) {
+            // An option config/jvm_options.json does not allow. Only its name goes out: the value
+            // may be a path with the user's name in it.
+            report::Event ev;
+            ev.type = "close.jvm_option";
+            ev.title = "Closed: Java option outside the allowed list: " + truncate_utf8(f.target, 120);
+            JsonWriter w;
+            w.begin_object().field("option", truncate_utf8(f.target, 200)).end_object();
+            ev.extra_json = w.take();
+            ev.fingerprint = {ev.type, f.target};
+            signal(config::Module::jvm_options, config::Reason::foreign_agent_arg, f.target, std::move(ev));
+            continue;
+        }
         const bool own = (f.kind == jvmargs::Kind::agent_path || f.kind == jvmargs::Kind::agent_lib) &&
                          (f.target == g_agent_path || f.target + ".so" == g_agent_path || f.target + ".dylib" == g_agent_path);
         if (own) {
