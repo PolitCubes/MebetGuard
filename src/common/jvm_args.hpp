@@ -9,10 +9,11 @@
 // module judges (agents, attach, JVM libraries from elsewhere) or an entry of the built-in
 // allowlist (config/jvm_options.json); anything else is `unlisted`, for the jvm_options module.
 //
-// The options are read exactly as far as the JDK reads them: up to the first argument without
-// '-'. So -jar does not end them (the JDK goes on to the jar itself), and it is not on the list
-// either, like -m and --module: the launcher starts the game by its main class and nothing else.
-// A file of source code where the main class goes (java Program.java) is refused the same way.
+// The options are read exactly as the JDK reads them: up to the first argument without '-', and
+// an option's value is the next argument only when that one does not start with '-'. So -jar does
+// not end them (the JDK goes on to the jar itself). The launcher starts the game by its main class
+// and nothing else: -jar, -m, --module, --source and a file of source code where the main class
+// goes (java Program.java) are refused before the list is looked at, whatever it says.
 #pragma once
 
 #include <string>
@@ -30,7 +31,7 @@ enum class Kind {
     options_file,     // -XX:VMOptionsFile=, -XX:Flags= — options read from a file
     jvm_location,     // -XXaltjvm=, -Dsun.boot.library.path= — JVM libraries from elsewhere
     unlisted,         // any other option that config/jvm_options.json does not allow; a program named
-                      // by anything but its main class: -jar, -m, --module, a source file
+                      // by anything but its main class: -jar, -m, --module, --source, a source file
 };
 
 struct Finding {

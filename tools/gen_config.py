@@ -331,7 +331,7 @@ def gen_hashes(config_dir, target_os, arch):
 # main class (the guard closes those before it looks at the list: src/common/jvm_args.cpp). The
 # allowlist cannot be widened into them by mistake.
 NEVER_JVM = (
-    "-jar", "-m", "--module",
+    "-jar", "-m", "--module", "--source",
     "-javaagent", "-agentpath", "-agentlib", "-Xrun", "-Xdebug", "-Xbootclasspath", "-Xshare",
     "--patch-module", "--upgrade-module-path", "--module-path", "-p", "--limit-modules",
     "-XX:+EnableDynamicAgentLoading", "-XX:-DisableAttachMechanism", "-XX:+StartAttachListener",

@@ -25,8 +25,8 @@ JVM вместо `javaw.exe`, **одна библиотека-агент** ра�
 читается, сервера решений нет.
 
 **До запуска игры (Windows)**
-- закалка окружения: чистятся `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS`,
-  `JAVA_OPTIONS`, `JAVA_OPTS`, `_JAVA_OPTS`, `CLASSPATH` и переменные загрузчика Vulkan,
+- закалка окружения: чистятся `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `JDK_AOT_VM_OPTIONS`,
+  `_JAVA_OPTIONS`, `JAVA_OPTIONS`, `JAVA_OPTS`, `_JAVA_OPTS`, `CLASSPATH` и переменные загрузчика Vulkan,
   безопасный порядок поиска DLL, отключены точки расширения (AppInit_DLLs, глобальные хуки);
 - exe импортирует только `kernel32`; агент проверяется по вшитому хэшу перед загрузкой;
 - дев-режим Windows (тестовая подпись, режим отладки, выключенная проверка кода, отладка
@@ -37,7 +37,7 @@ JVM вместо `javaw.exe`, **одна библиотека-агент** ра�
   natives, чужие `-agentpath` / `-agentlib` / `-javaagent` / `-Xrun` — закрыть;
 - опции JVM — только из вшитого списка (`config/jvm_options.json`: опции профилей и лаунчера); любая
   другая опция до главного класса (`-Xbootclasspath/a`, `-Djava.system.class.loader`, `--patch-module`, …)
-  и запуск не главным классом (`-jar`, `-m`, исходник `.java`) — закрыть (Windows, Linux, macOS);
+  и запуск не главным классом (`-jar`, `-m`, `--source`, исходник `.java`) — закрыть (Windows, Linux, macOS);
 - всё, что попало в процесс раньше агента: модули, исполняемая память, потоки.
 
 **Во время игры (Windows)**

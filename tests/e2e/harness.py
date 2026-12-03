@@ -111,6 +111,9 @@ class Ctx:
         # A program as source code to run (java … <file>). The extension is not in lower case on
         # purpose: the JDK tells a source file by its extension in any case.
         self.source_file = self.work / "MebetSourceMain.Java"
+        # The same program in a file whose name says nothing about it: with --source the JDK takes
+        # whatever stands where the main class goes for source code.
+        self.source_plain = self.work / "MebetSourceMain.txt"
         self.native = None  # filled by build_fixtures()
         self.extension = None  # the AppInit/AppCert helper exe
         self.extension_dll = None  # the library it registers (the same source)
@@ -752,6 +755,7 @@ def build_fixtures(ctx):
     # And a program that stays source code: the JDK compiles it itself when it is named where the
     # main class goes. Not compiled here.
     shutil.copyfile(HERE / "attacks" / "MebetSourceMain.java", ctx.source_file)
+    shutil.copyfile(HERE / "attacks" / "MebetSourceMain.java", ctx.source_plain)
 
     tmp = ctx.work / "marker"
     tmp.mkdir(parents=True, exist_ok=True)
@@ -990,6 +994,9 @@ def run_scenario(ctx, sc, mode, variant=(None, None)):
 #         program user / admin, for attacks from another program).
 # expect(game, other) -> overrides of {guard, proof, baseline} for one variant; baseline
 #         "works" (default) or "denied" (Windows itself stops the attack even without the guard).
+# refused: regexes of Java's own refusal. The JDK does not start this command line at all, so there
+#         is nothing to reproduce without the guard: the baseline shows the refusal and no game, the
+#         guarded run that the guard closes the line itself instead of handing it over to Java.
 # build(ctx, native, marker_jar) -> {jvm_args?, extra_env?, action?, iters?}.
 
 def _preload_path(native):
@@ -1022,6 +1029,7 @@ def _sc(**kw):
     kw.setdefault("needs_ffm", False)
     kw.setdefault("proof", [])
     kw.setdefault("quiet", [])
+    kw.setdefault("refused", [])
     kw.setdefault("privs", "game")
     kw.setdefault("ingame", False)         # the attack runs inside the started game (an action)
     kw.setdefault("needs_dev_mode", False)
@@ -1203,6 +1211,15 @@ SCENARIOS = [
         proof=[r"TARGET env JDK_JAVA_OPTIONS unset"],
         title="Чужой агент через JDK_JAVA_OPTIONS", marker="ATTACK agent premain ran",
         build=lambda ctx, native, jar: dict(extra_env={"JDK_JAVA_OPTIONS": _agent_env(jar)})),
+    # A third variable of the same kind: the JVM reads options from it when it writes an AOT cache
+    # (Java 25+), and nothing reads it in an ordinary start — the options that start that step are not
+    # on the list. So no agent can be shown to run here. What is shown is the variable itself: without
+    # the guard it is in the game's environment, through the guard it is gone, like the two above.
+    _sc(id="env_hardening_aot", kind="attack", module="env_hardening", guard="neutralize",
+        proof=[r"TARGET env JDK_AOT_VM_OPTIONS unset"],
+        title="Переменная с опциями JVM доходит до игры: JDK_AOT_VM_OPTIONS (JVM читает её, когда пишет AOT-кэш)",
+        marker="TARGET env JDK_AOT_VM_OPTIONS set",
+        build=lambda ctx, native, jar: dict(extra_env={"JDK_AOT_VM_OPTIONS": _agent_env(jar)})),
     _sc(id="jvm_agents_javaagent", kind="attack", module="jvm_agents", guard="close:foreign_agent_arg",
         title="Чужой -javaagent (Java-агент)", marker="ATTACK agent premain ran",
         build=lambda ctx, native, jar: dict(jvm_args=[_agent(jar)])),
@@ -1235,6 +1252,24 @@ SCENARIOS = [
         title="Исходник .java вместо главного класса (JDK сам компилирует и запускает его)",
         marker="ATTACK source file ran",
         build=lambda ctx, native, jar: dict(jvm_args=["-cp", str(ctx.classes), str(ctx.source_file)])),
+    # The same program in a file whose name says nothing ("….txt"): with --source the JDK takes
+    # whatever stands where the main class goes for source code. The extension is only the JDK's
+    # shortcut for this option, so the option is one more way to name a program that is no main
+    # class, refused like -jar and -m. (After the file — the program's arguments, as above.)
+    _sc(id="jvm_options_source_option", kind="attack", module="jvm_options", guard="close:foreign_agent_arg",
+        title="Исходник через --source: файл с любым расширением (JDK сам компилирует и запускает его)",
+        marker="ATTACK source file ran",
+        build=lambda ctx, native, jar: dict(
+            jvm_args=["--source", str(ctx.java_feature), "-cp", str(ctx.classes), str(ctx.source_plain)])),
+    # An option standing where another option's value goes: "-cp <option>". The JDK takes the next
+    # argument for a value only when it does not start with "-" (java.c, IsOptionWithArgument), and
+    # such a line it does not start at all — the baseline shows its refusal. The guard reads the line
+    # the same way: -cp has no value, and what follows is an option, judged like any other. A guard
+    # that took that option for a class path handed the line over to Java without judging it.
+    _sc(id="jvm_options_value_is_option", kind="attack", module="jvm_options", guard="close:foreign_agent_arg",
+        title="Опция на месте значения другой (-cp <опция>): Java такую строку не запускает, страж закрывает её сам",
+        marker="ATTACK system class loader ran", refused=[r"-cp requires class path specification"],
+        build=lambda ctx, native, jar: dict(jvm_args=["-cp", "-Djava.system.class.loader=MebetMarkerLoader"])),
     # A library put into the process before any of the guard's code (LD_PRELOAD): its constructor runs
     # whatever happens — that is the proof it got in — and the game must not start after it.
     _sc(id="preload_foreign", kind="attack", module="posix_preload", os={"linux"}, needs_native=True,
@@ -1638,6 +1673,15 @@ def baseline_ok(sc, base, exp=None):
     An attack's own marker is always required: a technique's line alone ("queued", "done") does not
     show the attack got anywhere."""
     exp = exp or dict(baseline="works")
+    if sc["refused"]:
+        # Java does not start such a line: the run must show exactly that — its refusal in its own
+        # words and no game. A line that started after all means the scenario is wrong for this JDK.
+        if base["exit"] == 0 or has(base, "TARGET up") or attack_seen(sc, base):
+            return False, "ждали, что Java сама не запустит такую строку, а она запустилась (exit %s)" % base["exit"]
+        for rx in sc["refused"]:
+            if not re.search(rx, base["out"]):
+                return False, "Java отказала не так, как ждали (нет %r)" % rx
+        return True, "Java сама не запускает такую строку"
     if sc["corrupts_jvm"] and exp.get("baseline", "works") == "works":
         # TerminateThread leaves the JVM's own bookkeeping broken, so its exit code and whether it
         # reaches "TARGET exit" are the attack's doing, not the app's. The attack is proven to have

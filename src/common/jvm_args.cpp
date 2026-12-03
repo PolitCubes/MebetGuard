@@ -19,16 +19,24 @@ bool starts(std::string_view s, std::string_view p) { return s.size() >= p.size(
 // file to exist; that is not asked here — a file can appear after the check.
 bool names_source_file(std::string_view a) { return a.size() >= 5 && iequals_ascii(a.substr(a.size() - 5), ".java"); }
 
-// Options that take their value as the next argument (JDK java.c IsWhiteSpaceOption).
+// Options that take their value as the next argument (JDK java.c IsWhiteSpaceOption). Not here:
+// -m, --module and --source, which name the program and are refused before the list is looked at.
 bool takes_separate_value(std::string_view a) {
     static const char* const kOpts[] = {
         "-cp", "-classpath", "--class-path", "-p", "--module-path", "--upgrade-module-path",
         "--add-modules", "--enable-native-access", "--limit-modules", "--add-exports", "--add-opens",
-        "--add-reads", "--patch-module", "--describe-module", "-d", "--source",
+        "--add-reads", "--patch-module", "--describe-module", "-d",
     };
     for (const char* o : kOpts)
         if (a == o) return true;
     return false;
+}
+
+// Whether the argument after argv[i] is that option's value, the way the JDK decides it (java.c,
+// IsOptionWithArgument): it is, unless it starts with '-'. Then the option has no value — the JDK
+// does not start such a line — and that argument is an option itself, judged like any other.
+bool value_follows(const std::vector<std::string>& argv, int i) {
+    return i + 1 < static_cast<int>(argv.size()) && !starts(argv[i + 1], "-");
 }
 
 std::string strip_options(std::string_view v, char sep) {
@@ -120,9 +128,9 @@ Inspection inspect(const std::vector<std::string>& argv) {
 
         if (a.empty()) continue;
         // The launcher starts the game by its main class from the class path. The JDK's other ways to
-        // name the program — a jar, a module, a file of source code — are not on the list: a jar's
-        // manifest opens packages and starts an agent with no option at all, and source code is
-        // compiled and run straight from a file that is none of the client's.
+        // name the program — a jar, a module, a file of source code — are refused here, whatever the
+        // list says: a jar's manifest opens packages and starts an agent with no option at all, and
+        // source code is compiled and run straight from a file that is none of the client's.
         if (a[0] != '-') {  // the main class; behind -jar, the jar
             if (names_source_file(a)) add(Kind::unlisted, "source file");
             r.first_app_arg = i;
@@ -132,6 +140,14 @@ Inspection inspect(const std::vector<std::string>& argv) {
             // Not the end of the options: the JDK reads them on, up to the jar itself (java.c,
             // ParseArguments), and so does this loop — an option there is judged like any other.
             add(Kind::unlisted, std::string(a));
+            continue;
+        }
+        if (a == "--source" || starts(a, "--source=")) {
+            // Source mode: the file where the main class goes is compiled and run whatever its name
+            // (the ".java" above is only the JDK's shortcut for this option). The options go on
+            // behind it; the release, when it is the next argument, is skipped as the JDK skips it.
+            add(Kind::unlisted, "--source");
+            if (a == "--source" && value_follows(argv, i)) ++i;
             continue;
         }
         const bool module_next = a == "-m" || a == "--module";
@@ -148,13 +164,14 @@ Inspection inspect(const std::vector<std::string>& argv) {
         if (takes_separate_value(a)) {
             // The option and its value are judged together: the allowlist names the values an
             // option like --add-opens may take; -cp takes any (the files are another layer's).
-            const bool has_value = i + 1 < static_cast<int>(argv.size());
+            // Without a value the option is not on the list at all.
+            const bool has_value = value_follows(argv, i);
             const std::string_view value = has_value ? std::string_view(argv[i + 1]) : std::string_view();
             if (!has_value || !allowed_value(a, value)) {
                 r.findings.push_back({Kind::unlisted, i, std::string(a) + (has_value ? " " + std::string(value) : ""),
                                       std::string(a)});
             }
-            ++i;
+            if (has_value) ++i;
             continue;
         }
 
