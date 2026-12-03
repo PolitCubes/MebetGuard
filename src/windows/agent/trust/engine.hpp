@@ -2,8 +2,22 @@
 // Copyright (c) 2026 PolitCubes
 // Module trust decision (ТЗ §6): the one place that says whether a file may run in the
 // game process. Order: denylist → collected list (hashes) → signatures (Microsoft rule,
-// trusted publishers, WHQL in the display driver folder). One decision per file, cached
-// in memory by FileId + size + mtime (ТЗ §5); nothing is written to disk.
+// trusted publishers, WHQL in the display driver folder). Nothing is written to disk.
+//
+// A decision is kept in memory, by FileId + size + mtime (ТЗ §5), only for a file nobody but an
+// administrator can change: on the system volume, owned by the system, with no right to write it, its
+// access list or its owner given to anyone else. Every mark a kept decision could be matched by — the
+// file's id, size and time, a sample of its bytes, its change journal number — a program of the same
+// user can keep or put back on a file it can write (the journal number stands still for as long as
+// anyone holds the file open); only the content says what the content is. So any other file — the
+// game's folder, a temporary one, another disk — is judged in full each time it is asked about: a file
+// loaded once costs nothing more, one loaded again costs its signature check again.
+//
+// The rule is asked of the file itself each time, when a decision is kept and when a kept one is used:
+// a file made anew under the old one's id, size and time belongs to whoever made it, and that is not
+// the system. The system volume alone, because any other can be taken out, changed and put back; and
+// it is known by its device, not by its serial number — whoever can change a volume elsewhere writes
+// any number on it.
 #pragma once
 
 #include <string>
@@ -26,6 +40,8 @@ struct FileFacts {
                                      // file overwritten in place (same id and size) is judged afresh.
     Sha256Digest sha256{};
     Signatures sigs;
+    bool jvm_agent = false;  // an allowed library that exports an entry point of a JVM agent
+                             // (trust/pe_file.hpp): read from the file, so it is one under any name
 };
 
 struct Decision {
@@ -42,6 +58,10 @@ void init_engine(const std::wstring& java_home);
 Decision decide(HANDLE file, const std::wstring& path_hint);
 // Decision for a file by path (mapped images found later, proxy-DLL check).
 Decision decide_path(const std::wstring& path);
+// The same, and the handle the file was judged through is the caller's to read on and close — what it
+// reads then is the file that was judged. INVALID_HANDLE_VALUE: the file did not open (the decision
+// says "unreadable").
+Decision decide_path(const std::wstring& path, HANDLE* judged);
 
 // SHA-256 of a whole file through a handle (reports, hash list).
 bool sha256_of(HANDLE file, Sha256Digest& out, std::uint64_t max_bytes);

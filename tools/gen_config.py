@@ -10,6 +10,12 @@ always built together.
 Usage:
     gen_config.py --config <dir> --out <dir> --kind release|test --os windows|linux|macos
                   --arch x64|x86|arm64|universal --version <x.y.z> [--commit <sha>]
+                  [--dsn-file <file>]
+
+--dsn-file: "errors_dsn=<dsn>" / "reports_dsn=<dsn>" lines that override the empty DSNs of
+config/reporting.json. CMake writes it from the MEBET_ERRORS_DSN / MEBET_REPORTS_DSN environment
+variables (CI: the GLITCHTIP_*_DSN repository secrets), so a DSN never lives in git. An empty or
+missing value keeps the channel silent.
 
 Writes:
     <out>/mebet_config.hpp      — modules, options, exit reasons, reporting, build info
@@ -321,8 +327,11 @@ def gen_hashes(config_dir, target_os, arch):
 
 # Options no entry of jvm_options.json may allow, even by a prefix that covers them: agents,
 # attach, other JVM libraries, classes put before the game's, options read from files, commands
-# the JVM runs, diagnostics that open the VM. The allowlist cannot be widened into them by mistake.
+# the JVM runs, diagnostics that open the VM, and the ways to start a program other than by its
+# main class (the guard closes those before it looks at the list: src/common/jvm_args.cpp). The
+# allowlist cannot be widened into them by mistake.
 NEVER_JVM = (
+    "-jar", "-m", "--module", "--source",
     "-javaagent", "-agentpath", "-agentlib", "-Xrun", "-Xdebug", "-Xbootclasspath", "-Xshare",
     "--patch-module", "--upgrade-module-path", "--module-path", "-p", "--limit-modules",
     "-XX:+EnableDynamicAgentLoading", "-XX:-DisableAttachMechanism", "-XX:+StartAttachListener",
@@ -386,6 +395,22 @@ def gen_jvm_options(cfg, kind):
     return rows
 
 
+def read_dsn_file(path):
+    """Non-empty DSNs from the file CMake writes out of the build environment."""
+    out = {}
+    if not os.path.exists(path):
+        return out
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            key, sep, value = line.strip().partition("=")
+            if not sep or key not in ("errors_dsn", "reports_dsn"):
+                continue
+            value = value.strip()
+            if value:
+                out[key] = value
+    return out
+
+
 def write(path, text):
     old = None
     if os.path.exists(path):
@@ -405,6 +430,7 @@ def main():
     ap.add_argument("--arch", required=True, choices=("x64", "x86", "arm64", "universal"))
     ap.add_argument("--version", required=True)
     ap.add_argument("--commit", default="")
+    ap.add_argument("--dsn-file", default="")
     a = ap.parse_args()
 
     cfg_dir = a.config
@@ -417,10 +443,16 @@ def main():
     check_keys(limits, "reporting.json limits",
                ["events_per_session", "inventory_per_session", "event_bytes", "string_chars",
                 "list_items", "memory_bytes", "input_report_interval_s"])
+    dsn_from = {k: "reporting.json" for k in ("errors_dsn", "reports_dsn")}
+    if a.dsn_file:
+        for k, v in read_dsn_file(a.dsn_file).items():
+            rep[k] = v
+            dsn_from[k] = "the build environment"
     for dsn_key in ("errors_dsn", "reports_dsn"):
         dsn = rep[dsn_key]
+        # The DSN itself is never printed: it comes from a CI secret.
         if dsn and not re.fullmatch(r"https://[0-9a-f]+@[A-Za-z0-9.\-]+(:\d+)?/\d+", dsn):
-            fail("reporting.json %s: expected https://<key>@<host>/<project id>" % dsn_key)
+            fail("%s %s: expected https://<key>@<host>/<project id>" % (dsn_from[dsn_key], dsn_key))
     roots = gen_roots(load(os.path.join(cfg_dir, "roots.json")), cfg_dir)
     pubs, signers = gen_publishers(load(os.path.join(cfg_dir, "publishers.json")), roots)
     deny = gen_denylist(load(os.path.join(cfg_dir, "denylist.json")))
@@ -458,7 +490,8 @@ def main():
     h.append("inline constexpr const char* kBuildKind = %s;" % c_str(a.kind))
     h.append("inline constexpr bool kTestBuild = %s;" % ("true" if a.kind in ("test", "devtest") else "false"))
     h.append("inline constexpr const char* kVersion = %s;" % c_str(a.version))
-    h.append("inline constexpr const char* kCommit = %s;" % c_str(a.commit))
+    # No commit here: this header is in most sources, and a value that changes with every commit made
+    # each of them new to the compiler cache (CI). The commit is in the version resource (mebet_version.h).
     h.append("inline constexpr const char* kErrorsDsn = %s;" % c_str(rep["errors_dsn"]))
     h.append("inline constexpr const char* kReportsDsn = %s;" % c_str(rep["reports_dsn"]))
     for k, v in limits.items():
@@ -539,6 +572,9 @@ def main():
     if missing:
         print("gen_config: warning: no native hash list for profile(s) %s — their natives will be "
               "treated as unknown (ТЗ §6, run tools/snap_hashes.py)" % ", ".join(missing), file=sys.stderr)
+    print("gen_config: errors channel %s, reports channel %s"
+          % tuple(("on (DSN from %s)" % dsn_from[k]) if rep[k] else "off (no DSN)"
+                  for k in ("errors_dsn", "reports_dsn")), file=sys.stderr)
     print("gen_config: %d modules, %d reasons, %d roots, %d publishers (%d signers), %d denylist, %d hashes"
           % (len(modules), len(reasons), len(roots), len(pubs), len(signers), len(deny), len(hashes)),
           file=sys.stderr)

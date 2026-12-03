@@ -16,6 +16,7 @@
 #include "hooks/load_gate.hpp"
 #include "mebet_trust_data.hpp"
 #include "strings.hpp"
+#include "trust/pe_file.hpp"
 
 namespace mebet::trust {
 
@@ -28,12 +29,83 @@ struct State {
     std::vector<std::wstring> display_dirs;  // WHQL rule (ТЗ §6 «Правила сверки подписей»)
     FileIdentity self_id{}, exe_id{};
     bool self_known = false, exe_known = false;
+    std::wstring system_device;  // the volume Windows runs from, by its device: decisions are kept for it alone
     bool catalog_broken = false;
 };
 
 State& state() {
     static State* s = new State();
     return *s;
+}
+
+// --- Whose file it is (which decisions are kept) --------------------------------------------
+
+bool admin_sid(PSID sid) {
+    if (!sid || !IsValidSid(sid)) return false;
+    if (IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) return true;
+    // NT SERVICE\TrustedInstaller, the owner of Windows' own files.
+    static const DWORD kInstaller[] = {80, 956008885u, 3418522649u, 1831038044u, 1853292631u, 2271478464u};
+    const SID_IDENTIFIER_AUTHORITY nt_authority = SECURITY_NT_AUTHORITY;
+    if (std::memcmp(GetSidIdentifierAuthority(sid), &nt_authority, sizeof(nt_authority)) != 0 ||
+        *GetSidSubAuthorityCount(sid) != 6)
+        return false;
+    for (DWORD i = 0; i < 6; ++i)
+        if (*GetSidSubAuthority(sid, i) != kInstaller[i]) return false;
+    return true;
+}
+
+// Owner and access list of an open file, into `buf`. The loader's handle is not opened to read them:
+// then through a handle of that very file reopened for it.
+bool security_of(HANDLE file, std::vector<unsigned char>& buf) {
+    const SECURITY_INFORMATION what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    auto read = [&](HANDLE h) {
+        DWORD need = 0;
+        buf.resize(2048);
+        if (GetKernelObjectSecurity(h, what, buf.data(), static_cast<DWORD>(buf.size()), &need)) return true;
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || need > (1u << 20)) return false;
+        buf.resize(need);
+        return GetKernelObjectSecurity(h, what, buf.data(), need, &need) != 0;
+    };
+    if (read(file)) return true;
+    const HANDLE again = ReOpenFile(file, READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+    if (again == INVALID_HANDLE_VALUE) return false;
+    const bool ok = read(again);
+    CloseHandle(again);
+    return ok;
+}
+
+// Its owner and everyone its access list lets write the file behind this handle — its data, its access
+// list or its owner — is the system, the Administrators group or TrustedInstaller. Whatever cannot be
+// read or is not understood (no access list, an entry of another kind) counts as "someone else can".
+bool only_admins_write(HANDLE file) {
+    std::vector<unsigned char> buf;
+    if (!security_of(file, buf)) return false;
+    PSECURITY_DESCRIPTOR sd = buf.data();
+    PSID owner = nullptr;
+    BOOL defaulted = FALSE, present = FALSE;
+    PACL dacl = nullptr;
+    if (!GetSecurityDescriptorOwner(sd, &owner, &defaulted) || !admin_sid(owner)) return false;
+    if (!GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) || !present || !dacl) return false;
+    ACL_SIZE_INFORMATION info{};
+    if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation)) return false;
+    constexpr DWORD kChange = FILE_WRITE_DATA | FILE_APPEND_DATA | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    for (DWORD i = 0; i < info.AceCount; ++i) {
+        void* ace = nullptr;
+        if (!GetAce(dacl, i, &ace)) return false;
+        const auto* head = static_cast<const ACE_HEADER*>(ace);
+        if (head->AceFlags & INHERIT_ONLY_ACE) continue;        // for what is created under it, not for it
+        if (head->AceType == ACCESS_DENIED_ACE_TYPE) continue;  // takes access away
+        if (head->AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
+        auto* allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+        if ((allowed->Mask & kChange) && !admin_sid(&allowed->SidStart)) return false;
+    }
+    return true;
+}
+
+// Nobody but an administrator can change the content of this file: a decision about it may be kept,
+// and a kept one used for it (engine.hpp).
+bool content_stays(const State& st, HANDLE file) {
+    return !st.system_device.empty() && volume_device(file) == st.system_device && only_admins_write(file);
 }
 
 // --- Collected list: native libraries by SHA-256 (ТЗ §6) ---------------------------------
@@ -285,6 +357,10 @@ void init_engine(const std::wstring& java_home) {
     const DWORD self_err = GetLastError();
     s.exe_known = identity_of_path(win::module_path(nullptr), s.exe_id);
     const DWORD exe_err = GetLastError();
+    if (const HANDLE ntdll = open_read(win::image_system_dir() + L"\\ntdll.dll"); ntdll != INVALID_HANDLE_VALUE) {
+        s.system_device = volume_device(ntdll);
+        CloseHandle(ntdll);
+    }
     // Test builds: say when our own files cannot be identified — they would be refused next.
     if (config::kTestBuild && (!s.self_known || !s.exe_known)) {
         std::fprintf(stderr, "[Mebet] own identity: agent=%s (error %lu) exe=%s (error %lu) %s\n",
@@ -405,16 +481,16 @@ Decision decide(HANDLE file, const std::wstring& path_hint) {
     if (f.identity_known) {
         AcquireSRWLockShared(&st.lock);
         auto it = st.cache.find(f.identity);
-        // A cached verdict is reused only when the sampled fingerprint still matches: an unload and an
-        // in-place overwrite with cheat code of the same size (its mtime restorable with SetFileTime)
-        // keeps the id, but not this fingerprint, so it is verified again rather than let in. A 0
-        // fingerprint (nothing read) never matches — an unreadable file is re-judged, not waved through.
-        if (it != st.cache.end() && f.content_edge != 0 && it->second.facts.content_edge == f.content_edge) {
-            Decision cached = it->second;
-            ReleaseSRWLockShared(&st.lock);
-            return cached;
-        }
+        // Only files nobody but an administrator can change are kept here (see the end of this
+        // function), and a kept verdict is used only for such a file: one made anew under the same id,
+        // size and time is its maker's. The sampled fingerprint stays as a second look: a kept verdict
+        // is reused only while it still matches. A 0 fingerprint (nothing read) never matches — an
+        // unreadable file is re-judged, not waved through.
+        const bool kept = it != st.cache.end() && f.content_edge != 0 && it->second.facts.content_edge == f.content_edge;
+        Decision cached;
+        if (kept) cached = it->second;
         ReleaseSRWLockShared(&st.lock);
+        if (kept && content_stays(st, file)) return cached;
         if (st.self_known && f.identity == st.self_id) {
             d.verdict.allowed = true;
             d.verdict.trust = Trust::self;
@@ -503,26 +579,38 @@ Decision decide(HANDLE file, const std::wstring& path_hint) {
         v.rule = "timeout";
     }
 
-    if (f.identity_known && v.reason != config::Reason::verify_timeout) {
+    // What the library is, for the gate's last word on an allowed file (hooks/load_gate.cpp admit).
+    if (v.allowed) {
+        const pe::Bytes bytes(file);
+        f.jvm_agent = pe::exports_jvm_agent(bytes, pe::read_layout(bytes));
+    }
+
+    // Kept only for a file whose content cannot change under the verdict (engine.hpp).
+    if (f.identity_known && v.reason != config::Reason::verify_timeout && content_stays(st, file)) {
         AcquireSRWLockExclusive(&st.lock);
-        st.cache.emplace(f.identity, d);
+        st.cache.insert_or_assign(f.identity, d);
         ReleaseSRWLockExclusive(&st.lock);
     }
     return d;
 }
 
-Decision decide_path(const std::wstring& path) {
+Decision decide_path(const std::wstring& path, HANDLE* judged) {
     watchdog::SlowWork slow;  // the open itself can wait on a slow disk
-    HANDLE f = open_read(path);
-    if (f == INVALID_HANDLE_VALUE) {
+    *judged = open_read(path);
+    if (*judged == INVALID_HANDLE_VALUE) {
         Decision d;
         d.facts.path = path;
         d.verdict.allowed = false;
         d.verdict.rule = "unreadable";
         return d;
     }
-    Decision d = decide(f, path);
-    CloseHandle(f);
+    return decide(*judged, path);
+}
+
+Decision decide_path(const std::wstring& path) {
+    HANDLE f = INVALID_HANDLE_VALUE;
+    Decision d = decide_path(path, &f);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
     return d;
 }
 

@@ -6,10 +6,12 @@
 namespace mebet {
 
 // Java: each of these can smuggle -agentpath / -javaagent into the JVM. JAVA_TOOL_OPTIONS
-// is read by the JVM itself, JDK_JAVA_OPTIONS by the Java launcher (and by JLI inside the
-// wrapper); the rest are read by scripts and tools. CLASSPATH would add jars.
+// and _JAVA_OPTIONS are read by the JVM itself, JDK_AOT_VM_OPTIONS by a JVM that writes an AOT
+// cache (Java 25+), JDK_JAVA_OPTIONS by the Java launcher (and by JLI inside the wrapper); the
+// rest are read by scripts and tools. CLASSPATH would add jars.
 inline constexpr const char* kJavaEnvVars[] = {
-    "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVA_OPTIONS", "JAVA_OPTS", "_JAVA_OPTS", "CLASSPATH",
+    "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "JDK_AOT_VM_OPTIONS", "_JAVA_OPTIONS",
+    "JAVA_OPTIONS",      "JAVA_OPTS",        "_JAVA_OPTS",         "CLASSPATH",
 };
 
 // Vulkan loader: variables that add layers or drivers (Windows only, ТЗ §4 and §6).

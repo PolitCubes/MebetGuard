@@ -9,9 +9,9 @@
 //
 // Observability the oracle in run.py relies on (every line flushed):
 //   "TARGET up pid=<n>"      — the JVM reached main()
-//   "TARGET env <NAME> set|unset" — whether JAVA_TOOL_OPTIONS / JDK_JAVA_OPTIONS reached the game.
-//                              The proof of env_hardening: through the guard they must be gone,
-//                              whether or not this launch path would have read them.
+//   "TARGET env <NAME> set|unset" — whether JAVA_TOOL_OPTIONS / JDK_JAVA_OPTIONS / JDK_AOT_VM_OPTIONS
+//                              reached the game. The proof of env_hardening: through the guard they
+//                              must be gone, whether or not this launch path would have read them.
 //   "TARGET alive <i>"       — heartbeat i (the app is still running)
 //   "TARGET action: <a>"     — the in-process action is about to run: the game got that far.
 //                              A close before this line was not about the action at all.
@@ -21,6 +21,7 @@
 //                              the process it must be closed before this prints. For a legit
 //                              action (threads, JIT, a JDK library) it must print in both runs.
 //   "TARGET exit"            — the loop finished without the guard closing the process.
+//   "TARGET did spawn (exit <n>)" — action "spawn": the game started a program (cmd /c exit 0).
 //
 // Properties:
 //   -Dmebet.iters=<n>    heartbeats before a clean exit (default 8, ~2s at 250ms)
@@ -38,7 +39,7 @@ public class MebetTarget {
         // comes back to user mode to take a changed context. The main thread sleeps 250 ms per beat.
         System.out.println("TARGET up pid=" + pid + " tid=" + Thread.currentThread().threadId());
         System.out.flush();
-        for (String name : new String[] {"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"}) {
+        for (String name : new String[] {"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "JDK_AOT_VM_OPTIONS"}) {
             System.out.println("TARGET env " + name + (System.getenv(name) != null ? " set" : " unset"));
         }
         System.out.flush();
@@ -95,6 +96,13 @@ public class MebetTarget {
                 t.setDaemon(true);  // a live busy thread must not keep the game from ending
                 t.start();
                 System.out.println("TARGET did busy");
+            } else if (action.equals("spawn")) {
+                // The game starts a program, as a client does to open a folder or a link: on Windows
+                // that CreateProcess is where AppCertDlls are loaded, into the game (the creator).
+                String shell = System.getenv().getOrDefault("ComSpec", "cmd.exe");
+                Process p = new ProcessBuilder(shell, "/c", "exit", "0")
+                        .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+                System.out.println("TARGET did spawn (exit " + p.waitFor() + ")");
             } else if (action.startsWith("load-native ")) {
                 String path = action.substring("load-native ".length()).trim();
                 System.load(path);                       // a native library into the game by path

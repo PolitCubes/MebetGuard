@@ -1,11 +1,22 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 PolitCubes
 #
-# One group of Windows e2e scenarios (called from ci.yml, one call per group of meaning): every
-# arch x feature of the group is its own job, each arch on its own hardware — x64 and x86 (a 32-bit
-# process under WOW64; GitHub has no 32-bit Windows) on windows-2022, arm64 on windows-11-arm. x86
-# runs 32-bit Java 21: no vendor ships a 32-bit Windows Java 25. --no-skip: a scenario that cannot
-# run fails the job.
+# One group of Windows e2e scenarios (called from ci.yml, one call per group of meaning): a job per
+# arch x shard — a shard is a few scenarios of the group, ~4-6 minutes of tests together — each arch
+# on its own hardware: x64 and x86 (a 32-bit process under WOW64; GitHub has no 32-bit Windows) on
+# windows-2022, arm64 on windows-11-arm. x86 runs 32-bit Java 21: no vendor ships a 32-bit Windows
+# Java 25. --no-skip: a scenario that cannot run fails the job.
+#
+# Shards, not a job per scenario: a job spends ~40 s before its first test (checkout, Python, Java,
+# the artifacts, pip) and ~20 s building the test fixtures, while most scenarios take 20-40 s, and
+# the account runs 20 jobs at once — a run of ~130 one-scenario jobs spent a third of its Windows
+# runner time getting ready and queued 12 minutes for runners.
+#
+# Inside a job the tests run 4 at a time (pytest -n 4: four pytest processes, each with a work folder
+# of its own): the runners have 4 cores and a test mostly waits for its game to live its time out.
+# A scenario that changes the whole machine (harness: exclusive=True — AppCertDlls / AppInit_DLLs)
+# runs alone all the same (conftest.py). The unsigned native comes ready from the dev build job
+# (artifact e2e-fixture-windows-<arch>): it is the same file for every job of an arch.
 #
 # The per-arch settings are looked up by expression, not added by `include`: an include for an arch
 # a group does not run (the paths group runs x64 only) would be added as a job of its own.
@@ -14,8 +25,14 @@ name: e2e windows (group)
 on:
   workflow_call:
     inputs:
-      features:
-        description: JSON array of scenario ids (pytest -k), or paths-<variant>-quick|long
+      group:
+        description: the group's name, the section of the run's e2e report
+        type: string
+        required: true
+      shards:
+        description: >-
+          JSON array of {name, features: [scenario ids], variant?: prod, extra?: pytest args,
+          paths?: variant (tests/e2e/paths.py: its own scenarios, features empty)}; name unique in the run
         type: string
         required: true
       archs:
@@ -28,82 +45,110 @@ permissions:
 
 jobs:
   e2e:
-    name: ${{ matrix.arch }} ${{ matrix.feature }}
+    name: ${{ matrix.arch }} ${{ matrix.shard.name }}
     runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
-    timeout-minutes: ${{ startsWith(matrix.feature, 'paths-') && 45 || 25 }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(inputs.archs) }}
-        feature: ${{ fromJSON(inputs.features) }}
-        # 32-bit Windows Java has no Foreign Function linker (and no Java 22+ at all): the FFM
-        # attacks cannot exist there. An exclude that matches nothing in a group is simply unused.
-        exclude:
-          - { arch: x86, feature: ffm_benign }
-          - { arch: x86, feature: native_load_churn }
-          - { arch: x86, feature: foreign_exec_alloc }
-          - { arch: x86, feature: foreign_exec_protect }
-          - { arch: x86, feature: resource_read_unsigned }
-          - { arch: x86, feature: ex_exec_alloc }
-          - { arch: x86, feature: ex_image_map }
-          - { arch: x86, feature: stale_unmap_exec }
-          - { arch: x86, feature: limited_handle_exec }
-          - { arch: x86, feature: image_page_protect }
-          - { arch: x86, feature: overwrite_cached_dll }
-          - { arch: x86, feature: whole_game_held }
-          - { arch: x86, feature: tamper_freeze_guard }
-          - { arch: x86, feature: tamper_kill_guard }
-          - { arch: x86, feature: tamper_unload_guard }
-          - { arch: x86, feature: tamper_jam_sweep }
-          # From a 32-bit process under WOW64 neither a special user APC (NtQueueApcThreadEx) nor a
-          # plain one reaches the JVM's threads: the injector queues, the library never loads, without
-          # the guard as well, so nothing is proven. inject_apc, inject_apc_queue and _all are the
-          # same technique.
-          - { arch: x86, feature: inject_apc }
-          - { arch: x86, feature: inject_apc_queue }
-          - { arch: x86, feature: inject_apc_queue_all }
-          - { arch: x86, feature: inject_apc_special }
-          - { arch: x86, feature: inject_apc_special_all }
+        shard: ${{ fromJSON(inputs.shards) }}
     env:
       JAVA_VERSION: ${{ matrix.arch == 'x86' && '21' || '25' }}
       JAVA_ARCH: ${{ matrix.arch == 'arm64' && 'aarch64' || matrix.arch }}
-      VC: ${{ fromJSON('{"x64":"x64","x86":"x64_x86","arm64":"arm64"}')[matrix.arch] }}
       DIR: ${{ fromJSON('{"x64":"x86-64-mustdie","x86":"x86-mustdie","arm64":"arm64-mustdie"}')[matrix.arch] }}
-      # The prod build must close on a dev-mode runner (203); everything else runs the devtest build.
-      VARIANT: ${{ matrix.feature == 'dev_mode' && 'prod' || 'dev' }}
-      # Awkward paths (tests/e2e/paths.py): every scenario again, with the guard, a copy of the JDK and
-      # the client folder in folders players have. Two jobs per variant, the long scenarios apart.
-      PATHS_QUICK: "not process_hold and not native_load_churn and not close_window_timeout and not tamper and not module_file_unreadable and not image_page_protect and not overwrite_cached_dll and not foreign_exec_moving and not whole_game_held"
-      PATHS_LONG: "process_hold or native_load_churn or close_window_timeout or tamper"
+      # The prod build must close on a dev-mode runner (203: the dev_mode shard); everything else runs
+      # the devtest build.
+      VARIANT: ${{ matrix.shard.variant || 'dev' }}
+      # Scenarios that cannot exist on x86, taken out of an x86 shard. 32-bit Windows Java has no
+      # Foreign Function linker (and no Java 22+ at all): no FFM attacks and nothing built on them.
+      # From a 32-bit process under WOW64 neither a special user APC (NtQueueApcThreadEx) nor a plain
+      # one reaches the JVM's threads: the injector queues, the library never loads, without the guard
+      # as well, so nothing is proven.
+      X86_UNSUPPORTED: >-
+        ffm_benign native_load_churn unload_window foreign_exec_alloc foreign_exec_protect
+        resource_read_unsigned ex_exec_alloc ex_image_map stale_unmap_exec limited_handle_exec
+        image_page_protect overwrite_cached_dll image_past_hooks image_past_hooks_trusted
+        image_past_hooks_not_file cached_dll_patched_inplace cached_dll_patched_mapped
+        image_past_hooks_system_not_file module_renamed_in_use
+        whole_game_held whole_game_held_ended whole_game_held_new
+        tamper_freeze_guard tamper_kill_guard tamper_unload_guard tamper_jam_sweep
+        inject_apc_queue inject_apc_queue_all inject_apc_special inject_apc_special_all
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # nothing here pushes: no token left in .git, nothing to clean up
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tests/e2e/requirements.txt
       # Liberica (BellSoft): the guard trusts the game Java's publisher, so the JVM's own DLLs
       # pass the load gate (Temurin's would be closed as untrusted modules, 210).
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: liberica
           java-version: ${{ env.JAVA_VERSION }}
           architecture: ${{ env.JAVA_ARCH }}
-      - uses: actions/download-artifact@v4
+      # The download up to three times, 3 minutes each: on a runner of ours (a Mac at home) GitHub's
+      # artifact service dropped the connection (ECONNRESET, ETIMEDOUT) and failed the job before a test.
+      - uses: actions/download-artifact@v8
+        id: get_guard_1
+        continue-on-error: true
+        timeout-minutes: 3
         with:
           name: bin-windows-${{ matrix.arch }}-${{ env.VARIANT }}
           path: guard
-      - name: e2e fixture (unsigned native, marker only)
-        shell: pwsh
-        run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          New-Item -ItemType Directory -Force fixtures | Out-Null
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" $env:VC && cl /nologo /LD tests\e2e\attacks\native\mebet_fake_cheat.c /Fo:fixtures\ /Fe:fixtures\mebet_fake_cheat.dll"
-          if (-not (Test-Path fixtures\mebet_fake_cheat.dll)) { throw "fixture not built" }
-          # The injector, its marker and the extension-point helper are built by the harness itself
-          # (tests/e2e/harness.py) for the game's own Java; only the unsigned native is handed in
-          # here, as before.
+      - uses: actions/download-artifact@v8
+        id: get_guard_2
+        if: steps.get_guard_1.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: bin-windows-${{ matrix.arch }}-${{ env.VARIANT }}
+          path: guard
+      - uses: actions/download-artifact@v8
+        if: steps.get_guard_1.outcome == 'failure' && steps.get_guard_2.outcome == 'failure'
+        timeout-minutes: 3
+        with:
+          name: bin-windows-${{ matrix.arch }}-${{ env.VARIANT }}
+          path: guard
+      # The unsigned native (mebet_fake_cheat.dll, marker only), built once per arch by the dev build
+      # job. The injector, its marker and the extension-point helper are built by the harness itself
+      # (tests/e2e/harness.py) for the game's own Java.
+      # The download up to three times, 3 minutes each: on a runner of ours (a Mac at home) GitHub's
+      # artifact service dropped the connection (ECONNRESET, ETIMEDOUT) and failed the job before a test.
+      - uses: actions/download-artifact@v8
+        id: get_fixtures_1
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: e2e-fixture-windows-${{ matrix.arch }}
+          path: fixtures
+      - uses: actions/download-artifact@v8
+        id: get_fixtures_2
+        if: steps.get_fixtures_1.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: e2e-fixture-windows-${{ matrix.arch }}
+          path: fixtures
+      - uses: actions/download-artifact@v8
+        if: steps.get_fixtures_1.outcome == 'failure' && steps.get_fixtures_2.outcome == 'failure'
+        timeout-minutes: 3
+        with:
+          name: e2e-fixture-windows-${{ matrix.arch }}
+          path: fixtures
       - name: install pytest
         shell: pwsh
-        run: python -m pip install -q pytest
+        run: |
+          # up to three tries, a minute for each answer: pypi.org timed out on a runner of ours (15 s by default)
+          for ($i = 1; $i -le 3; $i++) {
+            python -m pip install -q --disable-pip-version-check --timeout 60 -r tests/e2e/requirements.txt
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($i -eq 3) { exit $LASTEXITCODE }
+            Start-Sleep -Seconds 10
+          }
       # The "game as a standard user" variants run with a non-admin token: let it read the JDK
       # and the workspace the elevated runner created (a player's game folder is theirs anyway).
       - name: standard-user access to the JDK and the workspace
@@ -119,30 +164,57 @@ jobs:
           New-Item -Path $k -Force | Out-Null
           New-ItemProperty -Path $k -Name DumpFolder -Value "$env:RUNNER_TEMP\dumps" -PropertyType ExpandString -Force | Out-Null
           New-ItemProperty -Path $k -Name DumpType -Value 1 -PropertyType DWord -Force | Out-Null
-      # The two sides one after the other: the attack must work without the guard first, and only
-      # then is the same attack run through the guard. The summary step puts both in one table.
-      - name: "1. без стража: ${{ matrix.feature }}"
+      - name: "attack ${{ matrix.shard.name }} with the guard and without it"
         shell: pwsh
         env:
           PYTHONUTF8: "1"   # the verdict lines are Russian: without it the log shows \uXXXX escapes
-          FEATURE: ${{ matrix.feature }}
-          SIDE: baseline
-          MEBET_RESULTS: ${{ runner.temp }}/e2e-results.jsonl
-        run: ./tools/ci/e2e-side.ps1
-      - name: "2. со стражем: ${{ matrix.feature }}"
-        shell: pwsh
-        env:
-          PYTHONUTF8: "1"
-          FEATURE: ${{ matrix.feature }}
-          SIDE: guarded
-          MEBET_RESULTS: ${{ runner.temp }}/e2e-results.jsonl
-        run: ./tools/ci/e2e-side.ps1
-      - name: summary (без стража → со стражем)
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        env:
-          PYTHONUTF8: "1"
-        run: python tools/ci/e2e_summary.py "${{ runner.temp }}/e2e-results.jsonl" "windows ${{ matrix.arch }} · ${{ matrix.feature }}"
+          FEATURES: ${{ join(matrix.shard.features, ' ') }}
+          PATHS: ${{ matrix.shard.paths }}
+          EXTRA: ${{ matrix.shard.extra }}
+          ARCH: ${{ matrix.arch }}
+          MEBET_E2E_HANG_DIR: ${{ runner.temp }}/e2e-hangs  # stacks of a test near its time limit (conftest.py)
+          # Every test's verdict for the run's report (conftest.py → e2e-report in ci.yml): this job by the
+          # end of its name, its group, and the build it ran.
+          MEBET_RESULTS: ${{ runner.temp }}/e2e-results
+          MEBET_JOB: ${{ matrix.arch }} ${{ matrix.shard.name }}
+          MEBET_GROUP: ${{ inputs.group }}
+          MEBET_BUILD: ${{ env.VARIANT }}
+        run: |
+          $features = @($env:FEATURES -split '\s+' | Where-Object { $_ })
+          if ($env:ARCH -eq 'x86') {
+            $no = @($env:X86_UNSUPPORTED -split '\s+')
+            $features = @($features | Where-Object { $no -notcontains $_ })
+          }
+          # -k matches substrings: "inject_apc_queue" also runs inject_apc_queue_all. "and not <id>_"
+          # keeps the id itself only.
+          $select = ($features | ForEach-Object { "($_ and not $($_)_)" }) -join ' or '
+          $extra = @()
+          if ($env:EXTRA) { $extra += @($env:EXTRA -split '\s+' | Where-Object { $_ }) }
+          if ($env:PATHS) {
+            # The awkward-paths scenarios are paths.py's own (conftest.py deselects the rest).
+            $extra += @('--paths', $env:PATHS)
+            $select = 'not dev_mode'
+          } elseif (-not $features) {
+            throw "shard ${{ matrix.shard.name }}: no scenario of it runs on $env:ARCH — take the arch out of the shard"
+          }
+          # -n 4: four tests at a time (see the top of this file); the log shows each as it ends.
+          # --timeout: a test that hangs fails by itself after 7 minutes (the longest takes ~2), with
+          # the stacks of every thread, and the job ends with its log — killed for its time, a job lost
+          # its whole log once (macOS, ffm_benign). The output also goes to e2e.log (tools/ci/tee.py),
+          # uploaded when the job fails or is cancelled (below).
+          python tools/ci/tee.py "$env:RUNNER_TEMP\e2e.log" `
+            python -m pytest tests/e2e -n 4 -v -rP --no-header --no-skip -k $select --timeout 420 `
+            --guard "$pwd\guard\$env:DIR\MebetGuard.exe" --java "$env:JAVA_HOME" `
+            --untrusted-native "$pwd\fixtures\mebet_fake_cheat.dll" @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # The verdicts, passed or not, for the run's one-page report (e2e-report in ci.yml).
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-results-windows-${{ matrix.arch }}-${{ matrix.shard.name }}
+          path: ${{ runner.temp }}/e2e-results/
+          if-no-files-found: ignore
+          retention-days: 14
       - name: crash report (faulting module, JVM hs_err, stack)
         if: failure()
         shell: pwsh
@@ -159,9 +231,19 @@ jobs:
             $sym = "$pwd\guard\symbols;srv*$env:RUNNER_TEMP\sym*https://msdl.microsoft.com/download/symbols"
             & $cdb.FullName -z $dumps[0].FullName -y $sym -c '.ecxr; kn 40; q' 2>&1 | Select-Object -Last 70
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: crash-windows-${{ matrix.arch }}-${{ matrix.feature }}
+          name: crash-windows-${{ matrix.arch }}-${{ matrix.shard.name }}
           path: ${{ runner.temp }}/dumps
           if-no-files-found: ignore
+      # The tests' own output, kept even when the job's log is not (a job killed for its time).
+      - uses: actions/upload-artifact@v7
+        if: failure() || cancelled()
+        with:
+          name: e2e-log-windows-${{ matrix.arch }}-${{ matrix.shard.name }}
+          path: |
+            ${{ runner.temp }}/e2e.log
+            ${{ runner.temp }}/e2e-hangs/
+          if-no-files-found: ignore
+          retention-days: 14
