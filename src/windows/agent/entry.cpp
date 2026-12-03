@@ -248,9 +248,9 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     g_thread_hooks_ready.store(true);
     game_window::configure(win::wide(ctx.args.window_title), win::wide(ctx.args.window_icon), boot->exe_module);
 
-    // Who already holds the game open, before the JVM runs a line of it: a program that started this
-    // process past the wrapper's first stage holds the handle CreateProcess gave it from the very start.
-    // Before the worker: the sweep keeps state of its own between runs.
+    // Who already holds the game open, before the JVM runs a line of it: a handle given when the process
+    // was created is there from the very start. Before the worker: the sweep keeps state of its own
+    // between runs.
     {
         timing::Scope scope(config::Module::foreign_handles);
         handles::sweep();

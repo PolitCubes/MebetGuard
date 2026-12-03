@@ -277,7 +277,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `input_source` | синтетический ввод `SendInput` | отбросить + отчёт | — | ⬜ (Windows) |
 | `process_dacl` | чужая программа: `OpenProcess` на запись памяти и создание потоков | DACL не пускает | — | ✅ (Windows) |
 | `foreign_handles` | родитель игры (лаунчер) читает её память хэндлом от `CreateProcess` | нейтрализовать: хэндл родителя — на первую стадию | — | ✅ (Windows) |
-| `foreign_handles` | своя программа запускает игру мимо первой стадии и держит хэндл от `CreateProcess` | закрыть до JVM (известное ограничение: родитель-администратор у игры обычного пользователя на Windows 11 24H2+) | 227 | ✅ (Windows) |
+| `foreign_handles` | своя программа запускает стража с меткой первой стадии и читает память хэндлом от `CreateProcess` | нейтрализовать: запущенный процесс сам становится первой стадией | — | ✅ (Windows) |
 | `foreign_threads` | APC: `QueueUserAPC(LoadLibraryW)` в alertable-поток игры и во все потоки | закрыть (слой, который увидит) | 210/213/215/227 | ✅ (Windows x64/arm64) |
 | `foreign_threads` | special user APC: `NtQueueApcThreadEx`, без экспортированной функции | закрыть (слой, который увидит) | 213/215/227 | ✅ (Windows x64/arm64) |
 | `foreign_threads` | перехват потока: контекст работающего потока уведён на загрузчик и возвращён | закрыть (слой, который увидит) | 210/213/215/227 | ✅ (Windows) |

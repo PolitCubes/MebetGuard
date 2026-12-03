@@ -1119,20 +1119,6 @@ def _handle_expect(game, other):
     return {}
 
 
-def _direct_parent_expect(game, other):
-    """The same limit as _handle_expect, when the parent that starts the game itself is an elevated
-    program and the game a standard user's — on CI the test is that parent. A launcher runs as the
-    player, like the game: there the game sees the parent's handle and closes (so does this test when it
-    is run without elevation)."""
-    import sys
-    if game == "user" and winpriv and winpriv.is_admin() and sys.getwindowsversion().build >= 26100:
-        return dict(guard="known_limit",
-                    limit="известное ограничение Windows 11 24H2 и новее: игра обычного пользователя не видит, "
-                          "на какой процесс указывает хэндл программы администратора (здесь родитель — сам "
-                          "тест от администратора); от того же пользователя, как лаунчер, — закрывается")
-    return {}
-
-
 def _inject_expect(done, reason, caught_early=None):
     """Injection from another program: the guard's DACL keeps out a program of the same user (or an
     elevated one without SeDebugPrivilege) — it cannot even open the game. An administrator with
@@ -1635,14 +1621,17 @@ SCENARIOS = [
         marker="PROBE parent read the game's memory", probe="parent_read",
         proof=[r"PROBE parent read failed"],
         build=lambda ctx, native, jar: dict(action="secret", iters=16)),
-    # A program that starts the game's own stage itself, past the first one, keeps that full handle: no
-    # exception for the parent any more — the sweep before the JVM closes the game. An elevated parent of
-    # a standard user's game on Windows 11 24H2+ is the known limit of every handle check
-    # (_direct_parent_expect).
-    _sc(id="foreign_handles_direct", kind="attack", module="foreign_handles", os=WIN, guard="close:foreign_handle",
-        title="Игру запускает своя программа мимо первой стадии стража и держит хэндл от CreateProcess",
-        marker="PROBE parent read the game's memory", probe="parent_read", expect=_direct_parent_expect,
-        build=lambda ctx, native, jar: dict(action="secret", iters=16, extra_env={"MEBET_GAME_STAGE": "1"})),
+    # A program that starts the wrapper itself and puts a first stage's mark into the environment, so that
+    # the started process is the game and the full handle CreateProcess gave is on the game. The mark
+    # names this test process, as a first stage names itself (its process id) — but a process is the game
+    # only when its parent is the wrapper's own executable. What starts is a first stage like any other,
+    # the handle is on that stage: the read gets nothing.
+    _sc(id="foreign_handles_direct", kind="attack", module="foreign_handles", os=WIN, guard="neutralize",
+        title="Своя программа запускает стража с меткой первой стадии и читает память хэндлом от CreateProcess",
+        marker="PROBE parent read the game's memory", probe="parent_read",
+        proof=[r"PROBE parent read failed"],
+        build=lambda ctx, native, jar: dict(action="secret", iters=16,
+                                            extra_env={"MEBET_GAME_STAGE": str(os.getpid())})),
     _sc(id="process_dacl_read", kind="attack", module="process_dacl", os=WIN, guard="neutralize",
         title="Чужая программа открывает процесс только на чтение памяти (внешний ESP)",
         marker="PROBE open-process-read granted", probe="open_process_read",
@@ -1806,8 +1795,8 @@ def guard_ok(ctx, sc, guarded, exp=None):
         if guarded["exit"] != 0 or not has(guarded, "TARGET exit"):
             return False, "через гвард не доработало (exit %s) — ограничение не проверено" % guarded["exit"]
         if attack_seen(sc, guarded):
-            return "xfail", exp.get("limit") or ("известное ограничение Windows: администратор с SeDebugPrivilege "
-                                                 "открывает любой процесс мимо DACL — дальше его ловят другие слои")
+            return "xfail", ("известное ограничение Windows: администратор с SeDebugPrivilege открывает "
+                             "любой процесс мимо DACL — дальше его ловят другие слои")
         for rx in sc["proof"]:
             if not re.search(rx, guarded["out"]):
                 return False, "атака не была проведена так, как ждали (нет %r) — проверка ничего не доказала" % rx
