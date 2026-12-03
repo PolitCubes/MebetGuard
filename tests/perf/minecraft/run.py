@@ -95,13 +95,13 @@ def prepare(a, work):
     opts.write_text("\n".join(lines) + "\n", encoding="utf-8")
     # The bench mod, built against the client's own Forge.
     forge = next((copy / "libraries").rglob("forge-*-universal.jar"))
-    build_jar(a, [HERE / "MebetBenchMod.java"], forge, copy / "mods" / "zz-mebet-test-bench.jar", work / "mod-classes")
+    build_jar(a, [HERE / "MebetBenchMod.java"], forge, copy / "mods" / "zz-mebetbench.jar", work / "mod-classes")
     # The authlib stand-in, when the client's authlib is the launcher's build.
     stub = None
     for jar in (copy / "libraries").rglob("authlib-*.jar"):
         with zipfile.ZipFile(jar) as z:
             if "com/mojang/authlib/launcher/LauncherAccessorFactory.class" in z.namelist():
-                stub = work / "mebet-test-authlib-stub.jar"
+                stub = work / "authlib-stub.jar"
                 srcs = sorted((HERE / "authlib-stub").rglob("*.java"))
                 build_jar(a, srcs, jar, stub, work / "stub-classes")
                 break

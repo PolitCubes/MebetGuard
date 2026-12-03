@@ -1,4 +1,0 @@
-# profile: test — only in test/devtest builds (tools/gen_config.py)
-# The e2e fixture tests/e2e/fixtures/mebet-listed.jar: a jar on the list must pass.
-# columns: sha256  size  path
-2478f09690c2e599a97cf9ea1c20db43aa74cb135553b6538f5c2b5e00fda0ce  347  tests/e2e/fixtures/mebet-listed.jar

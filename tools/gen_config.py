@@ -319,73 +319,6 @@ def gen_hashes(config_dir, target_os, arch):
     return ordered, profiles
 
 
-def gen_java_files(config_dir, target_os, arch):
-    """Non-image files of the client Java runtimes for this target (config/java/*.txt,
-    tools/snap_java.py), by size + SHA-256; the same os/arch filter as the native hashes."""
-    os_dir = {"windows": "mustdie", "linux": "linux", "macos": "macosx"}[target_os]
-    arches = {"x64": ["x86-64"], "x86": ["x86"], "arm64": ["arm64"], "universal": ["x86-64", "arm64"]}[arch]
-    rows = {}
-    names = []
-    jdir = os.path.join(config_dir, "java")
-    if not os.path.isdir(jdir):
-        return [], names
-    for name in sorted(os.listdir(jdir)):
-        if not name.endswith(".txt"):
-            continue
-        took = False
-        with open(os.path.join(jdir, name), encoding="utf-8") as fh:
-            for ln, line in enumerate(fh, 1):
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.split(None, 3)
-                if len(parts) != 4 or not parts[1].isdigit():
-                    fail("java/%s:%d: expected 'sha256 size os/arch path'" % (name, ln))
-                sha, size, plat, path = parts
-                p_os, _, p_arch = plat.partition("/")
-                if p_os != os_dir or p_arch not in arches:
-                    continue
-                # One row per path: identical files at two places (the limited and unlimited policy
-                # folders) are two rows, each binding its own path.
-                rows[(int(size), hex32(sha, "java/%s:%d" % (name, ln)), path)] = name[:-4] + ":" + path
-                took = True
-        if took:
-            names.append(name[:-4])
-    return [((k[0], k[1]), label) for k, label in sorted(rows.items())], names
-
-
-def gen_client_files(config_dir, kind):
-    """The client's own jars (config/client/<profile>.txt, tools/snap_client.py): classpath and
-    mods, trusted by size + SHA-256 whatever the OS. test.txt only in test/devtest builds."""
-    rows = {}
-    profiles = []
-    cdir = os.path.join(config_dir, "client")
-    if not os.path.isdir(cdir):
-        return [], profiles
-    for name in sorted(os.listdir(cdir)):
-        if not name.endswith(".txt"):
-            continue
-        profile = name[:-4]
-        if profile == "test" and kind not in ("test", "devtest"):
-            continue
-        profiles.append(profile)
-        with open(os.path.join(cdir, name), encoding="utf-8") as fh:
-            for ln, line in enumerate(fh, 1):
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.split(None, 2)
-                if len(parts) != 3:
-                    fail("client/%s:%d: expected 'sha256 size path'" % (name, ln))
-                sha, size, path = parts
-                if not size.isdigit():
-                    fail("client/%s:%d: size must be a number" % (name, ln))
-                digest = hex32(sha, "client/%s:%d" % (name, ln))
-                rows[(int(size), digest)] = profile + ":" + path
-    ordered = sorted(rows.items(), key=lambda kv: (kv[0][0], kv[0][1]))
-    return ordered, profiles
-
-
 # Options no entry of jvm_options.json may allow, even by a prefix that covers them: agents,
 # attach, other JVM libraries, classes put before the game's, options read from files, commands
 # the JVM runs, diagnostics that open the VM. The allowlist cannot be widened into them by mistake.
@@ -492,15 +425,6 @@ def main():
     pubs, signers = gen_publishers(load(os.path.join(cfg_dir, "publishers.json")), roots)
     deny = gen_denylist(load(os.path.join(cfg_dir, "denylist.json")))
     hashes, profiles = gen_hashes(cfg_dir, a.os, a.arch)
-    client_files, client_profiles = gen_client_files(cfg_dir, a.kind)
-    java_files, java_lists = gen_java_files(cfg_dir, a.os, a.arch)
-    if not java_files:
-        print("gen_config: warning: no client Java runtime listed for %s/%s — java_files does nothing on this "
-              "target (run tools/snap_java.py)" % (a.os, a.arch), file=sys.stderr)
-    for p in profiles:
-        if p not in client_profiles:
-            print("gen_config: warning: no client file list for profile %s — its jars and mods will be "
-                  "treated as unknown (run tools/snap_client.py)" % p, file=sys.stderr)
 
     os.makedirs(a.out, exist_ok=True)
 
@@ -608,28 +532,6 @@ def main():
     else:
         t.append("inline constexpr HashDef kNativeHashes[1] = {};")
         t.append("inline constexpr unsigned kNativeHashCount = 0;")
-    t.append("// The client's jars (classpath and mods) by SHA-256, sorted by size. Profiles: %s"
-             % ", ".join(client_profiles))
-    if client_files:
-        t.append("inline constexpr HashDef kClientFiles[] = {")
-        for (size, digest), label in client_files:
-            t.append("    { %du, { %s }, %s }," % (size, bytes_init(digest), c_str(label)))
-        t.append("};")
-        t.append("inline constexpr unsigned kClientFileCount = %d;" % len(client_files))
-    else:
-        t.append("inline constexpr HashDef kClientFiles[1] = {};")
-        t.append("inline constexpr unsigned kClientFileCount = 0;")
-    t.append("// Non-image files of the client Java runtimes for this target, sorted by size. Lists: %s"
-             % ", ".join(java_lists))
-    if java_files:
-        t.append("inline constexpr HashDef kJavaFiles[] = {")
-        for (size, digest), label in java_files:
-            t.append("    { %du, { %s }, %s }," % (size, bytes_init(digest), c_str(label)))
-        t.append("};")
-        t.append("inline constexpr unsigned kJavaFileCount = %d;" % len(java_files))
-    else:
-        t.append("inline constexpr HashDef kJavaFiles[1] = {};")
-        t.append("inline constexpr unsigned kJavaFileCount = 0;")
     t.append("}  // namespace mebet::config")
     write(os.path.join(a.out, "mebet_trust_data.hpp"), "\n".join(t) + "\n")
 

@@ -90,12 +90,6 @@
       "en": "The code of one of the game libraries was changed in memory: {file}. Close other programs and start the game again." },
     { "id": "wine",                "code": 229, "title_ru": "Запуск через Wine", "title_en": "Running under Wine",
       "ru": "Игра запущена через Wine или Proton ({file}). Так страж не может проверить игру. На Linux запускайте клиент для Linux из лаунчера.",
-      "en": "The game is running under Wine or Proton ({file}). The guard cannot check the game this way. On Linux, start the Linux client from the launcher." },
-    { "id": "client_file",         "code": 230, "title_ru": "Изменённые файлы игры", "title_en": "Modified game files",
-      "ru": "Файла игры нет в списке файлов клиента: {file}. Это посторонний мод или изменённая библиотека. Уберите его и проверьте файлы клиента в лаунчере.",
-      "en": "A game file is not on the client's file list: {file}. It is a foreign mod or a modified library. Remove it and verify the client files in the launcher." },
-    { "id": "java_file",           "code": 231, "title_ru": "Изменённые файлы Java", "title_en": "Modified Java files",
-      "ru": "Файл Java клиента изменён или лишний: {file}. Переустановите Java клиента: удалите её папку и запустите игру из лаунчера.",
-      "en": "A file of the client Java is modified or extra: {file}. Reinstall the client Java: delete its folder and start the game from the launcher." }
+      "en": "The game is running under Wine or Proton ({file}). The guard cannot check the game this way. On Linux, start the Linux client from the launcher." }
   ]
 }

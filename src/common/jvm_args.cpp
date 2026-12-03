@@ -134,10 +134,6 @@ Inspection inspect(const std::vector<std::string>& argv) {
                 r.findings.push_back({Kind::unlisted, i, std::string(a) + (has_value ? " " + std::string(value) : ""),
                                       std::string(a)});
             }
-            if (has_value && (a == "-cp" || a == "-classpath" || a == "--class-path")) {
-                r.classpath = std::string(value);
-                r.has_classpath = true;
-            }
             ++i;
             continue;
         }
@@ -168,9 +164,6 @@ Inspection inspect(const std::vector<std::string>& argv) {
             add(Kind::unlisted, option_name(a));
         } else if (starts(a, "-Djava.library.path=")) {
             r.library_path = std::string(a.substr(20));
-        } else if (starts(a, "-Djava.class.path=")) {
-            r.classpath = std::string(a.substr(18));
-            r.has_classpath = true;
         } else if (starts(a, "-Dmebet.reports=")) {
             r.reports_enabled = !is_false(a.substr(16));
         } else if (starts(a, "-Dmebet.errors=")) {
@@ -181,12 +174,6 @@ Inspection inspect(const std::vector<std::string>& argv) {
             r.window_icon = std::string(a.substr(13));
         } else if (starts(a, "-Dmebet.client=")) {
             r.client = lower_ascii(a.substr(15));
-        }
-    }
-    // Minecraft's --gameDir among the application's arguments: not the JVM's, only read.
-    if (r.first_app_arg > 0) {
-        for (int j = r.first_app_arg + 1; j + 1 < static_cast<int>(argv.size()); ++j) {
-            if (argv[j] == "--gameDir") r.game_dir = argv[j + 1];
         }
     }
     return r;

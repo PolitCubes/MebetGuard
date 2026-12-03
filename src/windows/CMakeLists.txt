@@ -50,9 +50,6 @@ add_library(mebet_agent SHARED
     agent/scan/image_integrity.cpp
     agent/process/dacl.cpp
     agent/system/environment.cpp
-    agent/launch/client_files.cpp
-    agent/launch/java_files.cpp
-    agent/launch/listed_files.cpp
     agent/launch/launch.cpp
     agent/window/splash.cpp
     agent/window/reason_window.cpp

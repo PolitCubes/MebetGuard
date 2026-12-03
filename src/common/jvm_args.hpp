@@ -43,13 +43,6 @@ struct Inspection {
     std::string window_icon;      // -Dmebet.icon=<path to .ico>
     std::string client;           // -Dmebet.client=classic|modern
     int first_app_arg = -1;       // index of the main class / -jar file / -m module, -1 if none
-    // The classpath the JVM will use: -cp / -classpath / --class-path or -Djava.class.path=, the
-    // last one given (as the JDK launcher takes it); empty with has_classpath false when none.
-    std::string classpath;
-    bool has_classpath = false;
-    // Minecraft's own argument after the main class: the folder whose mods/ the game loads
-    // (empty: the working directory).
-    std::string game_dir;
 };
 
 // argv[0] is the program; everything after the main class is an application argument

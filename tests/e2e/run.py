@@ -37,8 +37,6 @@ def main():
     ap.add_argument("--json", default="")
     ap.add_argument("--expect-dev-mode", action="store_true",
                     help="the guard is a release build and this machine is in dev mode: run the dev_mode scenario")
-    ap.add_argument("--client-java", default=None,
-                    help="the Java the launcher hands out (updates/java25-…): runs the java_files scenarios")
     ap.add_argument("--paths", default=None, choices=paths.VARIANTS,
                     help="run from awkward folders — copies of the guard and the JDK, the work dir (paths.py)")
     a = ap.parse_args()
@@ -51,7 +49,6 @@ def main():
         guard, java, work, native = layout.guard, layout.java, layout.work, layout.native
     ctx = harness.Ctx(guard, java, work, native)
     ctx.expect_dev_mode = a.expect_dev_mode
-    ctx.client_java = Path(a.client_java).resolve() if a.client_java else None
     ctx.java_env = layout.java_env if a.paths else None
     if not ctx.guard.exists():
         sys.exit("guard not found: " + str(ctx.guard))

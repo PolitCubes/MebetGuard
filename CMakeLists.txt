@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.18)
 
 # Mebet Anticheat — native client guard of PolitCubes.
 # Output per platform: the wrapper executable and the agent library (ТЗ §1: 1 exe + 1 dll).
-project(MebetGuard VERSION 0.5.0 LANGUAGES C CXX)
+project(MebetGuard VERSION 0.3.0 LANGUAGES C CXX)
 
 set(MEBET_BUILD_KIND "release" CACHE STRING
     "release: every module on, the build players get; test: VM/WSL off (stand); devtest: also dev_mode off (dev-mode CI). test and devtest are never signed")
@@ -111,8 +111,7 @@ endif()
 set(MEBET_GEN "${CMAKE_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${MEBET_GEN}")
 file(GLOB MEBET_CONFIG_INPUTS CONFIGURE_DEPENDS
-     "${CMAKE_SOURCE_DIR}/config/*.json" "${CMAKE_SOURCE_DIR}/config/roots/*.pem" "${CMAKE_SOURCE_DIR}/config/hashes/*.txt" "${CMAKE_SOURCE_DIR}/config/client/*.txt"
-     "${CMAKE_SOURCE_DIR}/config/java/*.txt")
+     "${CMAKE_SOURCE_DIR}/config/*.json" "${CMAKE_SOURCE_DIR}/config/roots/*.pem" "${CMAKE_SOURCE_DIR}/config/hashes/*.txt")
 add_custom_command(
     OUTPUT "${MEBET_GEN}/mebet_config.hpp" "${MEBET_GEN}/mebet_trust_data.hpp"
     COMMAND Python3::Interpreter "${CMAKE_SOURCE_DIR}/tools/gen_config.py"
