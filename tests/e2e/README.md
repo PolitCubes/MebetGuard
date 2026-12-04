@@ -239,7 +239,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `jvm_agents` | чужой `-javaagent` в строке | закрыть | 208 | ✅ |
 | `module_trust` | `System.load` неподписанного натива | закрыть | 210 | ✅ |
 | `jvm_agents` | `-agentpath` чужой нативный агент | закрыть | 208 | ✅ |
-| `jvm_options` | строка самого лаунчера под стражем: `-Djdk.attach.allowAttachSelf` вместе с `-XX:+DisableAttachMechanism`, `-Dlauncher.wrappedLaunch=true` | пропустить | — | ✅ |
+| `jvm_options` | строка самого лаунчера под стражем: `-Djdk.attach.allowAttachSelf` вместе с `-XX:+DisableAttachMechanism`, `-Dlauncher.wrappedLaunch=true`, `-Dmebet.splash=false` | пропустить | — | ✅ |
 | `jvm_options` | опция не из `config/jvm_options.json`: свой системный загрузчик классов (`-Djava.system.class.loader`) | закрыть | 208 | ✅ |
 | `jvm_options` | та же опция после `-jar`: JDK читает опции и за ним, до самого jar | закрыть | 208 | ✅ |
 | `jvm_options` | исходник `.java` на месте главного класса (расширение в любом регистре): JDK сам компилирует и запускает его | закрыть | 208 | ✅ |

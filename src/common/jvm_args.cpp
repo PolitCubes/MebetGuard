@@ -229,21 +229,22 @@ Inspection inspect(const std::vector<std::string>& argv) {
     return r;
 }
 
+bool prescan_off(const std::string& raw, const char* key) {
+    // Conservative: any mention of the switch with a false value turns the thing off.
+    std::size_t pos = 0;
+    const std::size_t klen = std::strlen(key);
+    while ((pos = raw.find(key, pos)) != std::string::npos) {
+        pos += klen;
+        std::size_t end = pos;
+        while (end < raw.size() && raw[end] != ' ' && raw[end] != '"' && raw[end] != '\t') ++end;
+        if (is_false(std::string_view(raw).substr(pos, end - pos))) return true;
+    }
+    return false;
+}
+
 void prescan_switches(const std::string& raw, bool& reports_enabled, bool& errors_enabled) {
-    // Conservative: any mention of the switch with a false value disables the channel.
-    auto off = [&](const char* key) {
-        std::size_t pos = 0;
-        const std::size_t klen = std::strlen(key);
-        while ((pos = raw.find(key, pos)) != std::string::npos) {
-            pos += klen;
-            std::size_t end = pos;
-            while (end < raw.size() && raw[end] != ' ' && raw[end] != '"' && raw[end] != '\t') ++end;
-            if (is_false(std::string_view(raw).substr(pos, end - pos))) return true;
-        }
-        return false;
-    };
-    if (off("-Dmebet.reports=")) reports_enabled = false;
-    if (off("-Dmebet.errors=")) errors_enabled = false;
+    if (prescan_off(raw, "-Dmebet.reports=")) reports_enabled = false;
+    if (prescan_off(raw, "-Dmebet.errors=")) errors_enabled = false;
 }
 
 }  // namespace mebet::jvmargs

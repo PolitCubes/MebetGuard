@@ -1168,11 +1168,13 @@ SCENARIOS = [
         build=lambda ctx, native, jar: dict(action="none")),
     # The launcher under the guard (LauncherGuard_lmodule, protectLauncher): its relaunch line
     # (ClientLauncherWrapper) passes -Djdk.attach.allowAttachSelf together with -XX:+DisableAttachMechanism —
-    # with the mechanism off nothing can attach, the process itself included — and -Dlauncher.wrappedLaunch.
+    # with the mechanism off nothing can attach, the process itself included — -Dlauncher.wrappedLaunch, and
+    # -Dmebet.splash=false from the launcher's customJvmOptions (it has a start screen of its own).
     _sc(id="launcher_options", kind="legit", module="jvm_options", guard="allow",
         title="Опции JVM самого лаунчера под стражем (allowAttachSelf при выключенном attach)", marker="TARGET did none",
         build=lambda ctx, native, jar: dict(action="none", jvm_args=[
-            "-Djdk.attach.allowAttachSelf", "-XX:+DisableAttachMechanism", "-Dlauncher.wrappedLaunch=true"])),
+            "-Djdk.attach.allowAttachSelf", "-XX:+DisableAttachMechanism", "-Dlauncher.wrappedLaunch=true",
+            "-Dmebet.splash=false"])),
     _sc(id="thread_churn", kind="legit", module="foreign_threads", guard="allow",
         title="2000 коротких Java-потоков (старт и выход через хуки)", marker="TARGET did thread-churn 2000",
         build=lambda ctx, native, jar: dict(action="thread-churn 2000")),

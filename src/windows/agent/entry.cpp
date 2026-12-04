@@ -180,8 +180,10 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     report::Reporter::instance().configure(reports, errors);
     tags::init();
 
-    // 1. Splash (ТЗ §4 step 2) — its own thread, after the process policies of step 1.
-    splash::start(static_cast<HMODULE>(boot->exe_module));
+    // 1. Splash (ТЗ §4 step 2) — its own thread, after the process policies of step 1. Not for a program
+    // that has a start screen of its own: -Dmebet.splash=false (the launcher under the guard).
+    if (!jvmargs::prescan_off(GetCommandLineA(), "-Dmebet.splash="))
+        splash::start(static_cast<HMODULE>(boot->exe_module));
 
     // 2. Java location, crypto warm-up before any hook exists (ТЗ §5), trust engine.
     launch::Context ctx;
