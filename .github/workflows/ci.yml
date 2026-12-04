@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 PolitCubes
 #
+# 0. version — the version of this run (tools/ci/version.sh): a merge into master is tagged vX.Y.Z here
+#    (minor + 1; label "patch" / "major" on the PR), everything else builds as <latest tag>-dev.<commit>.
 # 1. Build — build-windows-binaries / build-linux-binaries / build-macos-binaries: one machine for
 #    Windows and one for macOS, every arch and both variants on it (cross-compiled; Windows through
 #    a compiler cache); Linux one per arch, both variants on it. Every arch x variant uploads its own artifact
@@ -35,6 +37,28 @@ permissions:
   contents: read
 
 jobs:
+  # =================================== 0. version ==================================
+  # The only job that may write: it pushes the version tag of a merge (CHANGELOG.md, «Версии»). A tag pushed
+  # with this token starts no workflow, so the run that made it builds that version itself.
+  version:
+    name: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      label: ${{ steps.v.outputs.label }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh tools/ci/version.sh
+
   # =================================== 1. build ===================================
   # One machine for Windows and one for macOS, each building every arch and both variants (prod /
   # dev) — MSVC and Apple clang cross-compile, so all arches build on one runner; on Windows the six
@@ -46,6 +70,10 @@ jobs:
   # still uploads its own artifact, bin-<os>-<arch>-<variant>, with the same layout as before.
   build-windows-binaries:
     name: windows
+    needs: version
+    env:
+      MEBET_VERSION: ${{ needs.version.outputs.version }}
+      MEBET_VERSION_LABEL: ${{ needs.version.outputs.label }}
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
@@ -180,6 +208,10 @@ jobs:
 
   build-linux-binaries:
     name: linux ${{ matrix.arch }}
+    needs: version
+    env:
+      MEBET_VERSION: ${{ needs.version.outputs.version }}
+      MEBET_VERSION_LABEL: ${{ needs.version.outputs.label }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     # Built inside manylinux_2_28 (AlmaLinux 8), each arch on its own runner: the binaries need
@@ -254,6 +286,10 @@ jobs:
 
   build-macos-binaries:
     name: macos
+    needs: version
+    env:
+      MEBET_VERSION: ${{ needs.version.outputs.version }}
+      MEBET_VERSION_LABEL: ${{ needs.version.outputs.label }}
     # An Intel Mac: GitHub is short of arm64 Macs (its own notice: "longer queue times" for macOS arm64)
     # — the build waited there for a runner for many minutes and held up every macOS test. Building
     # needs no arm64 hardware: clang builds arm64 on Intel just as well; the arm64 e2e runs on arm64.

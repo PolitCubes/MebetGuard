@@ -86,6 +86,9 @@ $out = "$root/$Dir"
 New-Item -ItemType Directory -Force $out, "$root/symbols" | Out-Null
 Copy-Item "$bin/MebetGuard.exe", "$bin/MebetGuard.dll" $out
 Copy-Item "$bin/*.pdb" "$root/symbols"
+# The version beside the platform folder, not in it (a file next to the exe is closed as foreign, 207): in the
+# launcher it is guard/version.txt — LauncherGuard_lmodule unpacks each version into a folder of its own.
+Copy-Item "$b/version.txt" "$root/version.txt"
 
 $arch = @{ 'x64' = 'x64'; 'Win32' = 'x86'; 'ARM64' = 'arm64' }[$Platform]
 $variant = @{ 'release' = 'prod'; 'devtest' = 'dev' }[$Kind]

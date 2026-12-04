@@ -148,7 +148,8 @@ cmake --build build
 `jvm_options.json` — опции JVM (новая опция в профиле лаунчера без строки здесь закроет клиент с 208).
 
 Что и в какой версии появилось — [`CHANGELOG.md`](CHANGELOG.md): каждая защита приходит отдельным
-pull request и поднимает minor-версию; версия стража есть в каждом отчёте (`guard_version`).
+pull request; номер версии ставит CI тегом при мерже (minor + 1, см. «Версии» в CHANGELOG); версия стража
+есть в каждом отчёте (`guard_version`).
 
 ## Code signing policy
 

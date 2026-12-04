@@ -4,7 +4,46 @@ cmake_minimum_required(VERSION 3.18)
 
 # Mebet Anticheat — native client guard of PolitCubes.
 # Output per platform: the wrapper executable and the agent library (ТЗ §1: 1 exe + 1 dll).
-project(MebetGuard VERSION 0.3.0 LANGUAGES C CXX)
+
+# Version. Not kept in this file: CI tags every merge into master vX.Y.Z (minor + 1; a PR labelled "patch" or
+# "major" bumps that part instead) — CHANGELOG.md, «Версии».
+#   MEBET_VERSION       — X.Y.Z of this build: from CI (environment), else the latest vX.Y.Z tag behind HEAD, else 0.0.0.
+#   MEBET_VERSION_LABEL — what the reports, the version resource and guard/version.txt say: X.Y.Z for the tagged
+#                         commit itself, X.Y.Z-dev.<commit> for anything after it (a PR, a local build).
+set(MEBET_VERSION "$ENV{MEBET_VERSION}")
+set(MEBET_VERSION_LABEL "$ENV{MEBET_VERSION_LABEL}")
+if(NOT MEBET_VERSION)
+    execute_process(COMMAND git describe --tags --long --match "v[0-9]*.[0-9]*.[0-9]*"
+                    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" OUTPUT_VARIABLE _mebet_describe
+                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE _mebet_describe_rc)
+    if(_mebet_describe_rc EQUAL 0 AND _mebet_describe MATCHES "^v([0-9]+\\.[0-9]+\\.[0-9]+)-([0-9]+)-g([0-9a-f]+)$")
+        set(MEBET_VERSION "${CMAKE_MATCH_1}")
+        if(CMAKE_MATCH_2 EQUAL 0)
+            set(_mebet_label "${CMAKE_MATCH_1}")
+        else()
+            set(_mebet_label "${CMAKE_MATCH_1}-dev.${CMAKE_MATCH_3}")
+        endif()
+        if(NOT MEBET_VERSION_LABEL)
+            set(MEBET_VERSION_LABEL "${_mebet_label}")
+        endif()
+    else()
+        set(MEBET_VERSION "0.0.0")
+    endif()
+endif()
+if(NOT MEBET_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "MEBET_VERSION must be X.Y.Z, got '${MEBET_VERSION}'")
+endif()
+if(NOT MEBET_VERSION_LABEL)
+    set(MEBET_VERSION_LABEL "${MEBET_VERSION}-dev")
+endif()
+if(NOT MEBET_VERSION_LABEL MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.]+)?$")
+    message(FATAL_ERROR "MEBET_VERSION_LABEL must be X.Y.Z or X.Y.Z-<letters, digits, dots>, got '${MEBET_VERSION_LABEL}'")
+endif()
+
+project(MebetGuard VERSION ${MEBET_VERSION} LANGUAGES C CXX)
+message(STATUS "Mebet: version ${MEBET_VERSION_LABEL}")
+# For the launcher: guard/version.txt beside the platform folders (tools/ci/build-win.ps1, build-posix.sh).
+file(WRITE "${CMAKE_BINARY_DIR}/version.txt" "${MEBET_VERSION_LABEL}\n")
 
 set(MEBET_BUILD_KIND "release" CACHE STRING
     "release: every module on, the build players get; test: VM/WSL off (stand); devtest: also dev_mode off (dev-mode CI). test and devtest are never signed")
@@ -148,7 +187,7 @@ add_custom_command(
     OUTPUT "${MEBET_GEN}/mebet_config.hpp" "${MEBET_GEN}/mebet_trust_data.hpp"
     COMMAND Python3::Interpreter "${CMAKE_SOURCE_DIR}/tools/gen_config.py"
             --config "${CMAKE_SOURCE_DIR}/config" --out "${MEBET_GEN}" --kind ${MEBET_BUILD_KIND}
-            --os ${MEBET_OS} --arch ${MEBET_ARCH} --version ${PROJECT_VERSION} --commit "${MEBET_COMMIT}"
+            --os ${MEBET_OS} --arch ${MEBET_ARCH} --version ${MEBET_VERSION_LABEL} --commit "${MEBET_COMMIT}"
             --dsn-file "${MEBET_DSN_FILE}"
     DEPENDS ${MEBET_CONFIG_INPUTS} "${CMAKE_SOURCE_DIR}/tools/gen_config.py" "${MEBET_DSN_FILE}"
     COMMENT "Generating guard tables from config/"
