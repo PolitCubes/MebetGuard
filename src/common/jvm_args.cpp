@@ -14,6 +14,8 @@ namespace {
 
 bool starts(std::string_view s, std::string_view p) { return s.size() >= p.size() && s.compare(0, p.size(), p) == 0; }
 
+constexpr char kModeKey[] = "-Dmebet.mode=";
+
 // A file of source code in the main class's place, told the way the JDK tells one (libjli:
 // IsSourceFile, JLI_HasSuffix): by the extension of the name, in any case. The JDK also wants the
 // file to exist; that is not asked here — a file can appear after the check.
@@ -83,8 +85,9 @@ const char* kind_name(Kind k) {
 }
 
 bool allowed_option(std::string_view a) {
-    for (unsigned i = 0; i < config::kJvmOptionCount; ++i) {
-        const config::JvmOptionDef& d = config::kJvmOptions[i];
+    const config::ModeDef& mode = config::active();
+    for (unsigned i = 0; i < mode.jvm_option_count; ++i) {
+        const config::JvmOptionDef& d = mode.jvm_options[i];
         switch (d.match) {
             case config::OptMatch::exact:
                 if (a == d.arg) return true;
@@ -105,8 +108,9 @@ bool allowed_option(std::string_view a) {
 }
 
 bool allowed_value(std::string_view option, std::string_view value) {
-    for (unsigned i = 0; i < config::kJvmOptionCount; ++i) {
-        const config::JvmOptionDef& d = config::kJvmOptions[i];
+    const config::ModeDef& mode = config::active();
+    for (unsigned i = 0; i < mode.jvm_option_count; ++i) {
+        const config::JvmOptionDef& d = mode.jvm_options[i];
         if (d.match != config::OptMatch::next || option != d.arg) continue;
         if (d.next_value ? value == d.next_value : value_fits(d.value, value)) return true;
     }
@@ -128,6 +132,13 @@ Inspection inspect(const std::vector<std::string>& argv) {
     // a finding of its own, so a line that does it is closed whatever else it says.
     bool attach_off = false;
     std::vector<std::size_t> self_attach;  // findings of allowAttachSelf, dropped when attach is off
+    // -Dmebet.mode=<mode>. The process already runs in a mode: the wrapper picked it off the raw command
+    // line before the JDK parsed anything (prescan_mode), and every list is that mode's. The options as
+    // the JDK reads them must name the same mode (none named — the default one): a line that says one
+    // thing to the early look and another to the JVM is closed, and so is a mode that does not exist.
+    config::Mode named = config::kDefaultMode;
+    int named_at = 0;  // where the options name it; 0 — nowhere
+    std::string named_arg = kModeKey;
     for (int i = 1; i < static_cast<int>(argv.size()); ++i) {
         const std::string_view a = argv[i];
         auto add = [&](Kind k, std::string target) { r.findings.push_back({k, i, std::string(a), std::move(target)}); };
@@ -218,6 +229,13 @@ Inspection inspect(const std::vector<std::string>& argv) {
             r.window_icon = std::string(a.substr(13));
         } else if (starts(a, "-Dmebet.client=")) {
             r.client = lower_ascii(a.substr(15));
+        } else if (starts(a, kModeKey)) {
+            if (config::mode_by_id(a.substr(sizeof(kModeKey) - 1), named)) {
+                named_at = i;
+                named_arg = std::string(a);
+            } else {
+                add(Kind::unlisted, "-Dmebet.mode");
+            }
         }
         if (a == "-XX:+DisableAttachMechanism") attach_off = true;
         if (a == "-XX:-DisableAttachMechanism") attach_off = false;
@@ -226,7 +244,32 @@ Inspection inspect(const std::vector<std::string>& argv) {
         for (auto it = self_attach.rbegin(); it != self_attach.rend(); ++it)
             r.findings.erase(r.findings.begin() + static_cast<std::ptrdiff_t>(*it));
     }
+    if (named != config::mode()) r.findings.push_back({Kind::unlisted, named_at, named_arg, "-Dmebet.mode"});
     return r;
+}
+
+config::Mode prescan_mode(const std::string& raw) {
+    // The last mention decides, as the JVM takes the last of a repeated property. A value that names no
+    // mode leaves the choice as it was: inspect() closes such a line once the JDK has parsed it.
+    config::Mode mode = config::kDefaultMode;
+    const std::size_t klen = sizeof(kModeKey) - 1;
+    std::size_t pos = 0;
+    while ((pos = raw.find(kModeKey, pos)) != std::string::npos) {
+        pos += klen;
+        std::size_t end = pos;
+        while (end < raw.size() && raw[end] != ' ' && raw[end] != '"' && raw[end] != '\t') ++end;
+        config::mode_by_id(std::string_view(raw).substr(pos, end - pos), mode);
+    }
+    return mode;
+}
+
+config::Mode prescan_mode(int argc, const char* const* argv) {
+    config::Mode mode = config::kDefaultMode;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view a = argv[i] ? argv[i] : "";
+        if (starts(a, kModeKey)) config::mode_by_id(a.substr(sizeof(kModeKey) - 1), mode);
+    }
+    return mode;
 }
 
 bool prescan_off(const std::string& raw, const char* key) {

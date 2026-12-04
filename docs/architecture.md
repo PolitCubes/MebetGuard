@@ -3,7 +3,25 @@
 Физически: один exe (обёртка) и одна библиотека (агент). На Windows exe запускается дважды: процесс,
 который запустил лаунчер, — первая стадия, она только запускает игру своим дочерним процессом и ждёт
 её; агент и JVM — в процессе игры. На Linux и macOS процесс один. «Модуль» — блок
-кода со своей зоной ответственности и своим уровнем в [`config/modules.json`](../config/modules.json).
+кода со своей зоной ответственности и своим уровнем в
+[`config/common/modules.json`](../config/common/modules.json).
+
+## Режимы
+
+Страж охраняет одну из двух программ, и это его режим: **игра** (по умолчанию) или **лаунчер**
+(`-Dmebet.mode=launcher`). Режим — папка конфига: `config/common/` действует всегда, `config/<режим>/`
+добавляет к нему или меняет своё ([`config/README.md`](../config/README.md)).
+
+| Что | Где | Как |
+|---|---|---|
+| решение | `src/common/jvm_args.cpp` (`prescan_mode`) | обёртка первым шагом ищет `-Dmebet.mode=` в строке запуска — до политики процесса, до первой стадии; режим кладётся в `BootInfo::mode`, агент берёт его оттуда |
+| сверка | `src/common/jvm_args.cpp` (`inspect`) | строка, как её разобрал JDK, должна называть тот же режим; другой или несуществующий — закрытие 208 |
+| доступ | `src/common/config.hpp` | `config::level()`, `config::opt()`, `config::active()` и `config::trust()` отвечают за режим процесса; таблицы на каждый режим собирает `tools/gen_config.py` |
+
+Режим выбирает тот, кто запускает стража, поэтому выбором режима ничего нельзя выиграть: защиты в обоих
+одни и те же (свой уровень — только у модулей с `per_mode`: заставка, заголовок окна, фильтр ввода), а
+списки разрешённого у каждого режима свои — библиотек игры нет в списке лаунчера, Java лаунчера нет в
+списке игры.
 
 ## Порядок запуска (Windows)
 
@@ -24,11 +42,11 @@
 
 ## Модули → код
 
-| Модуль (`modules.json`) | Код |
+| Модуль (`config/common/modules.json`) | Код |
 |---|---|
 | `env_hardening`, `extension_point_disable` | `shared/hardening.cpp` |
 | `jvm_launch` | `launch/launch.cpp` |
-| `jvm_options` | `src/common/jvm_args.cpp` (сверка со списком `config/jvm_options.json`), `launch/launch.cpp` и `src/posix/agent/entry.cpp` (`check_agent_args`) |
+| `jvm_options` | `src/common/jvm_args.cpp` (сверка со списком режима: `jvm_options.json` в `config/common` и `config/<режим>`), `launch/launch.cpp` и `src/posix/agent/entry.cpp` (`check_agent_args`) |
 | `startup_self_check` | `scan/scans.cpp` (`startup_check`), `entry.cpp` (`check_jvm_library`) |
 | `proxy_dll` | `launch/launch.cpp` (`check_files`) |
 | `module_trust` | `hooks/load_gate.cpp` (решение в потоке загрузки), `trust/*` (правила) |
@@ -154,10 +172,11 @@ ARM64X — правки, которые делают из файла его x64-
 
 ## Списки
 
-Всё разрешённое — в `config/` и вшивается генератором `tools/gen_config.py`:
-`publishers.json` (CN + O + класс корня), `roots.json` + `roots/*.pem`, `denylist.json`,
-`hashes/*.txt` (нативы по SHA-256, `tools/snap_hashes.py`). Правило Microsoft и правило
-WHQL-драйвера видеокарты — в коде (`trust/engine.cpp`).
+Всё разрешённое — в `config/` и вшивается генератором `tools/gen_config.py`, отдельной таблицей на
+каждый режим (общие списки `config/common/` плюс списки режима): `allow/publishers.json` (CN + O +
+класс корня), `allow/roots.json` + `allow/roots/*.pem`, `deny/denylist.json`, `allow/hashes/*.txt`
+(файлы по SHA-256, `tools/snap_hashes.py`). Движок берёт таблицу своего режима (`config::trust()`).
+Правило Microsoft и правило WHQL-драйвера видеокарты — в коде (`trust/engine.cpp`).
 
 Решение о файле движок хранит в памяти только для файла, который не может изменить никто, кроме
 администратора: системный том (его узнают по устройству тома, а не по серийному номеру — номер пишет

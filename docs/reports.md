@@ -8,7 +8,7 @@
 
 ## Откуда берутся DSN
 
-В git DSN нет: в [`config/reporting.json`](../config/reporting.json) поля `errors_dsn` и
+В git DSN нет: в [`config/common/reporting.json`](../config/common/reporting.json) поля `errors_dsn` и
 `reports_dsn` пустые и такими остаются. Сборка берёт их из переменных окружения
 `MEBET_ERRORS_DSN` / `MEBET_REPORTS_DSN` на шаге `cmake` (configure): CMake кладёт их в
 `build/…/generated/dsn_override.txt`, `tools/gen_config.py --dsn-file` вшивает их в
@@ -45,7 +45,7 @@ GLITCHTIP_ERRORS_DSN` спросит значение и не оставит е�
 
 ## Что уходит
 
-**Метки каждого события:** версия и вид сборки, архитектура, версия, сборка и редакция
+**Метки каждого события:** версия и вид сборки, режим стража (`mode`: игра или лаунчер), архитектура, версия, сборка и редакция
 Windows (или ядро Linux/macOS), клиент и Java, вендор и версия драйвера видеокарты, язык
 системы, класс ВМ, Secure Boot и HVCI вкл/выкл, случайный id сеанса и секунды от старта.
 
@@ -86,7 +86,7 @@ SMBIOS, заголовки окон, список процессов (кроме
 
 1. Задача «Closed: unknown module X (Y)» — посмотреть VERSIONINFO и подпись, SHA-256 на
    VirusTotal поиском по хэшу.
-2. Честный подписанный софт → запись в `config/publishers.json` (CN + O + корень из
+2. Честный подписанный софт → запись в `config/common/allow/publishers.json` (CN + O + корень из
    карточки). Неподписанный честный → SHA-256 в собранный список, только если продукт понятен.
-3. Чит → `config/denylist.json` (отпечаток листа или издатель + имя файла).
+3. Чит → `config/common/deny/denylist.json` (отпечаток листа или издатель + имя файла).
 4. Пересборка и переподпись стража; задачу закрыть с версией релиза.

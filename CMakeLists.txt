@@ -160,10 +160,11 @@ endif()
 # --- Config → C++ tables (ТЗ §3: lists and levels are baked into the build) ---------------
 set(MEBET_GEN "${CMAKE_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${MEBET_GEN}")
-file(GLOB MEBET_CONFIG_INPUTS CONFIGURE_DEPENDS
-     "${CMAKE_SOURCE_DIR}/config/*.json" "${CMAKE_SOURCE_DIR}/config/roots/*.pem" "${CMAKE_SOURCE_DIR}/config/hashes/*.txt")
+# Every file under config/ (config/README.md: common/ and one folder per mode) is an input of the generator.
+file(GLOB_RECURSE MEBET_CONFIG_INPUTS CONFIGURE_DEPENDS
+     "${CMAKE_SOURCE_DIR}/config/*.json" "${CMAKE_SOURCE_DIR}/config/*.pem" "${CMAKE_SOURCE_DIR}/config/*.txt")
 # GlitchTip DSNs come from the environment at configure time (CI: the GLITCHTIP_ERRORS_DSN /
-# GLITCHTIP_REPORTS_DSN repository secrets, release builds only), never from git: config/
+# GLITCHTIP_REPORTS_DSN repository secrets, release builds only), never from git: config/common/
 # reporting.json keeps them empty. They go through a file in the build tree, not the command line,
 # so no build log shows them; the file is rewritten only when a value changes. No variable = that
 # channel is silent in this build (forks, local builds).

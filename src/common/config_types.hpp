@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PolitCubes
-// Types of the tables that tools/gen_config.py generates from config/*.json.
+// Types of the tables that tools/gen_config.py generates from config/.
 // The tables themselves live in the generated headers mebet_config.hpp and
 // mebet_trust_data.hpp; nothing here is read from disk at runtime (ТЗ §3).
 #pragma once
@@ -18,10 +18,10 @@ enum class Level : unsigned char {
     on,      // always active, no verdict (hardening, DACL, dropping injected input…)
 };
 
+// A module's level is not here: it is the mode's (ModeDef::levels in the generated header, config::level()).
 struct ModuleDef {
     const char* id;
     const char* title;  // UTF-8, for reports and logs
-    Level level;
     bool locked;  // dev_mode: cannot be switched off in any build
 };
 
@@ -64,7 +64,7 @@ struct PublisherDef {
 // One accepted (CN, O[, issuer CN]) variant of a publisher, already normalized with
 // mebet::normalize_name (case and punctuation folded).
 struct SignerDef {
-    std::uint16_t publisher;  // index into kPublishers
+    std::uint16_t publisher;  // index into the publishers of the same mode (TrustDef)
     const char* cn;
     const char* o;
     const char* issuer_cn;  // nullptr = any issuer
@@ -95,10 +95,25 @@ struct DenyDef {
 struct HashDef {
     std::uint64_t size;
     unsigned char sha256[32];
-    const char* label;  // "<profile>:<path>"
+    const char* label;  // "<list>:<path>" — the list is the file of allow/hashes/ it came from
 };
 
-// An allowed JVM option (config/jvm_options.json, ТЗ §4).
+// What may and what may not be loaded into the process in one mode: config/common/allow and deny together
+// with the mode's own (config/<mode>/allow, deny). Indexes in these tables are the mode's own.
+struct TrustDef {
+    const PublisherDef* publishers;
+    unsigned publisher_count;
+    const SignerDef* signers;
+    unsigned signer_count;
+    const ObservationDef* observations;
+    unsigned observation_count;
+    const DenyDef* denylist;
+    unsigned deny_count;
+    const HashDef* hashes;  // sorted by size (lookup by size first)
+    unsigned hash_count;
+};
+
+// An allowed JVM option (config/common/jvm_options.json and the mode's own, ТЗ §4).
 enum class OptMatch : unsigned char {
     exact,   // the whole argument
     prefix,  // the argument starts with `arg`; the rest is judged by `value`

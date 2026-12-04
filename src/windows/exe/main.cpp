@@ -20,6 +20,7 @@
 #include "boot_info.hpp"
 #include "config.hpp"
 #include "hardening.hpp"
+#include "jvm_args.hpp"
 #include "nt.hpp"
 #include "pe_hash.hpp"
 
@@ -76,7 +77,7 @@ DWORD WINAPI fail_box_main(void* p) {
         box.title += ru ? d.title_ru : d.title_en;
         // No thread for it (out of resources): no box — shown here it would wait with no time limit.
         if (HANDLE t = CreateThread(nullptr, 0, &fail_box_main, &box, 0, nullptr)) {
-            WaitForSingleObject(t, mebet::config::opt::close_window_max_ms);
+            WaitForSingleObject(t, mebet::config::opt().close_window_max_ms);
             CloseHandle(t);
         }
     }
@@ -300,8 +301,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     boot.exe_module = instance;
     boot.start_ms = GetTickCount64();
 
-    // Step 0 — no program of the player may open this process for its memory, from the very start.
+    // Step 0 — no program of the player may open this process for its memory, from the very start. It does
+    // not wait for the mode: this protection is the same in every one.
     mebet::win::protect_process_early();
+
+    // The mode (config/<mode>/) — which program this process guards. Every list and every setting read
+    // from here on is that mode's, in both stages and in the agent.
+    mebet::config::set_mode(mebet::jvmargs::prescan_mode(GetCommandLineA()));
+    boot.mode = static_cast<std::uint32_t>(mebet::config::mode());
 
     // Anything but a first stage's own child is a first stage: it starts the game and waits for it.
     if (!started_by_first_stage()) run_launcher_stage(module_path(nullptr));

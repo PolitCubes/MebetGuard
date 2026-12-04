@@ -1,7 +1,6 @@
 {
-  "$comment": "Разрешённые опции JVM (ТЗ §4, §10). Модуль jvm_options: опция до главного класса, которой здесь нет, закрывает игру кодом 208 ещё до запуска JVM. Агенты (-agentpath, -javaagent, -Xrun) и опции, меняющие место JVM, судит модуль jvm_agents, как и раньше. Источники: jvmArgs профилей modern и classic вместе с их необязательными действиями (updates/profiles/*.json) и то, что добавляет сам лаунчер (ClientLauncherProcess, ReadyProfileImpl, LauncherGuard_lmodule), и строка самого лаунчера, когда он запущен под стражем (ClientLauncherWrapper: -Djdk.attach.allowAttachSelf вместе с -XX:+DisableAttachMechanism не включает attach — механизма нет, это правило в src/common/jvm_args.cpp, не строка здесь). Новая опция в профиле = строка здесь + пересборка. Виды записи: arg — точное совпадение; prefix + value — начало опции и вид остатка (any — что угодно, size — число с k/m/g, int — число); arg + next — опция, у которой значение идёт следующим аргументом или после '=' (next: список точных значений или \"any\"). Секция test попадает только в сборки test/devtest. Запуск не главным классом (-jar, -m, --module, файл-исходник .java) сюда не вносится: страж закрывает его всегда, лаунчер так игру не запускает.",
+  "$comment": "Режим «игра»: опции JVM, разрешённые в строке запуска игры, — вдобавок к общим (config/common/jvm_options.json). Модуль jvm_options: опция до главного класса, которой нет ни здесь, ни в общем списке, закрывает игру кодом 208 ещё до запуска JVM. Источники: jvmArgs профилей modern и classic вместе с их необязательными действиями (updates/profiles/*.json) и то, что добавляет сам лаунчер к строке игры (ClientLauncherProcess, ReadyProfileImpl, LauncherGuard_lmodule). Новая опция в профиле = строка здесь + пересборка стража. Виды записи и то, чего не разрешит ни один список, — в общем файле. Секция test попадает только в сборки test/devtest.",
   "options": [
-    { "arg": "-XX:+DisableAttachMechanism", "why": "профили modern, classic" },
     { "arg": "-XX:-EnableDynamicAgentLoading", "why": "рекомендация профилям (docs/launcher-integration.md)" },
     { "arg": "-XX:+UseCompactObjectHeaders", "why": "профили modern, classic" },
     { "arg": "-XX:+AlwaysPreTouch", "why": "профили modern, classic" },
@@ -31,17 +30,8 @@
     { "arg": "-Dlauncher.dev=true", "why": "лаунчер не в PROD (ClientLauncherProcess)" },
     { "arg": "-Dlauncher.debug=true", "why": "лаунчер не в PROD (ClientLauncherProcess)" },
     { "arg": "-Dlauncher.stacktrace=true", "why": "лаунчер не в PROD (ClientLauncherProcess)" },
-    { "arg": "-Dlauncher.wrappedLaunch=true", "why": "сам лаунчер под стражем: его перезапуск (ClientLauncherWrapper, protectLauncher)" },
-    { "prefix": "-Xmx", "value": "size", "why": "память из настроек лаунчера (ClientLauncherProcess, ReadyProfileImpl)" },
-    { "prefix": "-Xms", "value": "size", "why": "память из настроек лаунчера (ReadyProfileImpl)" },
     { "prefix": "-Djava.library.path=", "value": "any", "why": "папка natives (лаунчер, classic); её содержимое проверяет proxy_dll" },
-    { "prefix": "-Djava.class.path=", "value": "any", "why": "classpath лаунчера при useClasspathProperty" },
-    { "prefix": "-Dfile.encoding=", "value": "any", "why": "кодировка; клиент в tests/perf/minecraft" },
     { "prefix": "-Dorg.lwjgl.opengl.libname=", "value": "any", "why": "рекомендация профилям: opengl32.dll из System32 (docs/launcher-integration.md); саму DLL судит шлюз загрузки" },
-    { "prefix": "-Dmebet.", "value": "any", "why": "свойства стража (docs/launcher-integration.md) и цели e2e" },
-    { "arg": "-cp", "next": "any", "why": "classpath лаунчера" },
-    { "arg": "-classpath", "next": "any", "why": "classpath лаунчера" },
-    { "arg": "--class-path", "next": "any", "why": "classpath лаунчера" },
     { "arg": "--add-exports", "next": ["java.base/jdk.internal.misc=ALL-UNNAMED"], "why": "classic" },
     { "arg": "--add-opens", "next": [
         "java.base/jdk.internal.loader=ALL-UNNAMED",

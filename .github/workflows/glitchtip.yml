@@ -24,7 +24,7 @@ on:
       - src/windows/CMakeLists.txt
       - tools/gen_config.py
       - tools/ci/glitchtip_check.py
-      - config/reporting.json
+      - config/common/reporting.json
       - tests/native/report_smoke.cpp
       - CMakeLists.txt
       - .github/workflows/glitchtip.yml

@@ -111,29 +111,33 @@ bool content_stays(const State& st, HANDLE file) {
 // --- Collected list: native libraries by SHA-256 (ТЗ §6) ---------------------------------
 
 bool hash_size_listed(std::uint64_t size) {
-    const auto* begin = config::kNativeHashes;
-    const auto* end = config::kNativeHashes + config::kNativeHashCount;
+    const config::TrustDef& t = config::trust();
+    const auto* begin = t.hashes;
+    const auto* end = t.hashes + t.hash_count;
     const auto* it = std::lower_bound(begin, end, size, [](const config::HashDef& h, std::uint64_t s) { return h.size < s; });
     return it != end && it->size == size;
 }
 
 const char* hash_listed(std::uint64_t size, const Sha256Digest& d) {
-    for (unsigned i = 0; i < config::kNativeHashCount; ++i) {
-        const auto& h = config::kNativeHashes[i];
+    const config::TrustDef& t = config::trust();
+    for (unsigned i = 0; i < t.hash_count; ++i) {
+        const auto& h = t.hashes[i];
         if (h.size == size && std::memcmp(h.sha256, d.bytes, 32) == 0) return h.label;
     }
     return nullptr;
 }
 
 bool denylist_has_file_hashes() {
-    for (unsigned i = 0; i < config::kDenylistCount; ++i)
-        if (config::kDenylist[i].kind == config::DenyKind::file_sha256) return true;
+    const config::TrustDef& t = config::trust();
+    for (unsigned i = 0; i < t.deny_count; ++i)
+        if (t.denylist[i].kind == config::DenyKind::file_sha256) return true;
     return false;
 }
 
 const char* denied_file_hash(const Sha256Digest& d) {
-    for (unsigned i = 0; i < config::kDenylistCount; ++i) {
-        const auto& e = config::kDenylist[i];
+    const config::TrustDef& t = config::trust();
+    for (unsigned i = 0; i < t.deny_count; ++i) {
+        const auto& e = t.denylist[i];
         if (e.kind == config::DenyKind::file_sha256 && std::memcmp(e.sha256, d.bytes, 32) == 0) return e.id;
     }
     return nullptr;
@@ -142,8 +146,9 @@ const char* denied_file_hash(const Sha256Digest& d) {
 const char* denied_signer(const Signer& s, const std::wstring& file_name) {
     const std::string cn = normalize_name(s.cn), o = normalize_name(s.o), issuer = normalize_name(s.issuer_cn);
     const std::string file = to_utf8(lower_ascii(file_name));
-    for (unsigned i = 0; i < config::kDenylistCount; ++i) {
-        const auto& e = config::kDenylist[i];
+    const config::TrustDef& t = config::trust();
+    for (unsigned i = 0; i < t.deny_count; ++i) {
+        const auto& e = t.denylist[i];
         switch (e.kind) {
             case config::DenyKind::leaf_sha256:
                 if (std::memcmp(e.sha256, s.leaf_sha256.bytes, 32) == 0) return e.id;
@@ -213,17 +218,19 @@ int publisher_of(const Signer& s, const std::wstring& path, bool* new_cert) {
     *new_cert = false;
     if (s.pinned_mask == 0) return -1;
     const std::string cn = normalize_name(s.cn), o = normalize_name(s.o), issuer = normalize_name(s.issuer_cn);
-    for (const auto& d : config::kSigners) {
-        const auto& p = config::kPublishers[d.publisher];
+    const config::TrustDef& t = config::trust();
+    for (unsigned k = 0; k < t.signer_count; ++k) {
+        const auto& d = t.signers[k];
+        const auto& p = t.publishers[d.publisher];
         if ((p.root_mask & s.pinned_mask) == 0 || cn != d.cn || o != d.o) continue;
         if (d.issuer_cn && issuer != d.issuer_cn) continue;
         if (p.min_product_version && compare_versions(product_version(path), p.min_product_version) < 0) continue;
         bool seen = false;
         bool any_observation = false;
-        for (unsigned i = 0; i < config::kObservationCount; ++i) {
-            if (config::kObservations[i].publisher != d.publisher) continue;
+        for (unsigned i = 0; i < t.observation_count; ++i) {
+            if (t.observations[i].publisher != d.publisher) continue;
             any_observation = true;
-            const char* pre = config::kObservations[i].serial_prefix;
+            const char* pre = t.observations[i].serial_prefix;
             if (s.serial.compare(0, std::strlen(pre), pre) == 0) seen = true;
         }
         *new_cert = any_observation && !seen;
@@ -256,9 +263,9 @@ bool apply_signers(const Signatures& sigs, const std::wstring& path, Verdict& v)
         if (p >= 0) {
             v.allowed = true;
             v.publisher = p;
-            v.trust = std::strcmp(config::kPublishers[p].group, "java") == 0 ? Trust::java : Trust::publisher;
+            v.trust = std::strcmp(config::trust().publishers[p].group, "java") == 0 ? Trust::java : Trust::publisher;
             v.rule = "publisher";
-            v.matched = config::kPublishers[p].id;
+            v.matched = config::trust().publishers[p].id;
             v.new_certificate = fresh;
             return true;
         }
@@ -573,7 +580,7 @@ Decision decide(HANDLE file, const std::wstring& path_hint) {
         const double seen_ms = static_cast<double>(watchdog::witnessed_100ns() - witnessed0) / 10000.0 + 1500.0;
         if (seen_ms < judged_ms) judged_ms = seen_ms;
     }
-    if (judged_ms > static_cast<double>(config::opt::verify_timeout_ms)) {
+    if (judged_ms > static_cast<double>(config::opt().verify_timeout_ms)) {
         v.allowed = false;
         v.reason = config::Reason::verify_timeout;
         v.rule = "timeout";

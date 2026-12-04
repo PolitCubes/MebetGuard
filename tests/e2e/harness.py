@@ -48,7 +48,7 @@ else:
 
 
 def load_codes():
-    data = json.loads((REPO / "config" / "exit_codes.json").read_text(encoding="utf-8"))
+    data = json.loads((REPO / "config" / "common" / "exit_codes.json").read_text(encoding="utf-8"))
     return {r["id"]: r["code"] for r in data["codes"]}
 
 
@@ -1166,15 +1166,15 @@ SCENARIOS = [
     _sc(id="clean_launch", kind="legit", module="—", guard="allow",
         title="Обычный запуск без атаки", marker="TARGET did none",
         build=lambda ctx, native, jar: dict(action="none")),
-    # The launcher under the guard (LauncherGuard_lmodule, protectLauncher): its relaunch line
-    # (ClientLauncherWrapper) passes -Djdk.attach.allowAttachSelf together with -XX:+DisableAttachMechanism —
-    # with the mechanism off nothing can attach, the process itself included — -Dlauncher.wrappedLaunch, and
-    # -Dmebet.splash=false from the launcher's customJvmOptions (it has a start screen of its own).
-    _sc(id="launcher_options", kind="legit", module="jvm_options", guard="allow",
-        title="Опции JVM самого лаунчера под стражем (allowAttachSelf при выключенном attach)", marker="TARGET did none",
+    # The launcher under the guard (LauncherGuard_lmodule, protectLauncher), in its own mode
+    # (-Dmebet.mode=launcher, config/launcher/). Its relaunch line (ClientLauncherWrapper) passes
+    # -Djdk.attach.allowAttachSelf together with -XX:+DisableAttachMechanism — with the mechanism off nothing
+    # can attach, the process itself included — and -Dlauncher.wrappedLaunch, an option of that mode only.
+    _sc(id="mode_launcher_line", kind="legit", module="jvm_options", guard="allow",
+        title="Режим лаунчера: строка самого лаунчера (-Dmebet.mode=launcher и его опции)", marker="TARGET did none",
         build=lambda ctx, native, jar: dict(action="none", jvm_args=[
-            "-Djdk.attach.allowAttachSelf", "-XX:+DisableAttachMechanism", "-Dlauncher.wrappedLaunch=true",
-            "-Dmebet.splash=false"])),
+            "-Dmebet.mode=launcher", "-Djdk.attach.allowAttachSelf", "-XX:+DisableAttachMechanism",
+            "-Dlauncher.wrappedLaunch=true", "-Dmebet.splash=false"])),
     _sc(id="thread_churn", kind="legit", module="foreign_threads", guard="allow",
         title="2000 коротких Java-потоков (старт и выход через хуки)", marker="TARGET did thread-churn 2000",
         build=lambda ctx, native, jar: dict(action="thread-churn 2000")),
@@ -1274,8 +1274,31 @@ SCENARIOS = [
         guard="close:foreign_agent_arg", title="Чужой -agentpath (нативный JVMTI-агент)",
         marker="ATTACK native Agent_OnLoad",
         build=lambda ctx, native, jar: dict(jvm_args=["-agentpath:" + str(native)])),
+    # Each mode has its own list of JVM options (config/<mode>/jvm_options.json on top of config/common/).
+    # An option of the other mode's list is not on this one's: the line runs on plain Java and is closed
+    # by the guard. So is a mode that does not exist.
+    _sc(id="mode_launcher_option_in_game", kind="attack", module="jvm_options", guard="close:foreign_agent_arg",
+        title="Режим игры: опция из списка лаунчера (-Dlauncher.wrappedLaunch) без режима лаунчера",
+        marker="TARGET did none",
+        build=lambda ctx, native, jar: dict(action="none", jvm_args=["-Dlauncher.wrappedLaunch=true"])),
+    _sc(id="mode_game_option_in_launcher", kind="attack", module="jvm_options", guard="close:foreign_agent_arg",
+        title="Режим лаунчера: опция из списка игры (-Dfml.ignorePatchDiscrepancies)", marker="TARGET did none",
+        build=lambda ctx, native, jar: dict(action="none", jvm_args=[
+            "-Dmebet.mode=launcher", "-Dfml.ignorePatchDiscrepancies=true"])),
+    _sc(id="mode_unknown", kind="attack", module="jvm_options", guard="close:foreign_agent_arg",
+        title="Режим, которого нет (-Dmebet.mode=nosuch)", marker="TARGET did none",
+        build=lambda ctx, native, jar: dict(action="none", jvm_args=["-Dmebet.mode=nosuch"])),
+    # The mode is decided once, by a look at the whole line before the JDK has parsed it, and the options
+    # the JDK then reads must name the same one. Here the launcher's mode is named past the main class,
+    # where it is the program's argument and no option at all: the guard has taken the line for the
+    # launcher's, Java has not — closed. (What the harness adds after it — "-cp <classes> MebetTarget" —
+    # is the program's arguments too.)
+    _sc(id="mode_named_past_main_class", kind="attack", module="jvm_options", guard="close:foreign_agent_arg",
+        title="Режим назван за главным классом: страж читает его там, Java — нет", marker="TARGET did none",
+        build=lambda ctx, native, jar: dict(action="none", jvm_args=[
+            "-cp", str(ctx.classes), "MebetTarget", "-Dmebet.mode=launcher"])),
     # An option that is no agent at all and still puts code in front of the game's classes: the JVM
-    # creates the named class loader before main(). Not on config/jvm_options.json — closed with it.
+    # creates the named class loader before main(). Not on the mode's jvm_options.json — closed with it.
     _sc(id="jvm_options_unlisted", kind="attack", module="jvm_options", guard="close:foreign_agent_arg",
         title="Опция JVM не из списка: свой системный загрузчик классов (-Djava.system.class.loader)",
         marker="ATTACK system class loader ran",

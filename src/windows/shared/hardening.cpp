@@ -115,7 +115,7 @@ void harden_process(BootInfo& boot) {
         set_var("VK_LOADER_LAYERS_DISABLE", kVulkanLayersDisable);
         set_var("VK_LOADER_LAYERS_ALLOW", kVulkanLayersAllow);
         boot.hardening |= kBootEnvCleared | kBootVulkanFiltered;
-        if (config::opt::nvidia_shim_mccompat) set_var(kShimMcCompatName, kShimMcCompatValue);
+        if (config::opt().nvidia_shim_mccompat) set_var(kShimMcCompatName, kShimMcCompatValue);
     }
 }
 
