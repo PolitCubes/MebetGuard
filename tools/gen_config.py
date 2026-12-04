@@ -15,7 +15,9 @@ Layout (config/README.md is the map for people):
 
 A file in a mode's folder goes with the file of the same name in common/:
 
-    modules.json, options.json                  the mode's rows replace the common ones
+    modules.json, options.json                  the mode's rows replace the common ones — for the splash
+                                                and its timings only (MODE_MODULES, MODE_OPTIONS): every
+                                                protection and its settings are the same in every mode
     jvm_options.json, allow/publishers.json,
     allow/hashes/*.txt, deny/denylist.json      the mode's rows are added to the common ones
 
@@ -55,8 +57,15 @@ MODES = ("game", "launcher")
 # A hash list of the tests' own files: allow/hashes/<name>.test.txt, read for the test builds only.
 TEST_LIST = ".test.txt"
 
-# Modules no mode may have a level of its own for: the lists of a mode are in force only through them.
-# A mode that could turn one down would let the other mode's program run under its lighter settings.
+# What a mode may have of its own besides its lists: how the program looks while it starts. Never a
+# protection and never a setting of one — whoever starts the guard picks the mode with the command line,
+# so nothing that guards the process may depend on it. A new name here is a decision about the
+# protection, not an edit of the config (tests/config/check_gen_config.py states the same list).
+MODE_MODULES = ("splash",)
+MODE_OPTIONS = ("splash_min_ms", "splash_fade_ms")
+
+# The lists of a mode are in force only through these two, so each is locked — it closes in every build.
+# One that only reported would let the other mode's program run under this mode's lists.
 CORE_MODULES = ("module_trust", "jvm_options")
 
 COMMON_FILES = {"modules.json", "options.json", "jvm_options.json", "exit_codes.json", "reporting.json",
@@ -72,9 +81,23 @@ def fail(msg):
     raise ConfigError(msg)
 
 
-def load(path):
+def no_repeats(pairs):
+    """A JSON object as a dict. A key written twice is an error: json would keep the last one in silence,
+    and the file would say one thing to its reader and another to the build."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("the key '%s' is written twice in one object" % key)
+        obj[key] = value
+    return obj
+
+
+def load(path, where):
     with open(path, encoding="utf-8") as fh:
-        return json.load(fh)
+        try:
+            return json.load(fh, object_pairs_hook=no_repeats)
+        except ValueError as e:
+            fail("%s: %s" % (where, e))
 
 
 def check_keys(obj, where, required, optional=()):
@@ -189,6 +212,13 @@ def check_tree(cfg_dir):
             if rel in files:
                 continue
             if re.fullmatch(r"allow/hashes/[^/]+\.txt", rel):
+                # A list of the tests' files under a name that only looks like one (x.tests.txt, x-test.txt,
+                # x.TEST.txt) would be an ordinary list: the release build would allow its files.
+                name = rel.rsplit("/", 1)[1]
+                words = re.split(r"[^a-z0-9]+", name.lower())
+                if ("test" in words or "tests" in words) and not name.endswith(TEST_LIST):
+                    fail("config/%s/%s: a list of the tests' files is named <name>%s — under this name the "
+                         "release build would read it as well" % (folder, rel, TEST_LIST))
                 continue
             if folder == "common" and re.fullmatch(r"allow/roots/[^/]+\.pem", rel):
                 continue
@@ -198,7 +228,8 @@ def check_tree(cfg_dir):
 
 
 def gen_modules(common, per_mode, kind):
-    """(id, title, locked) of every module and, per mode, the level of each in this build."""
+    """(id, title, locked) of every module; per mode, the level of each in this build; and the levels
+    of the common file alone — what a mode has where it says nothing of its own."""
     check_keys(common, "common/modules.json", ["modules"])
     # `devtest` is the test build with the dev_mode module turned off, so the other layers can
     # be tested on a dev-mode CI runner (GitHub Windows has test signing). Unsigned, never
@@ -208,7 +239,7 @@ def gen_modules(common, per_mode, kind):
     index = {}
     for i, m in enumerate(common["modules"]):
         where = "common/modules.json modules[%d]" % i
-        check_keys(m, where, ["id", "title", "section", "release", "test"], ["locked", "per_mode"])
+        check_keys(m, where, ["id", "title", "section", "release", "test"], ["locked"])
         mid = ident(m["id"], where)
         if mid in index:
             fail("%s: duplicate id %s" % (where, mid))
@@ -221,16 +252,21 @@ def gen_modules(common, per_mode, kind):
             fail("%s: a locked module closes in every build" % where)
         if mid == "dev_mode" and (not m.get("locked") or m["release"] != "close" or m["test"] != "close"):
             fail("%s: dev_mode must be locked to close in release and test (ТЗ §8)" % where)
-        if "per_mode" in m and m["per_mode"] is not True:
-            fail("%s: per_mode is true or absent" % where)
-        if m.get("per_mode") and (m.get("locked") or mid in CORE_MODULES):
-            fail("%s: %s is the same in every mode — a locked module and %s cannot be per_mode"
-                 % (where, mid, ", ".join(CORE_MODULES)))
+        if mid in CORE_MODULES and not m.get("locked"):
+            fail("%s: %s must be locked (close in every build) — the lists of a mode are in force only "
+                 "through it" % (where, mid))
+        if mid in MODE_MODULES and m.get("locked"):
+            fail("%s: %s may have a level of its own in a mode, so it cannot be locked" % (where, mid))
         index[mid] = len(rows)
         rows.append(m)
     for required in ("dev_mode",) + CORE_MODULES:
         if required not in index:
             fail("common/modules.json: %s is mandatory" % required)
+
+    def level_of(m, src):
+        # devtest drops only dev_mode (its layers are tested on a dev-mode CI runner).
+        return "off" if (kind == "devtest" and m["id"] == "dev_mode") else src[base]
+
     levels = {}
     for mode in MODES:
         file = "%s/modules.json" % mode
@@ -243,9 +279,9 @@ def gen_modules(common, per_mode, kind):
             mid = m["id"]
             if mid not in index:
                 fail("%s: no module '%s' in common/modules.json" % (where, mid))
-            if not rows[index[mid]].get("per_mode"):
-                fail("%s: %s is the same in every mode; only a module marked per_mode in "
-                     "common/modules.json may have a level of its own here" % (where, mid))
+            if mid not in MODE_MODULES:
+                fail("%s: %s is the same in every mode — a mode may have a level of its own only for %s: "
+                     "how the program looks at start, never a protection" % (where, mid, ", ".join(MODE_MODULES)))
             if mid in own:
                 fail("%s: %s is listed twice" % (where, mid))
             for k in ("release", "test"):
@@ -254,12 +290,8 @@ def gen_modules(common, per_mode, kind):
             if not isinstance(m["why"], str) or not m["why"].strip():
                 fail("%s: say why this mode differs" % where)
             own[mid] = m
-        levels[mode] = []
-        for m in rows:
-            src = own.get(m["id"], m)
-            # devtest drops only dev_mode (its layers are tested on a dev-mode CI runner).
-            levels[mode].append("off" if (kind == "devtest" and m["id"] == "dev_mode") else src[base])
-    return [(m["id"], m["title"], bool(m.get("locked"))) for m in rows], levels
+        levels[mode] = [level_of(m, own.get(m["id"], m)) for m in rows]
+    return [(m["id"], m["title"], bool(m.get("locked"))) for m in rows], levels, [level_of(m, m) for m in rows]
 
 
 def option_type(v, where):
@@ -298,6 +330,10 @@ def gen_options(common, per_mode):
             where = "%s options.%s" % (file, name)
             if name not in types:
                 fail("%s: no such option in common/options.json" % where)
+            if name not in MODE_OPTIONS:
+                fail("%s: %s is the same in every mode — a mode may have a value of its own only for %s: "
+                     "how the program looks at start, never a setting of a protection"
+                     % (where, name, ", ".join(MODE_OPTIONS)))
             check_keys(o, where, ["value", "why"])
             if option_type(o["value"], where) != types[name]:
                 fail("%s: the value must be %s, as in common/options.json" % (where, types[name]))
@@ -594,10 +630,10 @@ def main():
     common = os.path.join(cfg_dir, "common")
 
     def common_file(rel):
-        return load(os.path.join(common, rel))
+        return load(os.path.join(common, rel), "common/" + rel)
 
     def mode_files(rel):
-        return {m: load(os.path.join(cfg_dir, m, rel)) for m in MODES}
+        return {m: load(os.path.join(cfg_dir, m, rel), "%s/%s" % (m, rel)) for m in MODES}
 
     def layered(rel):
         """Per mode: the common file, then the mode's own."""
@@ -605,7 +641,7 @@ def main():
         own = mode_files(rel)
         return {m: [("common/" + rel, shared), ("%s/%s" % (m, rel), own[m])] for m in MODES}
 
-    modules, levels = gen_modules(common_file("modules.json"), mode_files("modules.json"), a.kind)
+    modules, levels, common_levels = gen_modules(common_file("modules.json"), mode_files("modules.json"), a.kind)
     option_fields, option_values = gen_options(common_file("options.json"), mode_files("options.json"))
     reasons = gen_reasons(common_file("exit_codes.json"))
     jvm_options = {m: gen_jvm_options(src, a.kind) for m, src in layered("jvm_options.json").items()}
@@ -660,7 +696,8 @@ def main():
         h.append("    { %s, %d, %s, %s, %s, %s }," % (c_str(r["id"]), r["code"], w_str(r["title_ru"]),
                                                      w_str(r["title_en"]), w_str(r["ru"]), w_str(r["en"])))
     h.append("};")
-    h.append("// Numeric settings and sub-rules (config/common/options.json; a mode's options.json replaces values).")
+    h.append("// Numeric settings and sub-rules (config/common/options.json). The same in every mode but for the")
+    h.append("// splash timings, which a mode's options.json may replace.")
     h.append("struct Options {")
     for name, ctype in option_fields:
         h.append("    %s %s;" % (ctype, name))
@@ -769,7 +806,7 @@ def main():
     print("gen_config: %d modules, %d reasons, %d roots" % (len(modules), len(reasons), len(roots)), file=sys.stderr)
     for m in MODES:
         d = trust[m]
-        differs = [mid for (mid, _, _), lv, base in zip(modules, levels[m], levels[MODES[0]]) if lv != base]
+        differs = [mid for (mid, _, _), lv, base in zip(modules, levels[m], common_levels) if lv != base]
         print("gen_config: mode %s: %d JVM option rows, %d publishers (%d signers), %d denylist, %d hashes%s"
               % (m, len(jvm_options[m]), len(d["pubs"]), len(d["signers"]), len(d["deny"]), len(d["hashes"]),
                  (", levels of its own: " + ", ".join(differs)) if differs else ""), file=sys.stderr)

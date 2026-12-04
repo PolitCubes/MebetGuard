@@ -11,8 +11,9 @@
 // The mode is the command line's to name (-Dmebet.mode=<mode>, jvm_args.hpp) and is decided once, by the
 // wrapper as it starts; the agent takes it from the wrapper (BootInfo::mode). Whoever starts the guard
 // picks the mode with the rest of the line, so a mode is never a way round a protection: the protections
-// are the same in every mode (only a module marked per_mode in config/common/modules.json may differ),
-// and each mode lets in its own program only — the launcher's list has none of the game's libraries.
+// are the same in every mode (a mode has of its own only its lists and the splash — MODE_MODULES and
+// MODE_OPTIONS in tools/gen_config.py), and each mode lets in its own program only — the launcher's list
+// has none of the game's libraries.
 #pragma once
 
 #include <string_view>
@@ -29,8 +30,9 @@ namespace detail {
 inline Mode g_mode = kDefaultMode;  // one per binary: the wrapper's and the agent's
 }
 
-// Set once, before anything reads what a mode may have of its own: an option, a list, the level of a
-// per_mode module. (The level of any other module is the same in every mode and may be read earlier.)
+// Set once, before anything reads what a mode may have of its own: a list, the splash and its timings.
+// (Every other level and option is the same in every mode — the generator refuses a config where it is
+// not — and may be read earlier.)
 inline void set_mode(Mode m) { detail::g_mode = m; }
 inline Mode mode() { return detail::g_mode; }
 inline const ModeDef& active() { return kModes[static_cast<int>(detail::g_mode)]; }

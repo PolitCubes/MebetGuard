@@ -12,7 +12,7 @@ namespace mebet::config {
 
 // Reaction of a protection module (ТЗ §3 «Куда попадает каждый сигнал»).
 enum class Level : unsigned char {
-    off,     // switched off — test builds only
+    off,     // switched off — test builds; in a release build only the splash, in a mode that shows none
     report,  // signal goes to the report, the game keeps running
     close,   // close the client + report
     on,      // always active, no verdict (hardening, DACL, dropping injected input…)
@@ -22,7 +22,7 @@ enum class Level : unsigned char {
 struct ModuleDef {
     const char* id;
     const char* title;  // UTF-8, for reports and logs
-    bool locked;  // dev_mode: cannot be switched off in any build
+    bool locked;  // closes in every build: dev_mode, and module_trust and jvm_options (a mode's lists)
 };
 
 struct ReasonDef {

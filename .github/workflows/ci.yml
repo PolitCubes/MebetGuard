@@ -245,9 +245,10 @@ jobs:
         with:
           fetch-depth: 0
       # What the generator makes of config/ (config/README.md): a config that is wrong is refused, never read in
-      # part — a file in the wrong folder is not left out silently, a mode cannot turn a protection down; an
-      # entry of one mode reaches the tables of that mode only; the mode marks of the e2e tests are listed by
-      # the test builds, each in its own mode, and by no release build.
+      # part — a file in the wrong folder is not left out silently, a mode cannot turn a protection down; the
+      # levels and the settings of both modes are the same in every build but for the splash; an entry of one
+      # mode reaches the tables of that mode only; the mode marks of the e2e tests are listed by the test
+      # builds, each in its own mode, and by no release build.
       - name: config rules — a wrong config is refused, a mode's entry reaches that mode only
         run: python tests/config/check_gen_config.py
       - name: build prod
