@@ -23,6 +23,8 @@ cp "$B/src/posix/MebetGuard" "$OUT/"
 for lib in libMebetGuard.so libMebetGuard.dylib; do
   [ -f "$B/src/posix/$lib" ] && cp "$B/src/posix/$lib" "$OUT/"
 done
+# the version beside the platform folder, not in it: guard/version.txt in the launcher
+cp "$B/version.txt" "$(dirname "$OUT")/version.txt"
 
 case "$KIND" in release) VARIANT=prod ;; devtest) VARIANT=dev ;; *) VARIANT=$KIND ;; esac
 echo "built $DIR $VARIANT:"
