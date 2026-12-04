@@ -139,11 +139,26 @@ void subclass(HWND hwnd) {
     PostMessageW(hwnd, kApplyMessage, 0, 0);
 }
 
+// A window the program shows to the player: top-level, visible, not a tool window (the splash itself is
+// one, so are tooltips and helper windows), at least 200 x 150. Whatever its toolkit — GLFW, SDL, JavaFX
+// (the launcher under the guard), Swing (the launcher's own start screen).
+bool is_app_window(HWND hwnd) {
+    if (!IsWindowVisible(hwnd) || (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return false;
+    RECT r{};
+    return GetWindowRect(hwnd, &r) && r.right - r.left >= 200 && r.bottom - r.top >= 150;
+}
+
 void CALLBACK on_win_event(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG id_object, LONG id_child, DWORD, DWORD) {
     if (!hwnd || id_object != OBJID_WINDOW || id_child != CHILDID_SELF) return;
     if (GetAncestor(hwnd, GA_ROOT) != hwnd) return;
     wchar_t cls[64];
-    if (!GetClassNameW(hwnd, cls, 64) || !is_game_class(cls)) return;
+    if (!GetClassNameW(hwnd, cls, 64)) return;
+    if (!is_game_class(cls)) {
+        // Not the game's window: its title, icon and input stay the program's own. The splash still
+        // gives way once the program shows a window of its own.
+        if (event == EVENT_OBJECT_SHOW && is_app_window(hwnd)) splash::game_window_shown();
+        return;
+    }
     if (event == EVENT_OBJECT_CREATE) {
         if (config::enabled(config::Module::window_identity) || config::enabled(config::Module::input_source)) subclass(hwnd);
     } else if (event == EVENT_OBJECT_SHOW) {

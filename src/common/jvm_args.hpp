@@ -61,6 +61,10 @@ Inspection inspect(const std::vector<std::string>& argv);
 // parsed the arguments (a failure that early still has to respect the player's choice).
 void prescan_switches(const std::string& raw_command_line, bool& reports_enabled, bool& errors_enabled);
 
+// True when the raw command line sets <key> (e.g. "-Dmebet.splash=") to a false value. For switches read
+// before JLI parses the arguments.
+bool prescan_off(const std::string& raw_command_line, const char* key);
+
 const char* kind_name(Kind k);
 
 // The allowlist itself (config/jvm_options.json): an option on its own, and an option that
