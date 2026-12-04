@@ -122,6 +122,12 @@ std::string option_name(std::string_view a) {
 
 Inspection inspect(const std::vector<std::string>& argv) {
     Inspection r;
+    // -Djdk.attach.allowAttachSelf lets a process attach to itself — through the attach mechanism. With
+    // -XX:+DisableAttachMechanism there is no such mechanism in the process, for itself or anyone (the
+    // launcher passes the two together). Turning the mechanism back on (-XX:-DisableAttachMechanism) is
+    // a finding of its own, so a line that does it is closed whatever else it says.
+    bool attach_off = false;
+    std::vector<std::size_t> self_attach;  // findings of allowAttachSelf, dropped when attach is off
     for (int i = 1; i < static_cast<int>(argv.size()); ++i) {
         const std::string_view a = argv[i];
         auto add = [&](Kind k, std::string target) { r.findings.push_back({k, i, std::string(a), std::move(target)}); };
@@ -184,11 +190,16 @@ Inspection inspect(const std::vector<std::string>& argv) {
         } else if (starts(a, "-Xrun")) {
             add(Kind::xrun, strip_options(a.substr(5), ':'));
         } else if (a == "-XX:+EnableDynamicAgentLoading" || a == "-XX:+StartAttachListener" ||
-                   a == "-XX:-DisableAttachMechanism" ||
-                   (starts(a, "-Djdk.attach.allowAttachSelf") && !starts(a, "-Djdk.attach.allowAttachSelf=")) ||
+                   a == "-XX:-DisableAttachMechanism") {
+            add(Kind::attach_enabling, "");
+        } else if (a == "-Djdk.attach.allowAttachSelf" ||
                    (starts(a, "-Djdk.attach.allowAttachSelf=") && !is_false(a.substr(29)))) {
             // The JDK reads the property without "=" as true.
+            self_attach.push_back(r.findings.size());
             add(Kind::attach_enabling, "");
+        } else if (starts(a, "-Djdk.attach.allowAttachSelf")) {
+            // "=false" (and its spellings): nothing to attach with — still a listed option or not.
+            if (!allowed_option(a)) add(Kind::unlisted, option_name(a));
         } else if (starts(a, "-XX:VMOptionsFile=") || starts(a, "-XX:Flags=")) {
             add(Kind::options_file, std::string(a.substr(a.find('=') + 1)));
         } else if (starts(a, "-XXaltjvm=") || starts(a, "-J-XXaltjvm=") || starts(a, "-Dsun.boot.library.path=")) {
@@ -208,6 +219,12 @@ Inspection inspect(const std::vector<std::string>& argv) {
         } else if (starts(a, "-Dmebet.client=")) {
             r.client = lower_ascii(a.substr(15));
         }
+        if (a == "-XX:+DisableAttachMechanism") attach_off = true;
+        if (a == "-XX:-DisableAttachMechanism") attach_off = false;
+    }
+    if (attach_off) {
+        for (auto it = self_attach.rbegin(); it != self_attach.rend(); ++it)
+            r.findings.erase(r.findings.begin() + static_cast<std::ptrdiff_t>(*it));
     }
     return r;
 }
