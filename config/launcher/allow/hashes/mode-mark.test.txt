@@ -1,0 +1,8 @@
+# profile: e2e mode mark — a file of the tests, not of the game or the launcher
+# Read for the test builds only (the name ends in .test.txt): the shipped guard does not know it.
+# The library has no code; tests/e2e/mode_marks.py writes it and these rows (--write).
+# It loads in the launcher's mode only: tests/e2e/harness.py, the scenarios mode_*_file_in_*.
+# columns: sha256  size  os/arch  path
+1b083244121000a327653a020bea7c4db9b3e7e9042b2557f968d13cdd8c1e3b  1024  mustdie/arm64  e2e/mebet-mode-mark-launcher.dll
+c0e2ade4c341cc6a9ca9ec053b2159b83d6ef19cb45ba66f814d33d1d47f8020  1024  mustdie/x86-64  e2e/mebet-mode-mark-launcher.dll
+5a90d072da27762de3edc886a848a4726e402e4f655290cbb5748f4518e7987a  1024  mustdie/x86  e2e/mebet-mode-mark-launcher.dll

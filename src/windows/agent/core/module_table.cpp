@@ -3,7 +3,6 @@
 #include "core/module_table.hpp"
 
 #include <atomic>
-#include <cstring>
 #include <map>
 
 #include "core/range_set.hpp"
@@ -34,24 +33,10 @@ T& once(std::atomic<T*>& slot) {
 std::atomic<RangeSet<Payload>*> g_ranges{nullptr};
 RangeSet<Payload>& ranges() { return once(g_ranges); }
 
-// What the loader has just unloaded: a library leaves the table at the loader's notification a
-// moment before its image is unmapped, and the sweep may find it in between (scans.cpp).
-struct Unloaded {
-    std::uintptr_t base = 0;
-    std::uint64_t at_ms = 0;
-    bool trusted = false;
-    std::wstring path;  // the file the record named
-    trust::FileIdentity id{};
-    bool id_known = false;
-};
-constexpr std::size_t kUnloadedKept = 32;
-
 struct Names {
     SRWLOCK lock = SRWLOCK_INIT;
     std::map<std::uintptr_t, Record> records;
     std::map<std::uintptr_t, std::uint64_t> pending;  // base → when its judging started (ms)
-    Unloaded unloaded[kUnloadedKept] = {};
-    std::size_t unloaded_next = 0;
 };
 
 std::atomic<Names*> g_names{nullptr};
@@ -135,6 +120,7 @@ bool pending_within(std::uintptr_t base, std::uint64_t max_ms) {
 std::uint64_t add_if_absent(std::uintptr_t base, std::size_t size, trust::Trust t, const std::wstring& path,
                             const trust::FileIdentity* id) {
     if (!base || !size) return 0;
+    std::wstring kernel_name = win::mapped_file_name(reinterpret_cast<void*>(base));  // before the lock, as add()
     Names& n = names();
     std::uint64_t serial = 0;
     AcquireSRWLockExclusive(&n.lock);
@@ -150,7 +136,9 @@ std::uint64_t add_if_absent(std::uintptr_t base, std::size_t size, trust::Trust 
     if (!others && n.records.find(base) == n.records.end()) {
         serial = g_serial.fetch_add(1, std::memory_order_relaxed) + 1;
         ranges().add(base, base + size, Payload{t, base}, false);
-        n.records[base] = Record{base, size, t, path, serial, id ? *id : trust::FileIdentity{}, id != nullptr};
+        Record rec{base, size, t, path, serial, id ? *id : trust::FileIdentity{}, id != nullptr};
+        rec.kernel_name = std::move(kernel_name);
+        n.records[base] = std::move(rec);
     }
     ReleaseSRWLockExclusive(&n.lock);
     return serial;
@@ -165,73 +153,6 @@ void remove_locked(Names& n, std::map<std::uintptr_t, Record>::iterator it) {
 }
 }  // namespace
 
-void remove_unloading(std::uintptr_t base) {
-    Names& n = names();
-    AcquireSRWLockExclusive(&n.lock);
-    auto it = n.records.find(base);
-    if (it != n.records.end()) {
-        // One entry per base (a library loaded and unloaded over and over keeps one), else the oldest:
-        // round-robin, a burst of unloads elsewhere pushed out the one a sweep was about to ask for,
-        // and a library caught between its unload notification and its unmap was closed as hidden.
-        std::size_t slot = 0;
-        for (std::size_t i = 0; i < kUnloadedKept; ++i) {
-            if (n.unloaded[i].base == base) {
-                slot = i;
-                break;
-            }
-            if (n.unloaded[i].at_ms < n.unloaded[slot].at_ms) slot = i;
-        }
-        n.unloaded[slot] = Unloaded{base, GetTickCount64(), it->second.trust != trust::Trust::unknown, it->second.path,
-                                    it->second.id, it->second.id_known};
-        remove_locked(n, it);
-    }
-    ReleaseSRWLockExclusive(&n.lock);
-}
-
-namespace {
-// The newest unload from `base` within `max_age_ms`, copied out of the lock.
-bool newest_unload(std::uintptr_t base, std::uint64_t max_age_ms, Unloaded* out) {
-    Names& n = names();
-    bool found = false;
-    AcquireSRWLockShared(&n.lock);
-    const std::uint64_t now = GetTickCount64();
-    for (const Unloaded& u : n.unloaded) {
-        if (u.base == base && u.at_ms && now - u.at_ms <= max_age_ms && (!found || u.at_ms >= out->at_ms)) {
-            *out = u;
-            found = true;
-        }
-    }
-    ReleaseSRWLockShared(&n.lock);
-    return found;
-}
-}  // namespace
-
-bool unloaded_recently(std::uintptr_t base, std::uint64_t max_age_ms) {
-    Unloaded u;
-    return newest_unload(base, max_age_ms, &u) && u.trusted;
-}
-
-bool unloaded_recently_file(std::uintptr_t base, std::uint64_t max_age_ms, const std::wstring& path) {
-    Unloaded u;
-    if (path.empty() || !newest_unload(base, max_age_ms, &u) || !u.trusted) return false;
-    // Outside the lock: an open can take a while.
-    auto id_of = [](const std::wstring& p, trust::FileIdentity& out) {
-        const HANDLE h = p.empty() ? INVALID_HANDLE_VALUE : trust::open_read(p);
-        if (h == INVALID_HANDLE_VALUE) return false;
-        const bool ok = trust::identity_of(h, out);
-        CloseHandle(h);
-        return ok;
-    };
-    trust::FileIdentity now{};
-    if (!id_of(path, now)) return false;
-    trust::FileIdentity was = u.id;
-    // A record without an id (Windows 7, a volume without file ids): the file under its own name, by
-    // id too. Its name and the kernel's never compare: the record has the long normalized form, the
-    // kernel's keeps 8.3 components ("JOHNDO~1"), and the same file did not match itself.
-    if (!u.id_known && !id_of(u.path, was)) return false;
-    return now.volume == was.volume && std::memcmp(now.file_id, was.file_id, sizeof(now.file_id)) == 0;
-}
-
 void prove_identity(std::uintptr_t base, std::uint64_t serial, const trust::FileIdentity& id) {
     Names& n = names();
     AcquireSRWLockExclusive(&n.lock);
@@ -239,6 +160,17 @@ void prove_identity(std::uintptr_t base, std::uint64_t serial, const trust::File
     if (it != n.records.end() && it->second.serial == serial && !it->second.id_known) {
         it->second.id = id;
         it->second.id_known = true;
+    }
+    ReleaseSRWLockExclusive(&n.lock);
+}
+
+void moved(std::uintptr_t base, std::uint64_t serial, const std::wstring& name) {
+    Names& n = names();
+    AcquireSRWLockExclusive(&n.lock);
+    auto it = n.records.find(base);
+    if (it != n.records.end() && it->second.serial == serial) {
+        it->second.kernel_name = name;
+        it->second.path = name;
     }
     ReleaseSRWLockExclusive(&n.lock);
 }

@@ -24,29 +24,23 @@ SIDES = {"baseline": "без гварда", "guarded": "через гвард"}
 LEVEL = {"user": "пользователь", "admin": "админ", "admin_nodebug": "админ без SeDebugPrivilege"}
 CASES = [(sc, v, side) for sc in harness.SCENARIOS for v in harness.variants(sc) for side in SIDES]
 IDS = ["-".join(x for x in (sc["id"], side, harness.variant_id(v)) if x) for sc, v, side in CASES]
-EVIDENCE = re.compile(r"TARGET (did|froze|killed|called|foreign|action-failed)|\[Mebet\] closed|PROBE ")
+EVIDENCE = re.compile(r"TARGET (did|froze|killed|called|foreign|action-failed)|\[Mebet\] closed|PROBE "
+                      r"|ATTACK injected |INJECTOR extension game|\[Mebet\] image no hook recorded"
+                      r"|\[Mebet\] image is not its file|\[Mebet\] executable page outside the code")
 
 
-def _variant_text(variant):
+def _label(side, variant):
     game, other = variant
     parts = []
     if game:
         parts.append("игра: " + LEVEL[game])
     if other:
         parts.append("другая программа: " + LEVEL[other])
-    return ", ".join(parts)
-
-
-def _label(side, variant):
-    v = _variant_text(variant)
-    return SIDES[side] + (" [" + v + "]" if v else "")
+    return SIDES[side] + (" [" + ", ".join(parts) + "]" if parts else "")
 
 
 @pytest.mark.parametrize("sc,variant,side", CASES, ids=IDS)
 def test_layer(ctx, sc, variant, side, request):
-    # For the run summary (conftest.py): which case this is, and below its verdict in words.
-    request.node.user_properties.append(("mebet_case", {"scenario": sc["id"], "title": sc["title"],
-                                                        "variant": _variant_text(variant), "side": side}))
     skip = harness.applies(sc, ctx, variant)
     if skip:
         request.node.user_properties.append(("mebet_verdict", "не может выполниться здесь: " + skip))
@@ -61,8 +55,10 @@ def test_layer(ctx, sc, variant, side, request):
         ok, msg = harness.baseline_ok(sc, run, exp)
     else:
         ok, msg = harness.guard_ok(ctx, sc, run, exp)
-    label = _label(side, variant)
+    # For the run's report (conftest.py): the verdict in words and the game's exit code.
     request.node.user_properties.append(("mebet_verdict", msg))
+    request.node.user_properties.append(("mebet_exit", run.get("exit")))
+    label = _label(side, variant)
     assert ok, "[%s] %s: %s\n%s" % (sc["id"], label, msg, run["out"])
 
     # The verdict and its evidence, shown for passed tests too (pytest -rP): what the attack did

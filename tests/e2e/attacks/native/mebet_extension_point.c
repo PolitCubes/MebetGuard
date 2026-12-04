@@ -1,15 +1,18 @@
 /* SPDX-License-Identifier: AGPL-3.0-only
  * Copyright (c) 2026 PolitCubes
  *
- * The library the OS itself brings into every new process through an extension point
- * (tests/e2e, layer extension_point_disable). Built twice by the harness, once per define:
+ * The library the OS itself brings into a process through an extension point (tests/e2e, layer
+ * extension_point_disable):
  *
- *   -DAPPCERT  AppCertDlls — the kernel loads it into every CreateProcess of the session.
- *   -DAPPINIT  AppInit_DLLs — user32 loads it into every process that loads user32 (Windows 8+
- *              only while Secure Boot is off; the CI runners have it off).
+ *   AppCertDlls   kernelbase loads it into every process that *calls* CreateProcess (the creator,
+ *                 not the new process): the game gets it the first time it starts a program.
+ *   AppInit_DLLs  user32 loads it into every process that loads user32 (Windows 8+ only while
+ *                 Secure Boot is off; unsigned only with RequireSignedAppInit_DLLs = 0).
  *
- * Nothing but one line on the process's stdout, which the harness reads, and the program that got
- * it. Plain Win32, no CRT, so it behaves the same however the system brought it in. */
+ * Nothing but one line on the process's stdout, which the harness reads: the program that got it and
+ * its pid. The helper below gets the AppCert copy itself (it starts the game), and only the pid tells
+ * its line from the game's. Plain Win32, no CRT, so it behaves the same however the system brought
+ * it in. */
 
 #include <windows.h>
 #include <stdlib.h>
@@ -31,10 +34,17 @@ static void say(const char *how) {
     /* The program that got the library, never the full path: the line has to stay one line. */
     const wchar_t *w = GetCommandLineW();
     if (w && *w == L'"') ++w;
-    while (w && *w && *w != L'"' && *w != L' ' && n < 500) {
+    while (w && *w && *w != L'"' && *w != L' ' && n < 480) {
         const wchar_t c = *w++;
         line[n++] = (char)(c < 128 ? c : '?');
     }
+    /* And its pid, by hand (no CRT): the harness counts only the game's processes, never the helper. */
+    const char *pid_word = " pid ";
+    for (const char *p = pid_word; *p; ++p) line[n++] = *p;
+    char digits[12];
+    int d = 0;
+    for (DWORD v = GetCurrentProcessId(); d == 0 || v; v /= 10) digits[d++] = (char)('0' + v % 10);
+    while (d) line[n++] = digits[--d];
     line[n++] = '\n';
     DWORD done = 0;
     const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -53,12 +63,11 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
 
 /* ---- the helper side: register the mode, run a game under it, unregister ---------------------- */
 
-/* The game's own environment was inherited by the injector, so the library also lands in the
- * injector; the helper's pid is handed on to skip that line. */
 #define APPINIT_KEY L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows"
 #define APPCERT_KEY L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\AppCertDlls"
 
-static DWORD old_init = 0;
+static DWORD old_init = 0, old_signed = 0;
+static int had_signed = 0;
 static wchar_t old_init_value[1024];
 static int appinit_set = 0;
 
@@ -74,21 +83,27 @@ static int read_value(const wchar_t *key, const wchar_t *name, wchar_t *buf, DWO
 }
 
 static int register_appinit(const wchar_t *dll) {
-    /* Secure Boot off is the one condition of AppInit on Windows 8+: a signed copy is not required
-     * here, the list is checked by name only. */
+    /* AppInit on Windows 8+: Secure Boot off (nothing to do about it here, the harness checks), and an
+     * unsigned library only with RequireSignedAppInit_DLLs = 0. That value is set for the run too and
+     * put back afterwards, as it was (or removed when it was not there). */
     DWORD len = sizeof(old_init_value);
     read_value(APPINIT_KEY, L"AppInit_DLLs", old_init_value, &len);
     if (RegGetValueW(HKEY_LOCAL_MACHINE, APPINIT_KEY, L"LoadAppInit_DLLs", RRF_RT_REG_DWORD, NULL, &old_init,
                      &(DWORD){sizeof(old_init)}) != ERROR_SUCCESS)
         old_init = 0;
+    had_signed = RegGetValueW(HKEY_LOCAL_MACHINE, APPINIT_KEY, L"RequireSignedAppInit_DLLs", RRF_RT_REG_DWORD,
+                              NULL, &old_signed, &(DWORD){sizeof(old_signed)}) == ERROR_SUCCESS;
     /* One entry at a time (the app's own value first would keep the running processes' copy). */
     if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, APPINIT_KEY, L"AppInit_DLLs", REG_SZ, dll,
                         (DWORD)((wcslen(dll) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS)
         return 0;
+    appinit_set = 1;  /* from here on unregister_appinit() puts things back */
     if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, APPINIT_KEY, L"LoadAppInit_DLLs", REG_DWORD, &(DWORD){1},
                         sizeof(DWORD)) != ERROR_SUCCESS)
         return 0;
-    appinit_set = 1;
+    if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, APPINIT_KEY, L"RequireSignedAppInit_DLLs", REG_DWORD, &(DWORD){0},
+                        sizeof(DWORD)) != ERROR_SUCCESS)
+        return 0;
     return 1;
 }
 
@@ -97,6 +112,11 @@ static void unregister_appinit(void) {
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, APPINIT_KEY, L"AppInit_DLLs", REG_SZ, old_init_value,
                     (DWORD)((wcslen(old_init_value) + 1) * sizeof(wchar_t)));
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, APPINIT_KEY, L"LoadAppInit_DLLs", REG_DWORD, &old_init, sizeof(DWORD));
+    if (had_signed)
+        RegSetKeyValueW(HKEY_LOCAL_MACHINE, APPINIT_KEY, L"RequireSignedAppInit_DLLs", REG_DWORD, &old_signed,
+                        sizeof(DWORD));
+    else
+        RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, APPINIT_KEY, L"RequireSignedAppInit_DLLs");
     appinit_set = 0;
 }
 
@@ -122,10 +142,11 @@ static void unregister_appcert(void) {
 }
 
 int wmain(int argc, wchar_t **argv) {
-    /* extension <mode> <pidfile> <dll> <arg0> [args...] — register <dll>, run arg0.. (the whole
-     * command line, quoted here exactly as the child's CreateProcess sees it), wait for the game,
-     * unregister again. The game's stdout is the harness's own (inherited), so its lines land where it
-     * reads them; the echo below is the start signal. */
+    /* extension <mode> <pidfile> <dll> <arg0> [args...] — register <dll>, start arg0.. (the game: plain
+     * java or the guard's wrapper, each argument quoted) straight from here, wait for it, unregister
+     * again. No shell in between: a cmd.exe would itself start the game and get the AppCert copy, and
+     * its line would pass for the game's. The game inherits this stdout, the harness's pipe, so its
+     * lines land where the harness reads them; the last line here is the game's exit code. */
     if (argc < 2) return 2;
     const int appinit = wcscmp(argv[1], L"appinit") == 0;
     const int appcert = wcscmp(argv[1], L"appcert") == 0;
@@ -148,12 +169,15 @@ int wmain(int argc, wchar_t **argv) {
     cmd[0] = 0;
     for (int i = 4; i < argc && used < 8000; ++i)
         used += _snwprintf_s(cmd + used, 8192 - used, _TRUNCATE, L"\"%ls\" ", argv[i]);
-    wchar_t full[8256];
-    _snwprintf_s(full, 8256, _TRUNCATE, L"cmd /c echo TARGET started && %ls", cmd);
-    if (!(appinit ? register_appinit(argv[3]) : register_appcert(argv[3]))) return 1;
+    if (!(appinit ? register_appinit(argv[3]) : register_appcert(argv[3]))) {
+        if (appinit) unregister_appinit();
+        printf("INJECTOR extension: the value could not be set\n");
+        fflush(stdout);
+        return 1;
+    }
     STARTUPINFOW si = {sizeof(si)};
     PROCESS_INFORMATION pi = {0};
-    const BOOL made = CreateProcessW(NULL, full, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    const BOOL made = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
     if (made) {
         wchar_t text[32];
         _snwprintf_s(text, 32, _TRUNCATE, L"%lu", pi.dwProcessId);
@@ -163,12 +187,20 @@ int wmain(int argc, wchar_t **argv) {
             WriteFile(f, text, (DWORD)(wcslen(text) * sizeof(wchar_t)), &done, NULL);
             CloseHandle(f);
         }
-        WaitForSingleObject(pi.hProcess, 120000);
+        /* The wrapper's own exit code is the game's (it waits for the second stage and hands it on). */
+        DWORD code = 0;
+        const int ended = WaitForSingleObject(pi.hProcess, 120000) == WAIT_OBJECT_0;
+        if (!ended) TerminateProcess(pi.hProcess, 1);
+        GetExitCodeProcess(pi.hProcess, &code);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
-    } else {
-        printf("INJECTOR extension start failed: error %lu\n", GetLastError());
+        if (appinit) unregister_appinit(); else unregister_appcert();
+        printf("INJECTOR extension game %s %lu\n", ended ? "exit" : "timed out, killed", (unsigned long)code);
+        fflush(stdout);
+        return 0;
     }
+    printf("INJECTOR extension start failed: error %lu\n", GetLastError());
+    fflush(stdout);
     if (appinit) unregister_appinit(); else unregister_appcert();
-    return made ? 0 : 1;
+    return 1;
 }

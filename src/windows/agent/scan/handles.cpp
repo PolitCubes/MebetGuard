@@ -122,30 +122,11 @@ std::map<ULONG_PTR, ProcessFacts> process_list() {
     return out;
 }
 
-// The executable of a process, from the kernel by its id (SystemProcessIdInformation) — no handle on the
-// process is needed. A standard-user game may not open csrss.exe even to ask its name, and csrss holds
-// a full handle on every process of its session: judged by this path, it is the Microsoft file it is.
+// The executable of a process, from the kernel by its id — no handle on the process is needed. A
+// standard-user game may not open csrss.exe even to ask its name, and csrss holds a full handle on
+// every process of its session: judged by this path, it is the Microsoft file it is.
 std::wstring image_path_by_pid(ULONG_PTR pid) {
-    const auto f = nt::api().NtQuerySystemInformation;
-    if (!f) return std::wstring();
-    struct {
-        HANDLE process_id;
-        UNICODE_STRING image_name;
-    } info{};
-    std::vector<wchar_t> buf(1024);
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        info.process_id = reinterpret_cast<HANDLE>(pid);
-        info.image_name.Length = 0;
-        info.image_name.MaximumLength = static_cast<USHORT>(buf.size() * sizeof(wchar_t));
-        info.image_name.Buffer = buf.data();
-        const NTSTATUS s = f(88 /* SystemProcessIdInformation */, &info, sizeof(info), nullptr);
-        if (nt::ok(s)) return win::nt_to_dos(std::wstring(buf.data(), info.image_name.Length / sizeof(wchar_t)));
-        if (s != nt::kStatusInfoLengthMismatch || info.image_name.MaximumLength <= buf.size() * sizeof(wchar_t) ||
-            info.image_name.MaximumLength > 0x7FFE)
-            return std::wstring();
-        buf.resize(info.image_name.MaximumLength / sizeof(wchar_t) + 1);
-    }
-    return std::wstring();
+    return win::nt_to_dos(nt::image_name_by_pid(pid));
 }
 
 // A handle of our own on this process, to find this process's object in the table. Protected from
@@ -188,15 +169,11 @@ Judged judge_holder(ULONG_PTR pid, const std::map<ULONG_PTR, ProcessFacts>& proc
         j.holder = Holder::allowed;
         return j;
     }
-    const DWORD me = GetCurrentProcessId();
-    const auto self = procs.find(me);
     const auto it = procs.find(pid);
     if (it == procs.end()) return j;  // gone meanwhile: nothing to judge
     const ProcessFacts& f = it->second;
     // No exception for the parent: the game's parent is the wrapper's first stage (exe/main.cpp), which
-    // keeps only SYNCHRONIZE | QUERY_LIMITED on it — never a right this sweep looks at. A parent that does
-    // hold the game open for its memory started the game itself, past the first stage: judged as anyone.
-    (void)self;
+    // keeps only SYNCHRONIZE | QUERY_LIMITED on it — never a right this sweep looks at.
     // Services (session 0) are judged as any holder: by their executable's signature — the system's own,
     // the antivirus publishers. An administrator's tool installed as a service is not let be for that.
     // Its executable: through a handle when the game may open it, else from the kernel by its id.
@@ -233,7 +210,11 @@ Judged judge_holder(ULONG_PTR pid, const std::map<ULONG_PTR, ProcessFacts>& proc
         j.holder = Holder::unknown;
         return j;
     }
-    j.holder = j.decision.verdict.allowed ? Holder::allowed : Holder::foreign;
+    // The guard's own executable is let in as a part of this process, not as a holder of it: no process
+    // of the guard keeps the game open for its memory — the first stage least of all. One that does is
+    // being used by whoever started it.
+    const bool own_exe = j.decision.verdict.trust == trust::Trust::exe;
+    j.holder = j.decision.verdict.allowed && !own_exe ? Holder::allowed : Holder::foreign;
     return j;
 }
 

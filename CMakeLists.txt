@@ -4,7 +4,46 @@ cmake_minimum_required(VERSION 3.18)
 
 # Mebet Anticheat — native client guard of PolitCubes.
 # Output per platform: the wrapper executable and the agent library (ТЗ §1: 1 exe + 1 dll).
-project(MebetGuard VERSION 0.6.0 LANGUAGES C CXX)
+
+# Version. Not kept in this file: CI tags every merge into master vX.Y.Z (minor + 1; a PR labelled "patch" or
+# "major" bumps that part instead) — CHANGELOG.md, «Версии».
+#   MEBET_VERSION       — X.Y.Z of this build: from CI (environment), else the latest vX.Y.Z tag behind HEAD, else 0.0.0.
+#   MEBET_VERSION_LABEL — what the reports, the version resource and guard/version.txt say: X.Y.Z for the tagged
+#                         commit itself, X.Y.Z-dev.<commit> for anything after it (a PR, a local build).
+set(MEBET_VERSION "$ENV{MEBET_VERSION}")
+set(MEBET_VERSION_LABEL "$ENV{MEBET_VERSION_LABEL}")
+if(NOT MEBET_VERSION)
+    execute_process(COMMAND git describe --tags --long --match "v[0-9]*.[0-9]*.[0-9]*"
+                    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" OUTPUT_VARIABLE _mebet_describe
+                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE _mebet_describe_rc)
+    if(_mebet_describe_rc EQUAL 0 AND _mebet_describe MATCHES "^v([0-9]+\\.[0-9]+\\.[0-9]+)-([0-9]+)-g([0-9a-f]+)$")
+        set(MEBET_VERSION "${CMAKE_MATCH_1}")
+        if(CMAKE_MATCH_2 EQUAL 0)
+            set(_mebet_label "${CMAKE_MATCH_1}")
+        else()
+            set(_mebet_label "${CMAKE_MATCH_1}-dev.${CMAKE_MATCH_3}")
+        endif()
+        if(NOT MEBET_VERSION_LABEL)
+            set(MEBET_VERSION_LABEL "${_mebet_label}")
+        endif()
+    else()
+        set(MEBET_VERSION "0.0.0")
+    endif()
+endif()
+if(NOT MEBET_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "MEBET_VERSION must be X.Y.Z, got '${MEBET_VERSION}'")
+endif()
+if(NOT MEBET_VERSION_LABEL)
+    set(MEBET_VERSION_LABEL "${MEBET_VERSION}-dev")
+endif()
+if(NOT MEBET_VERSION_LABEL MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.]+)?$")
+    message(FATAL_ERROR "MEBET_VERSION_LABEL must be X.Y.Z or X.Y.Z-<letters, digits, dots>, got '${MEBET_VERSION_LABEL}'")
+endif()
+
+project(MebetGuard VERSION ${MEBET_VERSION} LANGUAGES C CXX)
+message(STATUS "Mebet: version ${MEBET_VERSION_LABEL}")
+# For the launcher: guard/version.txt beside the platform folders (tools/ci/build-win.ps1, build-posix.sh).
+file(WRITE "${CMAKE_BINARY_DIR}/version.txt" "${MEBET_VERSION_LABEL}\n")
 
 set(MEBET_BUILD_KIND "release" CACHE STRING
     "release: every module on, the build players get; test: VM/WSL off (stand); devtest: also dev_mode off (dev-mode CI). test and devtest are never signed")
@@ -51,7 +90,9 @@ set(MEBET_JNI_INCLUDES "${MEBET_JNI_INCLUDE}" "${MEBET_JNI_INCLUDE}/${MEBET_JNI_
 # --- Target OS / architecture for the generated tables ------------------------------------
 if(WIN32)
     set(MEBET_OS windows)
-    string(TOLOWER "${CMAKE_GENERATOR_PLATFORM}${CMAKE_VS_PLATFORM_NAME}" _plat)
+    # The Visual Studio generator names the arch (-A); with Ninja it is the compiler's own, set by the
+    # developer environment it runs in (vcvarsall x64_arm64): ARM64 has 8-byte pointers like x64.
+    string(TOLOWER "${CMAKE_GENERATOR_PLATFORM}${CMAKE_VS_PLATFORM_NAME}${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" _plat)
     if(_plat MATCHES "arm64")
         set(MEBET_ARCH arm64)
     elseif(_plat MATCHES "win32" OR CMAKE_SIZEOF_VOID_P EQUAL 4)
@@ -78,6 +119,15 @@ else()
     endif()
 endif()
 message(STATUS "Mebet: ${MEBET_OS}/${MEBET_ARCH}, build kind ${MEBET_BUILD_KIND}")
+
+# x86: keep frame pointers (/Oy-) in everything the guard links. Who asked for memory is told by walking
+# the caller's frames (the EBP chain), and with /O2 an x86 compiler omits them. The Visual Studio
+# generator passes /Oy- by itself (an MSBuild default), Ninja does not: an x86 guard built with it could
+# not name the module behind an allocation and closed an honest game at start with foreign_code (215).
+if(MSVC AND MEBET_ARCH STREQUAL "x86")
+    string(APPEND CMAKE_C_FLAGS " /Oy-")
+    string(APPEND CMAKE_CXX_FLAGS " /Oy-")
+endif()
 
 # The JNI/JVMTI calling convention is the machine's (__stdcall on Windows x86), and the headers
 # decide it: a 64-bit JDK's jni.h there declares JNICALL empty (jni_md.h is picked by arch), so an
@@ -110,15 +160,37 @@ endif()
 # --- Config → C++ tables (ТЗ §3: lists and levels are baked into the build) ---------------
 set(MEBET_GEN "${CMAKE_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${MEBET_GEN}")
-file(GLOB MEBET_CONFIG_INPUTS CONFIGURE_DEPENDS
-     "${CMAKE_SOURCE_DIR}/config/*.json" "${CMAKE_SOURCE_DIR}/config/roots/*.pem" "${CMAKE_SOURCE_DIR}/config/hashes/*.txt" "${CMAKE_SOURCE_DIR}/config/client/*.txt"
-     "${CMAKE_SOURCE_DIR}/config/java/*.txt")
+# Every file under config/ (config/README.md: common/ and one folder per mode) is an input of the generator.
+file(GLOB_RECURSE MEBET_CONFIG_INPUTS CONFIGURE_DEPENDS
+     "${CMAKE_SOURCE_DIR}/config/*.json" "${CMAKE_SOURCE_DIR}/config/*.pem" "${CMAKE_SOURCE_DIR}/config/*.txt")
+# GlitchTip DSNs come from the environment at configure time (CI: the GLITCHTIP_ERRORS_DSN /
+# GLITCHTIP_REPORTS_DSN repository secrets, release builds only), never from git: config/common/
+# reporting.json keeps them empty. They go through a file in the build tree, not the command line,
+# so no build log shows them; the file is rewritten only when a value changes. No variable = that
+# channel is silent in this build (forks, local builds).
+set(MEBET_DSN_FILE "${MEBET_GEN}/dsn_override.txt")
+set(_mebet_dsn "errors_dsn=$ENV{MEBET_ERRORS_DSN}\nreports_dsn=$ENV{MEBET_REPORTS_DSN}\n")
+set(_mebet_dsn_old "")
+if(EXISTS "${MEBET_DSN_FILE}")
+    file(READ "${MEBET_DSN_FILE}" _mebet_dsn_old)
+endif()
+if(NOT _mebet_dsn STREQUAL _mebet_dsn_old)
+    file(WRITE "${MEBET_DSN_FILE}" "${_mebet_dsn}")
+endif()
+if("$ENV{MEBET_ERRORS_DSN}$ENV{MEBET_REPORTS_DSN}" STREQUAL "")
+    message(STATUS "Mebet: no GlitchTip DSN in the environment, reporting channels silent")
+else()
+    message(STATUS "Mebet: GlitchTip DSN(s) from the environment")
+endif()
+unset(_mebet_dsn)
+unset(_mebet_dsn_old)
 add_custom_command(
     OUTPUT "${MEBET_GEN}/mebet_config.hpp" "${MEBET_GEN}/mebet_trust_data.hpp"
     COMMAND Python3::Interpreter "${CMAKE_SOURCE_DIR}/tools/gen_config.py"
             --config "${CMAKE_SOURCE_DIR}/config" --out "${MEBET_GEN}" --kind ${MEBET_BUILD_KIND}
-            --os ${MEBET_OS} --arch ${MEBET_ARCH} --version ${PROJECT_VERSION} --commit "${MEBET_COMMIT}"
-    DEPENDS ${MEBET_CONFIG_INPUTS} "${CMAKE_SOURCE_DIR}/tools/gen_config.py"
+            --os ${MEBET_OS} --arch ${MEBET_ARCH} --version ${MEBET_VERSION_LABEL} --commit "${MEBET_COMMIT}"
+            --dsn-file "${MEBET_DSN_FILE}"
+    DEPENDS ${MEBET_CONFIG_INPUTS} "${CMAKE_SOURCE_DIR}/tools/gen_config.py" "${MEBET_DSN_FILE}"
     COMMENT "Generating guard tables from config/"
     VERBATIM)
 add_custom_target(mebet_config DEPENDS "${MEBET_GEN}/mebet_config.hpp" "${MEBET_GEN}/mebet_trust_data.hpp")
@@ -134,6 +206,10 @@ add_library(mebet_common STATIC
 target_include_directories(mebet_common PUBLIC src/common "${MEBET_GEN}")
 add_dependencies(mebet_common mebet_config)
 set_target_properties(mebet_common PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# GlitchTip delivery smoke (tests/native/report_smoke.cpp, .github/workflows/glitchtip.yml): the
+# guard's report code and transport in a small executable. Off by default, never shipped.
+option(MEBET_REPORT_SMOKE "Build mebet_report_smoke (GlitchTip delivery check)" OFF)
 
 if(WIN32)
     add_subdirectory(src/windows)

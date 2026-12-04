@@ -12,7 +12,17 @@ per file:
     <sha256>  <size>  <os>/<arch>  <path>
 
 Usage:
-    python3 tools/snap_hashes.py <client dir> <profile name> > config/hashes/<profile>.txt
+    python3 tools/snap_hashes.py <client dir> <profile name> > config/game/allow/hashes/<profile>.txt
+    python3 tools/snap_hashes.py --platform mustdie/x86-64 <Java dir> java > config/launcher/allow/hashes/java.txt
+    python3 tools/snap_hashes.py <folder with the launcher jar> launcher-jar > config/common/allow/hashes/launcher-jar.txt
+
+Where a list goes says where it holds (config/README.md): config/game/ — in the game only, config/launcher/ —
+in the launcher only, config/common/ — in both (the launcher jar is on the class path of both, so its own
+natives — JNA's jnidispatch — are common; keep only the lines of the platforms the guard is built for).
+
+--platform names the os/arch of every file when the folder layout does not (a Java runtime: bin/*.dll).
+The launcher's own Java (updates/java25-launcher-<os>-<arch>, Amazon Corretto + OpenJFX from Gluon, whose
+JavaFX libraries are not signed at all) is trusted this way when the launcher runs under the guard.
 
 Run it against the LaunchServer `updates/<profile>` folder for every profile after each
 client update, then rebuild and re-sign the guard (ТЗ §6: updating natives = rebuild).
@@ -68,10 +78,14 @@ def classify(parts):
 
 
 def main():
-    if len(sys.argv) != 3:
+    args = sys.argv[1:]
+    platform = None
+    if len(args) == 4 and args[0] == "--platform":
+        platform, args = args[1], args[2:]
+    if len(args) != 2:
         print(__doc__, file=sys.stderr)
         return 2
-    root, profile = sys.argv[1], sys.argv[2]
+    root, profile = args
     rows = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
@@ -82,7 +96,7 @@ def main():
             if low.endswith(NATIVE_EXT):
                 with open(full, "rb") as fh:
                     data = fh.read()
-                rows.append((hashlib.sha256(data).hexdigest(), len(data), classify(rel.split("/")), rel))
+                rows.append((hashlib.sha256(data).hexdigest(), len(data), platform or classify(rel.split("/")), rel))
             elif low.endswith(".jar"):
                 try:
                     with zipfile.ZipFile(full) as jar:

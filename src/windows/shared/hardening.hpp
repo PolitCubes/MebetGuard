@@ -18,4 +18,9 @@ void protect_process_early();
 // Windows 8+ policy query used by the agent to confirm step 1 (and to report if not).
 bool extension_points_disabled();
 
+// The wrapper's first stage only (exe/main.cpp): from this call on the process loads no library that
+// is not signed by Microsoft (what is loaded already stays). True when Windows took the rule (Windows
+// 10 and later).
+bool only_system_libraries();
+
 }  // namespace mebet::win

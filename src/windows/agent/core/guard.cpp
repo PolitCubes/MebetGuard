@@ -75,7 +75,7 @@ std::string window_outcome(const WindowOutcome& w, bool thread, bool waited_out)
     } else if (what == 1) {
         s = "shown and dismissed after " + std::to_string(w.ms.load()) + " ms";
     } else if (waited_out) {
-        s = std::string("shown, not closed in ") + std::to_string(config::opt::close_window_max_ms / 1000) +
+        s = std::string("shown, not closed in ") + std::to_string(config::opt().close_window_max_ms / 1000) +
             " s: the game ends without it";
     } else if (what == 0) {
         s = "the call failed (error " + std::to_string(err) + "), the game ends without it";
@@ -146,7 +146,7 @@ report::Event close_event(const CloseRequest& r, report::Event ev) {
         try {
             sender = std::thread([&sent, ev]() mutable {
                 try {
-                    report::Reporter::instance().send_now(std::move(ev), config::opt::close_report_wait_ms);
+                    report::Reporter::instance().send_now(std::move(ev), config::opt().close_report_wait_ms);
                 } catch (...) {
                     // out of memory or threads: no report, but never an abort instead of the close
                 }
@@ -201,7 +201,7 @@ report::Event close_event(const CloseRequest& r, report::Event ev) {
             }
             // No thread for the window (out of resources): no window — shown here instead it would wait
             // for the player with no time limit. The line in the launcher log says why.
-            const bool waited = dismissed && WaitForSingleObject(dismissed, config::opt::close_window_max_ms) == WAIT_TIMEOUT;
+            const bool waited = dismissed && WaitForSingleObject(dismissed, config::opt().close_window_max_ms) == WAIT_TIMEOUT;
             std::fprintf(stderr, "[Mebet] the reason window: %s\n", window_outcome(*win, dismissed != nullptr, waited).c_str());
             std::fflush(stderr);
         }
@@ -210,7 +210,7 @@ report::Event close_event(const CloseRequest& r, report::Event ev) {
     }
 
     // 5. Wait for the report at most until 3 s after the close started.
-    while (!sent.load() && win::now_ms() - started < config::opt::close_report_wait_ms) Sleep(20);
+    while (!sent.load() && win::now_ms() - started < config::opt().close_report_wait_ms) Sleep(20);
     if (sender.joinable()) sender.detach();
     const auto& a = nt::api();
     if (a.NtTerminateProcess) a.NtTerminateProcess(nt::current_process(), static_cast<NTSTATUS>(def.exit_code));
@@ -341,6 +341,20 @@ void signal(config::Module m, config::Reason reason, const std::wstring& detail,
             defer_event(std::move(ev));
             break;
         }
+        case config::Level::on:
+        case config::Level::off:
+            break;
+    }
+}
+
+void signal(config::Module m, config::Reason reason, const std::wstring& detail, std::function<report::Event()> build) {
+    switch (config::level(m)) {
+        case config::Level::close:
+            signal(m, reason, detail, build());
+            break;
+        case config::Level::report:
+            defer([m, reason, detail, build = std::move(build)] { signal(m, reason, detail, build()); });
+            break;
         case config::Level::on:
         case config::Level::off:
             break;

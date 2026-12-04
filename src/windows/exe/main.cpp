@@ -3,7 +3,9 @@
 // Mebet wrapper (ТЗ §4). Replaces javaw.exe: the launcher starts this executable with the
 // usual Java command line and JAVA_HOME pointing to the client Java.
 //
-// This file does only what has to happen before any other DLL is in the process:
+// The wrapper runs twice. The process the launcher starts is a first stage: it only starts this same
+// executable again, as the game, and waits for it (see «Two stages» below). In the game this file does
+// only what has to happen before any other DLL is in the process:
 //   1. DLL search order, extension points, environment (harden_process);
 //   2. verify the agent by the hash embedded at build time and load it by full path;
 //   3. hand over to the agent (MebetGuardMain), which runs every other step.
@@ -11,12 +13,14 @@
 // AppInit_DLLs and global hooks cannot get in before the policy is set (ТЗ §4).
 
 #include <cstring>
+#include <cwchar>
 #include <string>
 
 #include "agent_hash.hpp"
 #include "boot_info.hpp"
 #include "config.hpp"
 #include "hardening.hpp"
+#include "jvm_args.hpp"
 #include "nt.hpp"
 #include "pe_hash.hpp"
 
@@ -73,7 +77,7 @@ DWORD WINAPI fail_box_main(void* p) {
         box.title += ru ? d.title_ru : d.title_en;
         // No thread for it (out of resources): no box — shown here it would wait with no time limit.
         if (HANDLE t = CreateThread(nullptr, 0, &fail_box_main, &box, 0, nullptr)) {
-            WaitForSingleObject(t, mebet::config::opt::close_window_max_ms);
+            WaitForSingleObject(t, mebet::config::opt().close_window_max_ms);
             CloseHandle(t);
         }
     }
@@ -119,16 +123,73 @@ bool read_all(HANDLE f, std::string& out) {
 // ---- Two stages: the launcher's process is not the game (ТЗ §7 «Чужие хэндлы») ----------------------
 // CreateProcess gives whoever starts a process a handle with every right on it, before any DACL of the
 // game exists, and a DACL takes no handle back. Were the game the process the launcher starts, the
-// launcher — and whatever runs in it, or duplicates its handles — could read and write the game's memory
-// for the whole session. So the process the launcher starts only starts the game as its own child,
-// suspended, inside a job that ends the game with it, keeps no more than SYNCHRONIZE |
-// PROCESS_QUERY_LIMITED_INFORMATION on it, lets it run and hands its exit code back. The game itself
-// lets nobody hold more (scan/handles.cpp has no exception for the parent any more).
+// launcher — and whatever gets into it later, or duplicates its handles — could read and write the
+// game's memory for the whole session. So the process the launcher starts is only a first stage: it
+// starts the game as its own child, suspended, inside a job that ends the game with it, keeps no more
+// than SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION on it, lets it run and hands its exit code back.
+//
+// Which of the two a process is, is not for whoever starts it to say. A process is the game only when a
+// first stage started it: its parent runs this same executable and left its own process id in the
+// environment (kGameStageVar). Every other start is a first stage, whatever the environment holds — a
+// launcher's start, any other program's, a mark made up or left over from another start. So a program
+// that starts this executable holds a handle on a first stage, not on the game: nothing has to be
+// caught for that, and a mark in the wrong place breaks nothing.
+//
+// The limit of it: whoever creates a process owns it from its first instruction, a first stage too, and
+// what runs under the guard is chosen by whoever starts it. The two stages keep out those who come
+// after the start, and a start that simply goes past the launcher; a handle held on the game all the
+// same — by a process of the guard itself as well — is the handle sweep's to find
+// (agent/scan/handles.cpp).
+//
+// While it creates the game the first stage holds that full handle itself: whatever is loaded into it
+// then is next to the game. So before it creates anything it stops loading libraries Microsoft did not
+// sign (only_system_libraries, where Windows has the rule) — Windows brings a library of its extension
+// points into whoever calls CreateProcess.
 constexpr wchar_t kGameStageVar[] = L"MEBET_GAME_STAGE";
 
-bool game_stage() {
-    wchar_t v[4];
-    return GetEnvironmentVariableW(kGameStageVar, v, 4) > 0;
+// PROCESS_BASIC_INFORMATION by its documented layout (the SDK names its last field differently by version).
+struct ProcessBasicInfo {
+    NTSTATUS exit_status;
+    PVOID peb;
+    ULONG_PTR affinity;
+    LONG priority;
+    ULONG_PTR pid;
+    ULONG_PTR parent;
+};
+
+// True in the game: a first stage started this process — the mark names this process's parent, and the
+// parent runs this same executable (both as the kernel has them: the parent's id from this process's own
+// record, the executables by process id, with no handle on anyone). False in a first stage: no mark, or
+// one that is not about the parent, or a parent that is another program.
+// A first stage's own child always passes: the stage wrote its id, is alive, and started the child from
+// its own file. So a chain of stages ends at the second process.
+bool started_by_first_stage() {
+    wchar_t mark[24];
+    const DWORD n = GetEnvironmentVariableW(kGameStageVar, mark, 24);
+    if (n == 0 || n >= 24) return false;
+    wchar_t* end = nullptr;
+    const unsigned long long marked = std::wcstoull(mark, &end, 10);
+    if (end == mark || *end != L'\0') return false;
+
+    const auto query = mebet::nt::api().NtQueryInformationProcess;
+    ProcessBasicInfo self{};
+    if (!query || !mebet::nt::ok(query(mebet::nt::current_process(), 0 /* ProcessBasicInformation */, &self,
+                                        sizeof(self), nullptr)))
+        fail(Reason::internal_error, L"stage: own process");
+    if (self.parent == 0 || self.parent != marked) return false;
+
+    // The mark is about the parent. What the parent runs must be told: were it left untold, this process
+    // would be one more first stage, and so would the one it starts.
+    const std::wstring theirs = mebet::nt::image_name_by_pid(self.parent),
+                       ours = mebet::nt::image_name_by_pid(GetCurrentProcessId());
+    if (theirs.empty() || ours.empty()) fail(Reason::internal_error, L"stage: parent");
+    return CompareStringOrdinal(theirs.c_str(), -1, ours.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+// The game was created but may not run: it is ended, and the start is closed with the reason.
+[[noreturn]] void stop_game(HANDLE game, const std::wstring& what) {
+    TerminateProcess(game, static_cast<UINT>(mebet::config::reason(Reason::internal_error).exit_code));
+    fail(Reason::internal_error, what);
 }
 
 // An inheritable copy of a standard handle for the game, or nullptr (none, or not a handle).
@@ -142,7 +203,15 @@ HANDLE inheritable(DWORD which) {
 }
 
 [[noreturn]] void run_launcher_stage(const std::wstring& exe) {
-    SetEnvironmentVariableW(kGameStageVar, L"1");
+    // From here on no library that Microsoft did not sign loads into this process (Windows 10 and later;
+    // an older Windows has no such rule, and the stage goes on without it).
+    mebet::win::only_system_libraries();
+    // At the end of a Windows session this process goes after the game: ended first, it would end the
+    // game through the job before Windows has asked the game itself.
+    SetProcessShutdownParameters(0x100, 0);
+    // The game knows its part by this: the id of the first stage that started it.
+    if (!SetEnvironmentVariableW(kGameStageVar, std::to_wstring(GetCurrentProcessId()).c_str()))
+        fail(Reason::internal_error, L"SetEnvironmentVariable " + std::to_wstring(GetLastError()));
     // Only the standard handles go to the game: the launcher's log pipes, nothing else this process has.
     const HANDLE std_in = inheritable(STD_INPUT_HANDLE), std_out = inheritable(STD_OUTPUT_HANDLE),
                  std_err = inheritable(STD_ERROR_HANDLE);
@@ -157,13 +226,18 @@ HANDLE inheritable(DWORD which) {
     const bool have_list = attrs && count && InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size) &&
                            UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list,
                                                      count * sizeof(HANDLE), nullptr, nullptr);
+    // Without the list every inheritable handle of this process would go to the game.
+    if (count && !have_list) fail(Reason::internal_error, L"handle list " + std::to_wstring(GetLastError()));
     STARTUPINFOEXW si{};
     GetStartupInfoW(&si.StartupInfo);
-    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.cb = have_list ? sizeof(si) : sizeof(si.StartupInfo);
     si.StartupInfo.lpReserved = nullptr;
     si.StartupInfo.cbReserved2 = 0;
     si.StartupInfo.lpReserved2 = nullptr;
-    si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+    if (count)
+        si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+    else
+        si.StartupInfo.dwFlags &= ~static_cast<DWORD>(STARTF_USESTDHANDLES);  // started with none: none to pass
     si.StartupInfo.hStdInput = std_in;
     si.StartupInfo.hStdOutput = std_out;
     si.StartupInfo.hStdError = std_err;
@@ -175,8 +249,7 @@ HANDLE inheritable(DWORD which) {
     cmd.push_back(L'\0');
     PROCESS_INFORMATION pi{};
     const DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | (have_list ? EXTENDED_STARTUPINFO_PRESENT : 0);
-    // Inheriting is on whenever there are standard handles: restricted to them by the list, and without
-    // a list only inheritable handles go — the copies made above and what the launcher itself passed on.
+    // Inheriting is on only when there are standard handles to pass, and then only they go: the list.
     const BOOL started = CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, count != 0 ? TRUE : FALSE, flags,
                                         nullptr, nullptr, &si.StartupInfo, &pi);
     const DWORD error = GetLastError();
@@ -185,27 +258,34 @@ HANDLE inheritable(DWORD which) {
         if (h) CloseHandle(h);
     if (!started) fail(Reason::internal_error, L"CreateProcess " + std::to_wstring(error));
 
-    // The game ends with this process (the launcher's "stop" kills this one). Nested jobs need Windows 8;
-    // on 7 a launcher's own job keeps the game, and the launcher ends it as before.
-    if (const HANDLE job = CreateJobObjectW(nullptr, nullptr)) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
-        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li));
-        AssignProcessToJobObject(job, pi.hProcess);  // kept open for good: closing it ends the game
+    // The game ends with this process: the launcher's "stop" ends this one, and the job ends the game —
+    // nothing else would, the launcher holds no handle on the game. Only the game is tied: what the game
+    // itself starts (a browser opened by a link) stays out of the job and outlives it, as it did before
+    // there was a job. A game that cannot be tied does not run. The one exception is Windows 7, which
+    // cannot put a process into a second job: a game already in its launcher's job stays in that one.
+    const HANDLE job = CreateJobObjectW(nullptr, nullptr);  // kept open for good: closing it ends the game
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+    li.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+    if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li)) ||
+        !AssignProcessToJobObject(job, pi.hProcess)) {
+        const DWORD job_error = GetLastError();
+        BOOL in_a_job = FALSE;
+        if (!IsProcessInJob(pi.hProcess, nullptr, &in_a_job) || !in_a_job)
+            stop_game(pi.hProcess, L"job " + std::to_wstring(job_error));
     }
     // Only now may the game run — with no full handle on it left here.
     HANDLE game = nullptr;
-    DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &game,
-                    SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0);
-    if (!game) {
-        // Without a handle to wait on, the game cannot be let run: it would outlive this process.
-        TerminateProcess(pi.hProcess, static_cast<UINT>(mebet::config::reason(Reason::internal_error).exit_code));
-        fail(Reason::internal_error, L"DuplicateHandle");
-    }
+    if (!DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &game,
+                         SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0))
+        stop_game(pi.hProcess, L"DuplicateHandle " + std::to_wstring(GetLastError()));  // nothing to wait on
     CloseHandle(pi.hProcess);
-    ResumeThread(pi.hThread);
+    // From here on a failure ends this process, and the job ends the game with it.
+    if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1))
+        fail(Reason::internal_error, L"ResumeThread " + std::to_wstring(GetLastError()));
     CloseHandle(pi.hThread);
-    WaitForSingleObject(game, INFINITE);
+    if (WaitForSingleObject(game, INFINITE) != WAIT_OBJECT_0)
+        fail(Reason::internal_error, L"wait " + std::to_wstring(GetLastError()));
     DWORD code = 0;
     if (!GetExitCodeProcess(game, &code))
         code = static_cast<DWORD>(mebet::config::reason(Reason::internal_error).exit_code);
@@ -221,11 +301,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     boot.exe_module = instance;
     boot.start_ms = GetTickCount64();
 
-    // Step 0 — no program of the player may open the game for its memory, from the very start.
+    // Step 0 — no program of the player may open this process for its memory, from the very start. It does
+    // not wait for the mode: this protection is the same in every one.
     mebet::win::protect_process_early();
 
-    // The process the launcher started: it starts the game as its child and waits for it.
-    if (!game_stage()) run_launcher_stage(module_path(nullptr));
+    // The mode (config/<mode>/) — which program this process guards. Every list and every setting read
+    // from here on is that mode's, in both stages and in the agent.
+    mebet::config::set_mode(mebet::jvmargs::prescan_mode(GetCommandLineA()));
+    boot.mode = static_cast<std::uint32_t>(mebet::config::mode());
+
+    // Anything but a first stage's own child is a first stage: it starts the game and waits for it.
+    if (!started_by_first_stage()) run_launcher_stage(module_path(nullptr));
 
     // Step 1 — before anything else.
     mebet::win::harden_process(boot);

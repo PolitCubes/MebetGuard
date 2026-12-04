@@ -1,0 +1,15 @@
+{
+  "$comment": "Опции JVM, разрешённые в любом режиме (ТЗ §4, §10): то, чем запускается любая Java-программа под стражем, и свойства самого стража. Опции конкретной программы — в <режим>/jvm_options.json: список режима добавляется к этому. Модуль jvm_options: опция до главного класса, которой нет ни здесь, ни в списке режима, закрывает программу кодом 208 ещё до запуска JVM. Агенты (-agentpath, -javaagent, -Xrun) и опции, меняющие место JVM, судит модуль jvm_agents. Виды записи: arg — точное совпадение; prefix + value — начало опции и вид остатка (any — что угодно, size — число с k/m/g, int — число); arg + next — опция, у которой значение идёт следующим аргументом или после '=' (next: список точных значений или \"any\"). Секция test попадает только в сборки test/devtest. Ни один список не может разрешить: запуск не главным классом (-jar, -m, --module, файл-исходник .java), агенты, attach, чужую JVM, опции из файлов — генератор отклонит такую строку (NEVER_JVM в tools/gen_config.py). -Djdk.attach.allowAttachSelf сюда не вносится: вместе с -XX:+DisableAttachMechanism он ничего не включает, это правило в src/common/jvm_args.cpp.",
+  "options": [
+    { "arg": "-XX:+DisableAttachMechanism", "why": "профили modern, classic; строка самого лаунчера (ClientLauncherWrapper)" },
+    { "prefix": "-Xmx", "value": "size", "why": "память: настройки лаунчера для игры (ClientLauncherProcess, ReadyProfileImpl), launcher.memoryLimit для самого лаунчера" },
+    { "prefix": "-Xms", "value": "size", "why": "память из настроек лаунчера (ReadyProfileImpl)" },
+    { "prefix": "-Djava.class.path=", "value": "any", "why": "classpath при useClasspathProperty — и игры, и лаунчера" },
+    { "prefix": "-Dfile.encoding=", "value": "any", "why": "кодировка: customJvmOptions лаунчера; клиент в tests/perf/minecraft" },
+    { "prefix": "-Dmebet.", "value": "any", "why": "свойства стража (docs/launcher-integration.md), в их числе режим -Dmebet.mode; цели e2e" },
+    { "arg": "-cp", "next": "any", "why": "classpath" },
+    { "arg": "-classpath", "next": "any", "why": "classpath" },
+    { "arg": "--class-path", "next": "any", "why": "classpath" }
+  ],
+  "test": []
+}

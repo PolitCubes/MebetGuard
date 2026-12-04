@@ -4,16 +4,18 @@
 """How much the guard costs: the same Java workloads timed without the guard and through it.
 
     python tests/perf/bench.py --guard <MebetGuard> --java <JAVA_HOME>
-                               [--reps 3] [--warmup 3] [--measure 10] [--only a,b]
+                               [--reps 2] [--warmup 1] [--measure 3] [--only a,b]
                                [--json out.json] [--markdown out.md]
 
-Every benchmark runs in its own JVM: a warm-up window (JIT), then a measured window of at least
---measure seconds (10 by default) whose mean round time is the result. The two modes alternate
-(A B B A ...) so a CPU that heats up or a noisy neighbour hits both the same way, and each
-mode's value is the median over the reps. Start-up is timed outside: the wall clock of a
-process that exits at once. The report says how much slower the guarded run is, in %, and marks
-a difference smaller than the spread between reps as "в пределах шума". It also sums up what the
-guard itself spent per module (its "[Mebet] guard time" line at exit).
+The question it answers is coarse on purpose: does the guard slow the game down inside, and by how
+much — more than 10 % per workload warns, more than 20 % fails (exit 1). Every benchmark runs in its
+own JVM: a warm-up window (JIT), then a measured window of at least --measure seconds whose mean
+round time is the result. The two modes alternate (A B B A ...) so a CPU that heats up or a noisy
+neighbour hits both the same way, and each mode's value is the median over the reps. A workload
+that comes out over 10 % in this quick pass is measured again with long windows (CONFIRM), and that
+decides. Start-up is timed outside — the wall clock of a process that exits at once — and shown for
+reference only. The report marks a difference smaller than the spread between reps as "в пределах
+шума" and sums up what the guard itself spent per module (its "[Mebet] guard time" line at exit).
 """
 import argparse
 import json
@@ -41,7 +43,7 @@ WHAT = {
     "class_load": "4000 классов в новых загрузчиках",
     "jni_deflate": "zip-сжатие 30 × 256 КБ (JNI)",
     "game_tick": "360 игровых тиков: физика, сетка, мусор, параллельно",
-    "frame_pacing": "кадр 144 FPS: тик + отрисовка 1280×720, окно 30 с (среднее время кадра)",
+    "frame_pacing": "кадр 144 FPS: тик + отрисовка 1280×720, окно ≥ 10 с (среднее время кадра)",
     "native_alloc": "1000 нативных блоков по 1 МБ (VirtualAlloc/Free)",
     "file_mmap": "2000 отображений файла по 4 МБ",
     "ffm_downcall": "30 млн нативных вызовов через FFM",
@@ -97,6 +99,14 @@ def guard_time(out):
     return {k: float(ms) for k, ms, _ in GUARD_ITEM.findall(m.group(1))} if m else {}
 
 
+# The verdict per workload (start-up apart — it is shown for reference only): a guarded run that is
+# slower by more than WARN_PCT warns, by more than FAIL_PCT fails the job. A quick pass (short
+# windows) is enough to see that nothing comes near: what goes over WARN_PCT in it is measured again
+# with the long windows, and that measurement decides — so the noise of a short window never fails it.
+WARN_PCT, FAIL_PCT = 10.0, 20.0
+CONFIRM = dict(reps=3, warmup=3.0, measure=10.0)
+
+
 def main():
     # The report is Russian; a Windows console (and the CI runner) defaults to a legacy code page.
     for stream in (sys.stdout, sys.stderr):
@@ -105,10 +115,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--guard", required=True)
     ap.add_argument("--java", required=True)
-    ap.add_argument("--reps", type=int, default=3)
-    ap.add_argument("--warmup", type=float, default=3.0, help="warm-up window, s")
-    ap.add_argument("--measure", type=float, default=10.0, help="measured window, s (at least)")
-    ap.add_argument("--startup-reps", type=int, default=10)
+    ap.add_argument("--reps", type=int, default=2)
+    ap.add_argument("--warmup", type=float, default=1.0, help="warm-up window, s")
+    ap.add_argument("--measure", type=float, default=3.0, help="measured window, s (at least)")
+    ap.add_argument("--startup-reps", type=int, default=2)
     ap.add_argument("--only", default="")
     ap.add_argument("--work", default=str(HERE / "_work"))
     ap.add_argument("--xmx", default="1g")
@@ -135,15 +145,13 @@ def main():
     if a.only:
         names = [n for n in names if n in set(a.only.split(","))]
 
-    values = {n: {"baseline": [], "guarded": []} for n in ["startup"] + names}
     frames = {"baseline": [], "guarded": []}  # frame_pacing: the full BENCH record per run
     spent = {}  # module -> list of ms per guarded run
-
     failures = []
 
     def one(mode, args):
-        # A failed or hung single run must not throw away a 20-40 minute measurement: it is recorded as
-        # a failure and the rest goes on. A benchmark left with no data on a side is dropped from the report.
+        # A failed or hung single run must not throw away the measurement: it is recorded as a
+        # failure and the rest goes on. A benchmark left with no data on a side is dropped from the report.
         try:
             code, out, secs = run([head[mode]] + jvm + ["-cp", classes, "MebetBench"] + args, env)
         except subprocess.TimeoutExpired:
@@ -159,48 +167,54 @@ def main():
                 spent.setdefault(k, []).append(v)
         return out, secs
 
-    def write_json():  # after every rep, so a later hang cannot lose what is already measured
-        if not a.json:
-            return
-        rows_now = _rows(values, frames=None)
-        Path(a.json).write_text(json.dumps(dict(rows=rows_now, guard_spent_ms=spent, failures=failures),
-                                           ensure_ascii=False, indent=2), encoding="utf-8")
+    def measure(names_now, reps, warmup, window, startup_reps=0):
+        values = {n: {"baseline": [], "guarded": []} for n in (["startup"] if startup_reps else []) + names_now}
+        # Start-up: the whole process, timed outside (for reference: no verdict on it).
+        for i in range(startup_reps):
+            for mode in (("baseline", "guarded") if i % 2 == 0 else ("guarded", "baseline")):
+                _, secs = one(mode, ["startup"])
+                if secs is not None:
+                    values["startup"][mode].append(secs * 1000)
+        # Workloads: the in-JVM mean round time over the window; the modes alternate (A B B A ...).
+        for rep in range(reps):
+            for name in names_now:
+                for mode in (("baseline", "guarded") if rep % 2 == 0 else ("guarded", "baseline")):
+                    out, _ = one(mode, [name, str(warmup), str(window)])
+                    if out is None:
+                        continue
+                    m = re.search(r"BENCH (\{.*\})", out)
+                    if not m:
+                        failures.append("no BENCH line from %s %s" % (mode, name))
+                        print("::warning::%s" % failures[-1], flush=True)
+                        continue
+                    rec = json.loads(m.group(1))
+                    values[name][mode].append(rec["mean_ms"])
+                    if name == "frame_pacing":
+                        frames[mode].append(rec)
+            print("rep %d/%d done" % (rep + 1, reps), flush=True)
+        return _rows(values)
 
-    # Start-up: the whole process, timed outside.
-    for i in range(a.startup_reps):
-        for mode in (("baseline", "guarded") if i % 2 == 0 else ("guarded", "baseline")):
-            _, secs = one(mode, ["startup"])
-            if secs is not None:
-                values["startup"][mode].append(secs * 1000)
-    write_json()
-    # Workloads: the in-JVM median round time.
-    for rep in range(a.reps):
-        for name in names:
-            for mode in (("baseline", "guarded") if rep % 2 == 0 else ("guarded", "baseline")):
-                out, _ = one(mode, [name, str(a.warmup), str(a.measure)])
-                if out is None:
-                    continue
-                m = re.search(r"BENCH (\{.*\})", out)
-                if not m:
-                    failures.append("no BENCH line from %s %s" % (mode, name))
-                    print("::warning::%s" % failures[-1], flush=True)
-                    continue
-                rec = json.loads(m.group(1))
-                values[name][mode].append(rec["mean_ms"])
-                if name == "frame_pacing":
-                    frames[mode].append(rec)
-        write_json()
-        print("rep %d/%d done" % (rep + 1, a.reps), flush=True)
-
-    rows = _rows(values, frames=None)
-    ratios = [r["guarded_ms"] / r["baseline_ms"] for r in rows
-              if r["name"] != "startup" and r["baseline_ms"]]
-    mean = (math.exp(sum(math.log(r) for r in ratios) / len(ratios)) - 1) * 100 if ratios else 0.0
+    rows = measure(names, a.reps, a.warmup, a.measure, a.startup_reps)
+    # What the quick pass puts over WARN_PCT is measured again, long, and that decides.
+    suspects = [r["name"] for r in rows if r["name"] != "startup" and r["overhead_pct"] > WARN_PCT]
+    if suspects:
+        print("confirming with %g s windows, %d reps: %s" % (CONFIRM["measure"], CONFIRM["reps"], ", ".join(suspects)),
+              flush=True)
+        if "frame_pacing" in suspects:
+            frames = {"baseline": [], "guarded": []}
+        again = {r["name"]: r for r in measure(suspects, CONFIRM["reps"], CONFIRM["warmup"], CONFIRM["measure"])}
+        for i, r in enumerate(rows):
+            if r["name"] in again:
+                rows[i] = dict(again[r["name"]], confirmed=True)
+    for r in rows:
+        r["status"] = ("ref" if r["name"] == "startup" else
+                       "fail" if r["overhead_pct"] > FAIL_PCT else "warn" if r["overhead_pct"] > WARN_PCT else "ok")
+    mean = _mean_overhead(rows)
 
     md = render(rows, mean, spent, a.reps, a.warmup, a.measure, frames)
     if failures:
         md += "\nНеудачные прогоны (не вошли в замер):\n" + "\n".join("- " + f for f in failures) + "\n"
-    # Files first: a console that cannot print the report must not lose a 20-minute measurement.
+    # Files first: a console that cannot print the report must not lose the measurement.
     if a.markdown:
         Path(a.markdown).write_text(md, encoding="utf-8")
     if os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -208,8 +222,22 @@ def main():
             f.write(md + "\n")
     if a.json:
         Path(a.json).write_text(json.dumps(dict(rows=rows, mean_overhead_pct=mean, guard_spent_ms=spent,
-                                                 failures=failures), ensure_ascii=False, indent=2), encoding="utf-8")
+                                                 failures=failures, warn_pct=WARN_PCT, fail_pct=FAIL_PCT),
+                                            ensure_ascii=False, indent=2), encoding="utf-8")
     print(md)
+    for r in rows:  # on top of the run and in the PR
+        if r["status"] in ("warn", "fail"):
+            fail = r["status"] == "fail"
+            print("::%s title=perf %s %+.1f %%::%s: с гвардом медленнее на %.1f %% (%s — %g %%)" % (
+                "error" if fail else "warning", r["name"], r["overhead_pct"], r["name"], r["overhead_pct"],
+                "порог провала" if fail else "порог предупреждения", FAIL_PCT if fail else WARN_PCT), flush=True)
+    return 1 if any(r["status"] == "fail" for r in rows) else 0
+
+
+def _mean_overhead(rows):
+    """The geometric mean of guarded/baseline over the workloads (start-up apart), in %."""
+    ratios = [r["guarded_ms"] / r["baseline_ms"] for r in rows if r["name"] != "startup" and r["baseline_ms"]]
+    return (math.exp(sum(math.log(r) for r in ratios) / len(ratios)) - 1) * 100 if ratios else 0.0
 
 
 def _rows(values, frames=None):
@@ -242,7 +270,7 @@ def render_frames(frames):
     med = lambda mode, key: statistics.median(r[key] for r in frames[mode])  # noqa: E731
     budget = frames["baseline"][0]["budget_ms"]
     lines = ["#### Плавность кадров (144 FPS, бюджет кадра %.2f мс)" % budget, "",
-             "Время работы каждого кадра за окно 30 с; медиана по повторам. Фризы прячутся в хвосте "
+             "Время работы каждого кадра за окно (не меньше 10 с); медиана по повторам. Фризы прячутся в хвосте "
              "(p99, p99.9, максимум) и в числе кадров, не уложившихся в бюджет.", "",
              "| | p50 | p99 | p99.9 | максимум | не уложились в бюджет | кадров |",
              "|---|---:|---:|---:|---:|---:|---:|"]
@@ -253,20 +281,38 @@ def render_frames(frames):
     return lines + [""]
 
 
+MARK = {"ok": "✅", "warn": "⚠️", "fail": "❌", "ref": "ℹ️"}
+
+
 def render(rows, mean, spent, reps, warmup, measure, frames=None):
-    lines = ["### Сколько стоит страж", "",
-             ("Каждая нагрузка: прогрев %g с, затем окно замера не меньше %g с; значение — среднее "
-              "время раунда в окне (с паузами GC). Медиана по %d повторам, режимы чередуются. "
-              "«Шум» — разброс между повторами.") % (warmup, measure, reps), "",
-             "| нагрузка | раунд — что нагружает | без гварда | с гвардом | разница | шум |",
-             "|---|---|---:|---:|---:|---:|"]
+    over = lambda st: ", ".join("`%s`" % r["name"] for r in rows if r.get("status") == st)  # noqa: E731
+    verdict = []
+    if over("fail"):
+        verdict.append("❌ **Медленнее больше чем на %g %%:** %s." % (FAIL_PCT, over("fail")))
+    if over("warn"):
+        verdict.append("⚠️ **Медленнее больше чем на %g %%:** %s." % (WARN_PCT, over("warn")))
+    if not verdict:
+        verdict.append("✅ **Внутри приложения ни одна нагрузка не медленнее чем на %g %%.**" % WARN_PCT)
+    lines = ["### Сколько стоит страж", ""] + [v + "  " for v in verdict] + [
+             "",
+             ("Порог по каждой нагрузке: больше %g %% — предупреждение, больше %g %% — провал (запуск — для "
+              "справки, без порога). Быстрый проход: прогрев %g с, окно замера не меньше %g с, медиана по %d "
+              "повторам, режимы чередуются; что в нём вышло за %g %%, перемерено с окном %g с × %d повтора — "
+              "решает этот замер. Значение — среднее время раунда в окне (с паузами GC); «шум» — разброс "
+              "между повторами.") % (WARN_PCT, FAIL_PCT, warmup, measure, reps, WARN_PCT, CONFIRM["measure"],
+                                     CONFIRM["reps"]), "",
+             "| | нагрузка | раунд — что нагружает | без гварда | с гвардом | разница | шум |",
+             "|---|---|---|---:|---:|---:|---:|"]
     for r in rows:
         diff = "%+.1f %%" % r["overhead_pct"]
         if r["within_noise"]:
             diff += " (в пределах шума)"
-        lines.append("| `%s` | %s | %.1f мс | %.1f мс | %s | ±%.1f %% |" % (
-            r["name"], r["what"], r["baseline_ms"], r["guarded_ms"], diff, r["noise_pct"]))
-    lines += ["", "**В среднем по нагрузкам (без запуска): %+.1f %%.**" % mean, ""]
+        if r.get("confirmed"):
+            diff += " (перемерено)"
+        lines.append("| %s | `%s` | %s | %.1f мс | %.1f мс | %s | ±%.1f %% |" % (
+            MARK.get(r.get("status"), ""), r["name"], r["what"], r["baseline_ms"], r["guarded_ms"], diff,
+            r["noise_pct"]))
+    lines += ["", "В среднем по нагрузкам (без запуска): %+.1f %%." % mean, ""]
     if frames:
         lines += render_frames(frames)
     if spent:
@@ -279,4 +325,4 @@ def render(rows, mean, spent, reps, warmup, measure, frames=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

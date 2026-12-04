@@ -23,6 +23,7 @@
 #include "boot_info.hpp"
 #include "config.hpp"
 #include "env_list.hpp"
+#include "jvm_args.hpp"
 #include "sha256.hpp"
 
 namespace {
@@ -90,6 +91,9 @@ __attribute__((visibility("default"))) int main(int argc, char** argv) {
     boot.version = mebet::kBootInfoVersion;
     boot.argc = argc;
     boot.argv = argv;
+    // The mode (config/<mode>/): which program this process guards. The agent works in the same one.
+    mebet::config::set_mode(mebet::jvmargs::prescan_mode(argc, argv));
+    boot.mode = static_cast<std::uint32_t>(mebet::config::mode());
     clear_java_env(boot);
 
     static std::string exe = self_path();

@@ -28,8 +28,6 @@
 #include "json_writer.hpp"
 #include "jvm_args.hpp"
 #include "jvm_guard.hpp"
-#include "launch/client_files.hpp"
-#include "launch/java_files.hpp"
 #include "launch/launch.hpp"
 #include "process/dacl.hpp"
 #include "report/cards.hpp"
@@ -165,6 +163,9 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     static BootInfo boot_copy;
     boot_copy = *boot_arg;
     const BootInfo* boot = &boot_copy;
+    // The mode the wrapper decided on, before anything here reads a level or a list.
+    if (boot->mode >= static_cast<std::uint32_t>(config::Mode::count_)) return 200;
+    config::set_mode(static_cast<config::Mode>(boot->mode));
     guard::init(boot);
     // Pinned: FreeLibrary on the agent (a mod calling it through the Foreign Function API, say)
     // no longer unloads the guard and leaves the hooks jumping into freed memory.
@@ -182,8 +183,10 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     report::Reporter::instance().configure(reports, errors);
     tags::init();
 
-    // 1. Splash (ТЗ §4 step 2) — its own thread, after the process policies of step 1.
-    splash::start(static_cast<HMODULE>(boot->exe_module));
+    // 1. Splash (ТЗ §4 step 2) — its own thread, after the process policies of step 1. Not for a program
+    // that has a start screen of its own: -Dmebet.splash=false (the launcher under the guard).
+    if (!jvmargs::prescan_off(GetCommandLineA(), "-Dmebet.splash="))
+        splash::start(static_cast<HMODULE>(boot->exe_module));
 
     // 2. Java location, crypto warm-up before any hook exists (ТЗ §5), trust engine.
     launch::Context ctx;
@@ -237,10 +240,6 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     stop_if_closing();
     launch::check_agent_args(ctx);
     stop_if_closing();
-    clientfiles::check(ctx);  // the jars and mods the JVM is about to run: the client's own only
-    stop_if_closing();
-    javafiles::check(ctx);  // lib/modules, CDS archives, conf: the client runtime's own only
-    stop_if_closing();
 
     // 6. Reports of the environment, DACL, worker thread.
     report_cleared_environment(*boot);
@@ -254,22 +253,23 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     g_thread_hooks_ready.store(true);
     game_window::configure(win::wide(ctx.args.window_title), win::wide(ctx.args.window_icon), boot->exe_module);
 
-    // Who already holds the game open, before the JVM runs a line of it: a program that started this
-    // process past the wrapper's first stage holds the handle CreateProcess gave it from the very start.
-    // Before the worker: the sweep keeps state of its own between runs.
+    // Who already holds the game open, before the JVM runs a line of it: a handle given when the process
+    // was created is there from the very start. Before the worker: the sweep keeps state of its own
+    // between runs.
     {
         timing::Scope scope(config::Module::foreign_handles);
         handles::sweep();
     }
     stop_if_closing();
 
-    const unsigned sweep = config::opt::sweep_interval_ms;
+    const unsigned sweep = config::opt().sweep_interval_ms;
     guard::add_periodic("memory", sweep, &scan::memory_sweep, config::Module::foreign_exec_memory);
     guard::add_periodic("threads", sweep, &scan::thread_sweep, config::Module::foreign_threads);
     // Between the sweeps: a one-second look that starts the memory sweep at once on a new find.
     guard::add_periodic("memory-quick", 1000, &scan::quick_memory_look, config::Module::foreign_exec_memory);
     guard::add_periodic("handles", sweep, &handles::sweep, config::Module::foreign_handles);
     guard::add_periodic("integrity", sweep, &integrity::sweep, config::Module::image_integrity);
+    guard::add_periodic("exec-pages", sweep, &integrity::exec_pages_sweep, config::Module::image_exec_pages);
     guard::add_periodic("debugger", sweep, &env::check_debugger, config::Module::debugger);
     guard::add_periodic("hooks", sweep, &hooks::self_check, config::Module::hook_self_check);
     guard::add_periodic("time", 30000, &env::check_time, config::Module::time_check);

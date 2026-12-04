@@ -17,6 +17,10 @@ constexpr int kProcessExtensionPointDisablePolicy = 6;
 struct ExtensionPointDisablePolicy {
     DWORD Flags;  // bit 0: DisableExtensionPoints
 };
+constexpr int kProcessSignaturePolicy = 8;
+struct BinarySignaturePolicy {
+    DWORD Flags;  // bit 0: MicrosoftSignedOnly
+};
 
 using SetDefaultDllDirectoriesFn = BOOL(WINAPI*)(DWORD);
 using SetProcessMitigationPolicyFn = BOOL(WINAPI*)(int, PVOID, SIZE_T);
@@ -111,7 +115,7 @@ void harden_process(BootInfo& boot) {
         set_var("VK_LOADER_LAYERS_DISABLE", kVulkanLayersDisable);
         set_var("VK_LOADER_LAYERS_ALLOW", kVulkanLayersAllow);
         boot.hardening |= kBootEnvCleared | kBootVulkanFiltered;
-        if (config::opt::nvidia_shim_mccompat) set_var(kShimMcCompatName, kShimMcCompatValue);
+        if (config::opt().nvidia_shim_mccompat) set_var(kShimMcCompatName, kShimMcCompatValue);
     }
 }
 
@@ -121,6 +125,21 @@ bool extension_points_disabled() {
     ExtensionPointDisablePolicy p{0};
     if (!get_policy(GetCurrentProcess(), kProcessExtensionPointDisablePolicy, &p, sizeof(p))) return false;
     return (p.Flags & 1) != 0;
+}
+
+// The first stage is the process that creates the game: until it lets the game run, it holds every
+// right on it. Its whole work is done with Windows' own libraries, so from here on it loads none that
+// Microsoft did not sign — Windows itself brings a library into whoever calls CreateProcess
+// (AppCertDlls), and that library would sit next to the game's handle. The policy is Windows 10's; an
+// older Windows refuses it and the stage goes on as it is. The game cannot live by this rule (Java, the
+// GPU driver and the mods are not Microsoft's): there the agent's own gate judges every library. A
+// process does not pass the rule on to the processes it starts.
+bool only_system_libraries() {
+    if (!config::enabled(config::Module::extension_point_disable)) return false;
+    auto set_policy = reinterpret_cast<SetProcessMitigationPolicyFn>(kernel32_proc("SetProcessMitigationPolicy"));
+    if (!set_policy) return false;
+    BinarySignaturePolicy p{1};
+    return set_policy(kProcessSignaturePolicy, &p, sizeof(p)) != FALSE;
 }
 
 
