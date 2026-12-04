@@ -52,6 +52,9 @@ DENY_KINDS = ("leaf_sha256", "issuer_serial", "publisher_file", "file_sha256")
 # names none.
 MODES = ("game", "launcher")
 
+# A hash list of the tests' own files: allow/hashes/<name>.test.txt, read for the test builds only.
+TEST_LIST = ".test.txt"
+
 # Modules no mode may have a level of its own for: the lists of a mode are in force only through them.
 # A mode that could turn one down would let the other mode's program run under its lighter settings.
 CORE_MODULES = ("module_trust", "jvm_options")
@@ -422,9 +425,12 @@ def gen_denylist(sources):
     return out
 
 
-def gen_hashes(folders, target_os, arch):
+def gen_hashes(folders, target_os, arch, kind):
     """Native hashes of one mode: the *.txt lists of every (label, folder) of `folders`. Returns the
-    rows sorted by size and the names of the lists read."""
+    rows sorted by size and the names of the lists read.
+
+    A list named *.test.txt holds files of the tests, not of the game or the launcher (the mode marks,
+    tests/e2e/mode_marks.py). Only the test builds read it: the release build never learns of them."""
     os_dir = {"windows": "mustdie", "linux": "linux", "macos": "macosx"}[target_os]
     arches = {"x64": ["x86-64"], "x86": ["x86"], "arm64": ["arm64"],
               "universal": ["x86-64", "arm64"]}[arch]
@@ -436,8 +442,11 @@ def gen_hashes(folders, target_os, arch):
         for name in sorted(os.listdir(hdir)):
             if not name.endswith(".txt"):
                 continue
+            if name.endswith(TEST_LIST) and kind == "release":
+                continue
             file = "%s/allow/hashes/%s" % (label, name)
-            lists.append(name[:-4])
+            if name[:-4] not in lists:
+                lists.append(name[:-4])
             with open(os.path.join(hdir, name), encoding="utf-8") as fh:
                 for ln, line in enumerate(fh, 1):
                     line = line.strip()
@@ -622,7 +631,7 @@ def main():
         pubs, signers = gen_publishers(layered("allow/publishers.json")[m], roots)
         deny = gen_denylist(layered("deny/denylist.json")[m])
         hashes, lists = gen_hashes([("common", os.path.join(common, "allow", "hashes")),
-                                    (m, os.path.join(cfg_dir, m, "allow", "hashes"))], a.os, a.arch)
+                                    (m, os.path.join(cfg_dir, m, "allow", "hashes"))], a.os, a.arch, a.kind)
         trust[m] = {"pubs": pubs, "signers": signers, "deny": deny, "hashes": hashes, "lists": lists}
 
     os.makedirs(a.out, exist_ok=True)

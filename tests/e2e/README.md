@@ -244,6 +244,8 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `jvm_options` | режим лаунчера: опция из списка игры (`-Dfml.ignorePatchDiscrepancies=true`) | закрыть | 208 | ✅ |
 | `jvm_options` | режим, которого нет (`-Dmebet.mode=nosuch`) | закрыть | 208 | ✅ |
 | `jvm_options` | режим назван за главным классом (`… MebetTarget -Dmebet.mode=launcher`): страж читает его там, Java — нет | закрыть | 208 | ✅ |
+| `module_trust` | режим и его файлы: файл-метка (`mode_marks.py`) из общего списка и из списка своего режима, `System.load` в страже, запущенном как игра и как лаунчер | пропустить | — | ✅ (Windows) |
+| `module_trust` | режим игры: файл-метка из списка лаунчера; режим лаунчера: файл-метка из списка игры | закрыть | 210 | ✅ (Windows) |
 | `jvm_options` | опция не из списка режима (`jvm_options.json` в `config/common` и `config/game`): свой системный загрузчик классов (`-Djava.system.class.loader`) | закрыть | 208 | ✅ |
 | `jvm_options` | та же опция после `-jar`: JDK читает опции и за ним, до самого jar | закрыть | 208 | ✅ |
 | `jvm_options` | исходник `.java` на месте главного класса (расширение в любом регистре): JDK сам компилирует и запускает его | закрыть | 208 | ✅ |

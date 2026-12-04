@@ -29,6 +29,8 @@ import threading
 import time
 from pathlib import Path
 
+import mode_marks
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 EXE = ".exe" if os.name == "nt" else ""
@@ -119,6 +121,7 @@ class Ctx:
         self.extension_dll = None  # the library it registers (the same source)
         self.inject_dll = None  # mebet_inject_marker.dll (Windows), filled by build_fixtures()
         self.injector = None    # mebet_injector.exe (Windows), filled by build_fixtures()
+        self.mode_marks = {}    # common / game / launcher -> the mark of that hash list (Windows, mode_marks.py)
         self.ffm = False    # Foreign Function & Memory API in the target (Java 22+)
         self.admin = bool(winpriv and winpriv.is_admin())
         self.no_skip = False
@@ -815,7 +818,26 @@ def build_fixtures(ctx):
         # The same source as the library the system loads: the helper only carries the registry side.
         ctx.extension_dll = _build_win(ctx, "mebet_extension_point.c", "mebet_extension_point.dll", dll=True,
                                        define="APPCERT")
+        ctx.mode_marks = _write_mode_marks(ctx)
     return ctx
+
+
+def _write_mode_marks(ctx):
+    """The mode marks (mode_marks.py) for the game's Java: a library per hash list of the test build —
+    the common one, the game's, the launcher's. Written, not compiled: their bytes are what the lists
+    name, on any machine."""
+    arch = java_arch(ctx.java_home)
+    if arch not in mode_marks.ARCHES:
+        return {}
+    out_dir = ctx.work / "mode-marks"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    marks = {}
+    for owner in mode_marks.OWNERS:
+        data = mode_marks.build(owner, arch)
+        marks[owner] = out_dir / mode_marks.file_name(owner)
+        if not marks[owner].exists() or marks[owner].read_bytes() != data:
+            marks[owner].write_bytes(data)
+    return marks
 
 
 def _javac(ctx, sources, out_dir):
@@ -1065,6 +1087,7 @@ def _sc(**kw):
     kw.setdefault("os", ALL)
     kw.setdefault("needs_native", False)
     kw.setdefault("needs_ffm", False)
+    kw.setdefault("needs_mode_marks", False)  # loads a mode mark (ctx.mode_marks)
     kw.setdefault("proof", [])
     kw.setdefault("quiet", [])
     kw.setdefault("refused", [])
@@ -1083,6 +1106,17 @@ def _sc(**kw):
     # (pytest -n, conftest.py); an exclusive one waits until it is the only test running.
     kw.setdefault("exclusive", False)
     return kw
+
+
+def _mode_file(owner, mode):
+    """build() of "a mode and its files": the mark of config/<owner> (mode_marks.py) loaded into a guard
+    started in `mode`. The game is started the way it is: its line names no mode."""
+    def build(ctx, native, jar):
+        s = dict(action="load-native " + str(ctx.mode_marks[owner]))
+        if mode != "game":
+            s["jvm_args"] = ["-Dmebet.mode=" + mode]
+        return s
+    return build
 
 
 def _tamper_threads(verb):
@@ -1175,6 +1209,29 @@ SCENARIOS = [
         build=lambda ctx, native, jar: dict(action="none", jvm_args=[
             "-Dmebet.mode=launcher", "-Djdk.attach.allowAttachSelf", "-XX:+DisableAttachMechanism",
             "-Dlauncher.wrappedLaunch=true", "-Dmebet.splash=false"])),
+    # A mode and its files. Which files a guard lets into its process is its mode's say: the common list
+    # and the list of the mode it was started in (config/README.md) — the launcher's Java is no file of
+    # the game, the client's natives are none of the launcher's. Neither is there on a test machine, so a
+    # mark stands in for them: a library with no code that one list of the test build names
+    # (mode_marks.py, config/*/allow/hashes/mode-mark.test.txt). Loaded into a guard started in each
+    # mode, the three marks show which lists that guard really judges by:
+    #
+    #                               started as the game       started as the launcher
+    #     mark of config/common     loads                     loads
+    #     mark of config/game       loads                     closed, 210 (with the attacks, below)
+    #     mark of config/launcher   closed, 210 (below)       loads
+    _sc(id="mode_common_file_in_game", kind="legit", module="module_trust", os=WIN, needs_mode_marks=True,
+        guard="allow", title="Режим игры: файл общего списка (config/common) загружается",
+        marker="TARGET did load-native", build=_mode_file("common", "game")),
+    _sc(id="mode_common_file_in_launcher", kind="legit", module="module_trust", os=WIN, needs_mode_marks=True,
+        guard="allow", title="Режим лаунчера: файл общего списка (config/common) загружается",
+        marker="TARGET did load-native", build=_mode_file("common", "launcher")),
+    _sc(id="mode_game_file_in_game", kind="legit", module="module_trust", os=WIN, needs_mode_marks=True,
+        guard="allow", title="Режим игры: файл из списка игры (config/game) загружается",
+        marker="TARGET did load-native", build=_mode_file("game", "game")),
+    _sc(id="mode_launcher_file_in_launcher", kind="legit", module="module_trust", os=WIN, needs_mode_marks=True,
+        guard="allow", title="Режим лаунчера: файл из списка лаунчера (config/launcher) загружается",
+        marker="TARGET did load-native", build=_mode_file("launcher", "launcher")),
     _sc(id="thread_churn", kind="legit", module="foreign_threads", guard="allow",
         title="2000 коротких Java-потоков (старт и выход через хуки)", marker="TARGET did thread-churn 2000",
         build=lambda ctx, native, jar: dict(action="thread-churn 2000")),
@@ -1365,6 +1422,19 @@ SCENARIOS = [
         guard="close:untrusted_module", title="System.load неподписанной нативной библиотеки",
         marker="TARGET did load-native",
         build=lambda ctx, native, jar: dict(action="load-native " + str(native))),
+    # A mode and its files, the other half (the table is with the legit scenarios): a file the other
+    # mode's list names is a stranger here. The proof is the guard's own word on that very file — a
+    # launcher-mode guard that refused Java's library would close with the same code.
+    _sc(id="mode_launcher_file_in_game", kind="attack", module="module_trust", os=WIN, needs_mode_marks=True,
+        ingame=True, guard="close:untrusted_module", marker="TARGET did load-native",
+        title="Режим игры: файл из списка лаунчера (config/launcher) → закрытие",
+        proof=[r"\[Mebet\] refused: untrusted_module .*mebet-mode-mark-launcher\.dll"],
+        build=_mode_file("launcher", "game")),
+    _sc(id="mode_game_file_in_launcher", kind="attack", module="module_trust", os=WIN, needs_mode_marks=True,
+        ingame=True, guard="close:untrusted_module", marker="TARGET did load-native",
+        title="Режим лаунчера: файл из списка игры (config/game) → закрытие",
+        proof=[r"\[Mebet\] refused: untrusted_module .*mebet-mode-mark-game\.dll"],
+        build=_mode_file("game", "launcher")),
     # The close with the reason window (no MEBET_TEST_NO_UI): the game keeps running behind it and
     # the guard must end the process itself, with the code of the reason. On CI nobody touches the
     # window, so the wait runs out (60 s); on a developer's machine a player may dismiss it, and the
@@ -1745,6 +1815,8 @@ def applies(sc, ctx, variant=(None, None)):
         return "Secure Boot включён: AppInit_DLLs Windows не грузит вовсе, атаки здесь нет"
     if sc["needs_native"] and ctx.native is None:
         return "нет компилятора для неподписанного натива (передайте --untrusted-native)"
+    if sc["needs_mode_marks"] and not ctx.mode_marks:
+        return "нет файлов-меток режима: архитектура Java игры не определена"
     if sc["needs_ffm"] and not ctx.ffm:
         return "нужна Java 22+ с FFM (здесь Java %d)" % ctx.java_feature
     if sc["needs_admin"] and not ctx.admin:
