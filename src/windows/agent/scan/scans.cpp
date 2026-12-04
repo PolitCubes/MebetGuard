@@ -292,7 +292,7 @@ constexpr DWORD kSettleMs[] = {2, 18, 60, 170};
 constexpr DWORD kInFlightMaxMs = 10000;
 constexpr DWORD kInFlightStepMs = 50;
 // A view whose file the load gate is judging: as long as a check may take, and some.
-std::uint64_t pending_max_ms() { return static_cast<std::uint64_t>(config::opt::verify_timeout_ms) + 5000; }
+std::uint64_t pending_max_ms() { return static_cast<std::uint64_t>(config::opt().verify_timeout_ms) + 5000; }
 
 // False — "nothing to judge" — as soon as a close is pending: the worker carries the close out
 // only once the sweep returns, and the game must not run on for these seconds behind it.

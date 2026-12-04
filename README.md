@@ -25,6 +25,10 @@ JVM вместо `javaw.exe`, **одна библиотека-агент** ра�
 собирается заранее и вшивается в сборку (`config/`); с диска во время игры ничего не
 читается, сервера решений нет.
 
+У стража два режима — по тому, какую программу он охраняет: **игра** (по умолчанию) и **лаунчер**
+(`-Dmebet.mode=launcher` в строке запуска). Защиты в них одни и те же; у каждого режима свой список
+того, что можно загружать в процесс, и свои опции JVM. Что где лежит — [`config/README.md`](config/README.md).
+
 **До запуска игры (Windows)**
 - двухстадийный запуск: процесс, который запустила другая программа (лаунчер или любая иная), — только
   первая стадия; игру она запускает своим дочерним процессом и не оставляет себе доступа к её памяти.
@@ -39,7 +43,7 @@ JVM вместо `javaw.exe`, **одна библиотека-агент** ра�
   SMBIOS, драйверы гостя); хост с изоляцией ядра, WSL2 и Docker пропускается;
 - посторонние файлы рядом с exe, DLL с системными именами рядом с exe, в папке Java и
   natives, чужие `-agentpath` / `-agentlib` / `-javaagent` / `-Xrun` — закрыть;
-- опции JVM — только из вшитого списка (`config/jvm_options.json`: опции профилей и лаунчера); любая
+- опции JVM — только из вшитого списка режима (`jvm_options.json` в `config/common` и в папке режима); любая
   другая опция до главного класса (`-Xbootclasspath/a`, `-Djava.system.class.loader`, `--patch-module`, …)
   и запуск не главным классом (`-jar`, `-m`, `--source`, исходник `.java`) — закрыть (Windows, Linux, macOS);
 - всё, что попало в процесс раньше агента: модули, исполняемая память, потоки.
@@ -73,8 +77,8 @@ JVM вместо `javaw.exe`, **одна библиотека-агент** ра�
 WSL2 — закрыть; `LD_PRELOAD` / `LD_AUDIT` / `DYLD_INSERT_LIBRARIES` и посторонние библиотеки до старта — закрыть
 (предзагрузка из системных папок — отчёт).
 
-Полная карта модулей и уровней — [`config/modules.json`](config/modules.json),
-причины и коды выхода — [`config/exit_codes.json`](config/exit_codes.json).
+Полная карта модулей и уровней — [`config/common/modules.json`](config/common/modules.json),
+причины и коды выхода — [`config/common/exit_codes.json`](config/common/exit_codes.json).
 
 ## Что страж отправляет
 
@@ -118,7 +122,7 @@ DSN в git не лежат: релизная сборка в CI берёт их 
 }
 ```
 
-`nativeAgent` пустой: свой `-agentpath` добавляет сама обёртка (ТЗ §4). `protectLauncher` — сам лаунчер тоже под стражем; для этого в `LaunchServer.json` нужен `launcher.alwaysUseRelauncher: true`. Остальное —
+`nativeAgent` пустой: свой `-agentpath` добавляет сама обёртка (ТЗ §4). `protectLauncher` — сам лаунчер тоже под стражем; для этого в `LaunchServer.json` нужны `launcher.alwaysUseRelauncher: true` и `-Dmebet.mode=launcher` в `launcher.customJvmOptions`. Остальное —
 [`docs/launcher-integration.md`](docs/launcher-integration.md).
 
 ## Сборка
@@ -142,14 +146,17 @@ cmake --build build
 подписываются и игрокам не раздаются; в `release` и `test` дев-режим проверяется всегда. CI
 собирает `release` (prod) и `devtest` (dev); `test` собирается вручную для стенда.
 
-Списки разрешённого правятся только в `config/` и требуют пересборки и переподписи:
-`publishers.json` — доверенные издатели, `roots.json` + `roots/` — закреплённые корни,
-`denylist.json` — денилист, `hashes/*.txt` — нативы игры (`tools/snap_hashes.py`),
-`jvm_options.json` — опции JVM (новая опция в профиле лаунчера без строки здесь закроет клиент с 208).
+Списки и настройки правятся только в `config/` и требуют пересборки и переподписи. `config/common/` —
+для обоих режимов, `config/game/` и `config/launcher/` — что режим добавляет или меняет:
+`allow/publishers.json` — доверенные издатели, `allow/roots.json` + `allow/roots/` — закреплённые корни,
+`allow/hashes/*.txt` — файлы по SHA-256 (`tools/snap_hashes.py`), `deny/denylist.json` — денилист,
+`jvm_options.json` — опции JVM (новая опция в профиле без строки здесь закроет клиент с 208),
+`modules.json` и `options.json` — уровни модулей и настройки. Карта «хочу поменять — куда идти» —
+[`config/README.md`](config/README.md).
 
 Что и в какой версии появилось — [`CHANGELOG.md`](CHANGELOG.md): каждая защита приходит отдельным
 pull request; номер версии ставит CI тегом при мерже (minor + 1, см. «Версии» в CHANGELOG); версия стража
-есть в каждом отчёте (`guard_version`).
+и режим есть в каждом отчёте (`guard_version`, `mode`).
 
 ## Code signing policy
 

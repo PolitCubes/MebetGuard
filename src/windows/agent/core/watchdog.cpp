@@ -419,7 +419,7 @@ bool silent(const std::atomic<std::uint64_t>& beat, std::uint64_t now, std::uint
 // after close_window_max_ms, guard.cpp), the report, and a margin. Past that the worker is stuck
 // somewhere in the close, and the watchdog ends the process with the code of the close.
 std::uint64_t close_budget() {
-    return (static_cast<std::uint64_t>(config::opt::close_window_max_ms) + config::opt::close_report_wait_ms + 10000) * kMs;
+    return (static_cast<std::uint64_t>(config::opt().close_window_max_ms) + config::opt().close_report_wait_ms + 10000) * kMs;
 }
 
 // The close line, "[Mebet] closed: <id> (code <n>) <what>\n", without the CRT: the thread that

@@ -12,8 +12,13 @@ per file:
     <sha256>  <size>  <os>/<arch>  <path>
 
 Usage:
-    python3 tools/snap_hashes.py <client dir> <profile name> > config/hashes/<profile>.txt
-    python3 tools/snap_hashes.py --platform mustdie/x86-64 <Java dir> launcher-java > config/hashes/launcher-java.txt
+    python3 tools/snap_hashes.py <client dir> <profile name> > config/game/allow/hashes/<profile>.txt
+    python3 tools/snap_hashes.py --platform mustdie/x86-64 <Java dir> java > config/launcher/allow/hashes/java.txt
+    python3 tools/snap_hashes.py <folder with the launcher jar> launcher-jar > config/common/allow/hashes/launcher-jar.txt
+
+Where a list goes says where it holds (config/README.md): config/game/ — in the game only, config/launcher/ —
+in the launcher only, config/common/ — in both (the launcher jar is on the class path of both, so its own
+natives — JNA's jnidispatch — are common; keep only the lines of the platforms the guard is built for).
 
 --platform names the os/arch of every file when the folder layout does not (a Java runtime: bin/*.dll).
 The launcher's own Java (updates/java25-launcher-<os>-<arch>, Amazon Corretto + OpenJFX from Gluon, whose

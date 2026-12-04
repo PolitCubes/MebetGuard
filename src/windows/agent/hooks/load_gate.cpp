@@ -91,7 +91,7 @@ void report_inventory(const trust::Decision& d) {
     const trust::Verdict& v = d.verdict;
     if (v.trust != trust::Trust::publisher && v.trust != trust::Trust::whql) return;
     const std::string file = to_utf8(lower_ascii(win::file_name_of(d.facts.path)));
-    const std::string publisher = v.publisher >= 0 ? config::kPublishers[v.publisher].id : "whql";
+    const std::string publisher = v.publisher >= 0 ? config::trust().publishers[v.publisher].id : "whql";
     trust::Decision copy = d;
     guard::defer([copy, file, publisher]() {
         report::Event ev;

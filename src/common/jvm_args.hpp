@@ -7,7 +7,8 @@
 //
 // Every option before the main class is either one of the kinds below that the jvm_agents
 // module judges (agents, attach, JVM libraries from elsewhere) or an entry of the built-in
-// allowlist (config/jvm_options.json); anything else is `unlisted`, for the jvm_options module.
+// allowlist of the process's mode (config/common/jvm_options.json and config/<mode>/jvm_options.json);
+// anything else is `unlisted`, for the jvm_options module.
 //
 // The options are read exactly as the JDK reads them: up to the first argument without '-', and
 // an option's value is the next argument only when that one does not start with '-'. So -jar does
@@ -20,6 +21,8 @@
 #include <string_view>
 #include <vector>
 
+#include "config.hpp"
+
 namespace mebet::jvmargs {
 
 enum class Kind {
@@ -30,8 +33,9 @@ enum class Kind {
     attach_enabling,  // -XX:+EnableDynamicAgentLoading, -XX:-DisableAttachMechanism, …
     options_file,     // -XX:VMOptionsFile=, -XX:Flags= — options read from a file
     jvm_location,     // -XXaltjvm=, -Dsun.boot.library.path= — JVM libraries from elsewhere
-    unlisted,         // any other option that config/jvm_options.json does not allow; a program named
-                      // by anything but its main class: -jar, -m, --module, --source, a source file
+    unlisted,         // any other option that the mode's allowlist does not have; a program named
+                      // by anything but its main class: -jar, -m, --module, --source, a source file;
+                      // -Dmebet.mode= that names no mode, or not the mode the process runs in
 };
 
 struct Finding {
@@ -54,8 +58,16 @@ struct Inspection {
 };
 
 // argv[0] is the program; everything after the main class is an application argument
-// and is not inspected (the JVM does not interpret it).
+// and is not inspected (the JVM does not interpret it). Judges the line by the lists of the mode the
+// process runs in (config::mode()), so the mode is set before this is called.
 Inspection inspect(const std::vector<std::string>& argv);
+
+// The mode a command line names with -Dmebet.mode=<mode> (config.hpp); the default one when it names
+// none. For the wrapper's first step, before the JDK has parsed the line: a plain look for the text,
+// anywhere in the line. inspect() then holds the line to it — the options the JDK reads must name the
+// same mode, or the process is closed. Windows: the raw command line; POSIX: argv.
+config::Mode prescan_mode(const std::string& raw_command_line);
+config::Mode prescan_mode(int argc, const char* const* argv);
 
 // Quick pre-scan of a raw command line for the two privacy switches, used before JLI has
 // parsed the arguments (a failure that early still has to respect the player's choice).
@@ -67,7 +79,7 @@ bool prescan_off(const std::string& raw_command_line, const char* key);
 
 const char* kind_name(Kind k);
 
-// The allowlist itself (config/jvm_options.json): an option on its own, and an option that
+// The allowlist itself (jvm_options.json of config/common and of the mode): an option on its own, and an option that
 // takes a value (the next argument, or the text after '=').
 bool allowed_option(std::string_view arg);
 bool allowed_value(std::string_view option, std::string_view value);

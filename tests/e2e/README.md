@@ -9,7 +9,7 @@
   сработать**: её маркер появляется в выводе, приложение продолжает работать.
 - **через гвард** — та же JVM запускается обёрткой (`MebetGuard.exe` / `MebetGuard`), ровно
   как настоящий клиент. Атака **должна быть заблокирована**: гвард закрывает процесс с кодом
-  этого слоя (`config/exit_codes.json`) или молча нейтрализует атаку, а приложение живёт.
+  этого слоя (`config/common/exit_codes.json`) или молча нейтрализует атаку, а приложение живёт.
 
 Слой засчитан, только если **и** без гварда атака воспроизвелась, **и** через гвард она больше
 не проходит. Это и есть пруф «было уязвимо → стало закрыто» через наш исполняемый файл. Где
@@ -216,7 +216,7 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 
 ## Виды сборки
 
-`MEBET_BUILD_KIND` (через `config/modules.json`) даёт три вида:
+`MEBET_BUILD_KIND` (через `config/common/modules.json`) даёт три вида:
 
 - **release** — все модули включены, `virtual_machine`/`linux_wsl`/`dev_mode` на «закрыть».
   Подписываемый клиентский билд.
@@ -239,8 +239,14 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `jvm_agents` | чужой `-javaagent` в строке | закрыть | 208 | ✅ |
 | `module_trust` | `System.load` неподписанного натива | закрыть | 210 | ✅ |
 | `jvm_agents` | `-agentpath` чужой нативный агент | закрыть | 208 | ✅ |
-| `jvm_options` | строка самого лаунчера под стражем: `-Djdk.attach.allowAttachSelf` вместе с `-XX:+DisableAttachMechanism`, `-Dlauncher.wrappedLaunch=true`, `-Dmebet.splash=false` | пропустить | — | ✅ |
-| `jvm_options` | опция не из `config/jvm_options.json`: свой системный загрузчик классов (`-Djava.system.class.loader`) | закрыть | 208 | ✅ |
+| `jvm_options` | режим лаунчера (`-Dmebet.mode=launcher`): строка самого лаунчера — `-Djdk.attach.allowAttachSelf` вместе с `-XX:+DisableAttachMechanism`, `-Dlauncher.wrappedLaunch=true`, `-Dmebet.splash=false` | пропустить | — | ✅ |
+| `jvm_options` | режим игры: опция из списка лаунчера (`-Dlauncher.wrappedLaunch=true`) | закрыть | 208 | ✅ |
+| `jvm_options` | режим лаунчера: опция из списка игры (`-Dfml.ignorePatchDiscrepancies=true`) | закрыть | 208 | ✅ |
+| `jvm_options` | режим, которого нет (`-Dmebet.mode=nosuch`) | закрыть | 208 | ✅ |
+| `jvm_options` | режим назван за главным классом (`… MebetTarget -Dmebet.mode=launcher`): страж читает его там, Java — нет | закрыть | 208 | ✅ |
+| `module_trust` | режим и его файлы: файл-метка (`mode_marks.py`) из общего списка и из списка своего режима, `System.load` в страже, запущенном как игра и как лаунчер | пропустить | — | ✅ (Windows) |
+| `module_trust` | режим игры: файл-метка из списка лаунчера; режим лаунчера: файл-метка из списка игры | закрыть | 210 | ✅ (Windows) |
+| `jvm_options` | опция не из списка режима (`jvm_options.json` в `config/common` и `config/game`): свой системный загрузчик классов (`-Djava.system.class.loader`) | закрыть | 208 | ✅ |
 | `jvm_options` | та же опция после `-jar`: JDK читает опции и за ним, до самого jar | закрыть | 208 | ✅ |
 | `jvm_options` | исходник `.java` на месте главного класса (расширение в любом регистре): JDK сам компилирует и запускает его | закрыть | 208 | ✅ |
 | `jvm_options` | тот же исходник в файле `.txt` и опция `--source`: с ней JDK компилирует файл с любым именем | закрыть | 208 | ✅ |

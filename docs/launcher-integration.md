@@ -15,7 +15,8 @@
 | `-Dmebet.title=…` | конфиг сервера (по желанию) | заголовок окна игры для сервера |
 | `-Dmebet.icon=<путь .ico>` | конфиг сервера (по желанию) | значок окна игры; без него — значок exe |
 | `-Dmebet.client=classic\|modern` | профиль (по желанию) | метка клиента в отчётах |
-| `-Dmebet.splash=false` | `launcher.customJvmOptions` в `LaunchServer.json` | без заставки стража: для лаунчера под стражем, у него своё окно загрузки |
+| `-Dmebet.mode=launcher` | `launcher.customJvmOptions` в `LaunchServer.json` | режим стража «лаунчер» (см. ниже); без него — режим «игра» |
+| `-Dmebet.splash=false` | по желанию | без заставки стража в этом запуске; в режиме лаунчера её и так нет |
 
 Все `-Dmebet.*` — обычные системные свойства JVM: если их не задать, ничего не ломается.
 Свой `-agentpath:<агент>` обёртка добавляет сама, поэтому в конфиге модуля
@@ -42,14 +43,19 @@
 `launcher.alwaysUseRelauncher: true`; без этого лаунчер работает на той Java, которой его запустили, и
 стража не видит.
 
+- Лаунчер запускается в своём режиме стража: `-Dmebet.mode=launcher` в `launcher.customJvmOptions`
+  (`LaunchServer.json`). Эти опции попадают только в строку самого лаунчера, не в строку игры. Режим — это
+  папка [`config/launcher/`](../config/README.md): что можно загружать в процесс лаунчера, какие опции JVM
+  может нести его строка, какие настройки у него свои (заставки стража нет). Без этой опции страж
+  считает процесс игрой, и лаунчер закроется на первой же своей библиотеке (210).
 - Java лаунчера (`updates/java25-launcher-<ОС>-<архитектура>`) страж принимает по SHA-256
-  (`config/hashes/launcher-java.txt`), JNA из jar лаунчера — тоже (`config/hashes/launcher.txt`).
+  (`config/launcher/allow/hashes/java.txt`), JNA из jar лаунчера — тоже
+  (`config/common/allow/hashes/launcher-jar.txt`: jar лаунчера есть в classpath и у игры).
   Новая Java лаунчера или новая JNA — сначала снимок и пересборка стража, потом лаунчер:
-  `python3 tools/snap_hashes.py --platform mustdie/x86-64 updates/java25-launcher-windows-amd64 launcher-java`.
+  `python3 tools/snap_hashes.py --platform mustdie/x86-64 updates/java25-launcher-windows-amd64 java`.
+- Каждая опция из `launcher.customJvmOptions` должна быть в `config/launcher/jvm_options.json` или в
+  общем `config/common/jvm_options.json`, иначе лаунчер закроется с 208.
 - `nativeAgent` должен быть пустым: `-agentlib:…` от модуля страж закрывает как чужой агент (208).
-- Заставка стража лаунчеру не нужна: `-Dmebet.splash=false` в `launcher.customJvmOptions` (`LaunchServer.json`).
-  Эти опции попадают только в строку самого лаунчера, не в строку игры. Без них заставка уходит, как только
-  лаунчер покажет своё окно.
 - Перезапуск после самообновления должен идти через ту же обёртку (`javaw -jar <лаунчер>`, без
   `-Dlauncher.wrappedLaunch`): иначе обновлённый лаунчер работает на голой Java, без стража. Это правка
   лаунчера (`LauncherUpdater.restartCommand`), не стража.
@@ -88,7 +94,7 @@
 
 ## Коды выхода
 
-Одна таблица — [`config/exit_codes.json`](../config/exit_codes.json); её читает окно
+Одна таблица — [`config/common/exit_codes.json`](../config/common/exit_codes.json); её читает окно
 причины, и её же должен читать лаунчер, чтобы показать причину по коду выхода (ТЗ §16).
 Коды 200–239: на Linux и macOS код выхода восьмибитный.
 
@@ -135,7 +141,7 @@
   старые `GravitGuard2.exe` / `GuardDLL.dll` закроют клиент как посторонние файлы (207).
 - Профили и лаунчер: каждая опция JVM, которую они передают (`jvmArgs` профиля, `jvmArgs` в
   необязательных действиях, то, что добавляет `ClientLauncherProcess`), должна быть в
-  `config/jvm_options.json` стража. Новая опция без строки там закроет клиент с кодом 208 —
+  `config/game/jvm_options.json` стража. Новая опция без строки там закроет клиент с кодом 208 —
   сначала строка и пересборка стража, потом профиль. Игра запускается главным классом
   (`-cp … <класс>` или `-Djava.class.path=… <класс>`, как это делает `ClientLauncherProcess`):
   запуск через `-jar`, `-m`, `--module`, `--source` или файлом-исходником `.java` страж закрывает

@@ -163,6 +163,9 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     static BootInfo boot_copy;
     boot_copy = *boot_arg;
     const BootInfo* boot = &boot_copy;
+    // The mode the wrapper decided on, before anything here reads a level or a list.
+    if (boot->mode >= static_cast<std::uint32_t>(config::Mode::count_)) return 200;
+    config::set_mode(static_cast<config::Mode>(boot->mode));
     guard::init(boot);
     // Pinned: FreeLibrary on the agent (a mod calling it through the Foreign Function API, say)
     // no longer unloads the guard and leaves the hooks jumping into freed memory.
@@ -259,7 +262,7 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     }
     stop_if_closing();
 
-    const unsigned sweep = config::opt::sweep_interval_ms;
+    const unsigned sweep = config::opt().sweep_interval_ms;
     guard::add_periodic("memory", sweep, &scan::memory_sweep, config::Module::foreign_exec_memory);
     guard::add_periodic("threads", sweep, &scan::thread_sweep, config::Module::foreign_threads);
     // Between the sweeps: a one-second look that starts the memory sweep at once on a new find.
