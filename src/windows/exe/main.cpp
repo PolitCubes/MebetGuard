@@ -274,16 +274,24 @@ HANDLE inheritable(DWORD which) {
         if (!IsProcessInJob(pi.hProcess, nullptr, &in_a_job) || !in_a_job)
             stop_game(pi.hProcess, L"job " + std::to_wstring(job_error));
     }
-    // Only now may the game run — with no full handle on it left here.
+    // Only now may the game run — with no handle left here that reaches into it: on the process
+    // SYNCHRONIZE | QUERY_LIMITED, on its first thread the right to let it run and no other. The handle
+    // sweep judges a process of the guard as it judges anyone, and it looks at handles on the game's
+    // threads as well (agent/scan/handles.cpp): the full handle CreateProcess gave on the thread is
+    // closed before the game runs, not a moment after.
     HANDLE game = nullptr;
+    HANDLE first_thread = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &game,
-                         SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0))
+                         SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0) ||
+        !DuplicateHandle(GetCurrentProcess(), pi.hThread, GetCurrentProcess(), &first_thread, THREAD_SUSPEND_RESUME,
+                         FALSE, 0))
         stop_game(pi.hProcess, L"DuplicateHandle " + std::to_wstring(GetLastError()));  // nothing to wait on
+    CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     // From here on a failure ends this process, and the job ends the game with it.
-    if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1))
+    if (ResumeThread(first_thread) == static_cast<DWORD>(-1))
         fail(Reason::internal_error, L"ResumeThread " + std::to_wstring(GetLastError()));
-    CloseHandle(pi.hThread);
+    CloseHandle(first_thread);
     if (WaitForSingleObject(game, INFINITE) != WAIT_OBJECT_0)
         fail(Reason::internal_error, L"wait " + std::to_wstring(GetLastError()));
     DWORD code = 0;
