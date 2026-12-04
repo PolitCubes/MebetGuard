@@ -1,0 +1,6 @@
+# profile: launcher
+# snapped: 2026-12-04 by tools/snap_hashes.py
+# columns: sha256  size  os/arch  path
+b8f98be314234cf12b5b46c29652f70c0f6abb93ae19b63d3fe2692062aa699d  274432  mustdie/arm64  <launcher jar>!/com/sun/jna/win32-aarch64/jnidispatch.dll
+5a7ff949f6d93d86491eb5b26b1cfc60051168a60622650224b89995ac420023  273408  mustdie/x86-64  <launcher jar>!/com/sun/jna/win32-x86-64/jnidispatch.dll
+752d597cee7e95cb517327146bf42f124c0d6c0bc48b3ecc3b1b3b0531a52f44  226304  mustdie/x86  <launcher jar>!/com/sun/jna/win32-x86/jnidispatch.dll

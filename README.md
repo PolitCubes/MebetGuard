@@ -113,12 +113,12 @@ DSN в git не лежат: релизная сборка в CI берёт их 
   },
   "renameExeFile": true,
   "useClasspathProperty": true,
-  "protectLauncher": false,
+  "protectLauncher": true,
   "nativeAgent": {}
 }
 ```
 
-`nativeAgent` пустой: свой `-agentpath` добавляет сама обёртка (ТЗ §4). Остальное —
+`nativeAgent` пустой: свой `-agentpath` добавляет сама обёртка (ТЗ §4). `protectLauncher` — сам лаунчер тоже под стражем; для этого в `LaunchServer.json` нужен `launcher.alwaysUseRelauncher: true`. Остальное —
 [`docs/launcher-integration.md`](docs/launcher-integration.md).
 
 ## Сборка

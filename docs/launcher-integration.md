@@ -15,6 +15,7 @@
 | `-Dmebet.title=…` | конфиг сервера (по желанию) | заголовок окна игры для сервера |
 | `-Dmebet.icon=<путь .ico>` | конфиг сервера (по желанию) | значок окна игры; без него — значок exe |
 | `-Dmebet.client=classic\|modern` | профиль (по желанию) | метка клиента в отчётах |
+| `-Dmebet.splash=false` | `launcher.customJvmOptions` в `LaunchServer.json` | без заставки стража: для лаунчера под стражем, у него своё окно загрузки |
 
 Все `-Dmebet.*` — обычные системные свойства JVM: если их не задать, ничего не ломается.
 Свой `-agentpath:<агент>` обёртка добавляет сама, поэтому в конфиге модуля
@@ -33,6 +34,26 @@
   процесс, запущенный не первой стадией, всегда сам становится первой стадией.
 
 На Linux и macOS процесс один.
+
+## Лаунчер под стражем (`protectLauncher`)
+
+С `protectLauncher: true` модуль ставит exe стража на место `java`, когда лаунчер перезапускает сам себя
+(`ClientLauncherWrapper`). Перезапуск бывает всегда, только если в `LaunchServer.json` стоит
+`launcher.alwaysUseRelauncher: true`; без этого лаунчер работает на той Java, которой его запустили, и
+стража не видит.
+
+- Java лаунчера (`updates/java25-launcher-<ОС>-<архитектура>`) страж принимает по SHA-256
+  (`config/hashes/launcher-java.txt`), JNA из jar лаунчера — тоже (`config/hashes/launcher.txt`).
+  Новая Java лаунчера или новая JNA — сначала снимок и пересборка стража, потом лаунчер:
+  `python3 tools/snap_hashes.py --platform mustdie/x86-64 updates/java25-launcher-windows-amd64 launcher-java`.
+- `nativeAgent` должен быть пустым: `-agentlib:…` от модуля страж закрывает как чужой агент (208).
+- Заставка стража лаунчеру не нужна: `-Dmebet.splash=false` в `launcher.customJvmOptions` (`LaunchServer.json`).
+  Эти опции попадают только в строку самого лаунчера, не в строку игры. Без них заставка уходит, как только
+  лаунчер покажет своё окно.
+- Перезапуск после самообновления должен идти через ту же обёртку (`javaw -jar <лаунчер>`, без
+  `-Dlauncher.wrappedLaunch`): иначе обновлённый лаунчер работает на голой Java, без стража. Это правка
+  лаунчера (`LauncherUpdater.restartCommand`), не стража.
+- Игру лаунчер под стражем запускает как раньше: её exe — отдельная первая стадия.
 
 ## Конфиг модуля
 
@@ -56,7 +77,7 @@
   },
   "renameExeFile": true,
   "useClasspathProperty": true,
-  "protectLauncher": false,
+  "protectLauncher": true,
   "nativeAgent": {}
 }
 ```
