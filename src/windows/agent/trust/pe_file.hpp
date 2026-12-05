@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "nt.hpp"
@@ -67,7 +68,7 @@ struct Layout {
     std::uint32_t size_of_image = 0;
     std::uint32_t section_alignment = 0;
     std::vector<Section> sections;
-    Span relocs_dir, load_config, exports;
+    Span relocs_dir, load_config, exports, resources;
 
     // Read when first needed (load_fixups).
     bool fixups_loaded = false;
@@ -100,5 +101,13 @@ bool relocate(const Layout& l, std::uint64_t actual, std::uint32_t from, std::ui
 // The library exports an entry point of a JVM agent: Agent_OnLoad / Agent_OnAttach (JVMTI),
 // jdwpTransport_OnLoad (a debugger transport) or the natives of the attach API.
 bool exports_jvm_agent(const Bytes& f, const Layout& l);
+
+// The name the file was built under, as its version resource keeps it (OriginalFilename): what the
+// program is, whatever its file is called now — the name on disk is anyone's to change, these bytes are
+// under the file's signature. Read from the file itself and never through the version API: for a system
+// file that one answers from the language file lying beside it, which is another file and whose it is
+// nobody checked. Empty when the file carries none. False when the file did not read: then nothing is
+// known of the name, and "carries none" would be a guess.
+bool original_file_name(const Bytes& f, const Layout& l, std::wstring& name);
 
 }  // namespace mebet::pe

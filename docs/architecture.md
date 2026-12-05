@@ -63,7 +63,7 @@
 | `virtual_machine`, `dev_mode`, `kernel_state`, `driver_names`, `wine`, `debugger`, `time_check`, `extension_points` | `system/environment.cpp` |
 | `input_source`, `window_identity` | `window/game_window.cpp` |
 | `process_dacl` | `process/dacl.cpp` |
-| `foreign_handles` | `scan/handles.cpp` (раз в 5 с и один раз до `JLI_Launch`; хэндлы на процесс игры и на её потоки; держатель судится по подписи своего exe, службы тоже, хосты кода не годятся; без исключения для родителя и для exe стража — `exe/main.cpp`) |
+| `foreign_handles` | `scan/handles.cpp` (раз в 5 с и один раз до `JLI_Launch`; хэндлы на процесс игры и на её потоки; держатель судится по подписи своего exe; служба — тоже, если может менять игру, а только читающую не трогают; хосты кода — по имени файла и по имени внутри него — и программы Java игры не годятся; недопроверенная подпись — не больше `holder_recheck_max` повторов; без исключения для родителя и для exe стража — `exe/main.cpp`) |
 | `splash` | `window/splash.cpp` |
 | `linux_wsl`, `posix_preload` | `src/posix/agent/entry.cpp` |
 

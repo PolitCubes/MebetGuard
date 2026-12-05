@@ -137,6 +137,74 @@ bool is_entry(const char* name, const char* entry) {
     return std::strncmp(name, entry, n) == 0 && (name[n] == 0 || name[n] == '@' || name[n] == '_');
 }
 
+// The resource directory of a file: its reads, and whether all of them worked.
+struct Resources {
+    const Bytes& f;
+    const Layout& l;
+    bool read = true;  // false once a read failed: what was found after that is not what the file holds
+
+    // `n` bytes at `at`, an offset from the start of the directory. False when they are not in the
+    // directory (the file's own doing) as well as when they did not read (`read` tells the two apart).
+    bool bytes(std::uint64_t at, std::uint32_t n, void* out) {
+        if (at > l.resources.size || l.resources.size - at < n) return false;
+        if (!file_view(f, l, l.resources.rva + static_cast<std::uint32_t>(at), n, static_cast<unsigned char*>(out)))
+            read = false;
+        return read;
+    }
+
+    // One entry of the directory table at `dir`: the one with the id `want`, or the first one when `want`
+    // is negative. `to`: where it leads, an offset from the start of the directory; `table`: to another
+    // table, not to data.
+    bool entry(std::uint32_t dir, int want, std::uint32_t& to, bool& table) {
+        constexpr std::uint32_t kEntry = 8;
+        IMAGE_RESOURCE_DIRECTORY head{};
+        if (!bytes(dir, sizeof(head), &head)) return false;
+        const std::uint32_t count = std::uint32_t{head.NumberOfNamedEntries} + head.NumberOfIdEntries;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            std::uint32_t e[2] = {};
+            if (!bytes(std::uint64_t{dir} + sizeof(head) + std::uint64_t{i} * kEntry, kEntry, e)) return false;
+            // An entry with a name instead of an id has the high bit set there: never equal to an id.
+            if (want >= 0 && e[0] != static_cast<std::uint32_t>(want)) continue;
+            table = (e[1] & 0x80000000u) != 0;
+            to = e[1] & 0x7FFFFFFFu;
+            return true;
+        }
+        return false;
+    }
+};
+
+// A node of the tree a version resource is: its length, the length of its value and its type (three
+// WORDs), its key in UTF-16 with the closing zero, padding to four bytes, the value, padding again, the
+// nodes inside it.
+struct VersionNode {
+    std::uint32_t end = 0;        // one past the node
+    std::uint32_t value = 0;      // where its value begins — or, when it has none, its first inner node
+    std::uint32_t value_len = 0;
+    std::wstring key;
+};
+
+std::uint32_t align4(std::uint32_t v) { return (v + 3) & ~std::uint32_t{3}; }
+
+// The node at `pos` of the resource `v`, when it lies whole before `limit`.
+bool version_node(const std::vector<unsigned char>& v, std::uint32_t pos, std::uint32_t limit, VersionNode& n) {
+    if (pos >= limit || limit - pos < 6) return false;
+    const std::uint32_t len = at<std::uint16_t>(v.data() + pos);
+    if (len < 6 || len > limit - pos) return false;
+    n.end = pos + len;
+    n.value_len = at<std::uint16_t>(v.data() + pos + 2);
+    n.key.clear();
+    std::uint32_t p = pos + 6;
+    for (;; p += 2) {
+        if (n.end - p < 2 || n.key.size() > 64) return false;  // a key with no end
+        const auto c = static_cast<wchar_t>(at<std::uint16_t>(v.data() + p));
+        if (!c) break;
+        n.key.push_back(c);
+    }
+    n.value = align4(p + 2);
+    if (n.value > n.end) n.value = n.end;
+    return true;
+}
+
 }  // namespace
 
 Bytes::Bytes(HANDLE file) : file_(file) {
@@ -223,6 +291,7 @@ Layout read_layout(const Bytes& f) {
     l.relocs_dir = {dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress, dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size};
     l.load_config = {dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress, dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size};
     l.exports = {dirs[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress, dirs[IMAGE_DIRECTORY_ENTRY_EXPORT].Size};
+    l.resources = {dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress, dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE].Size};
     l.usable = true;
     return l;
 }
@@ -334,6 +403,62 @@ bool exports_jvm_agent(const Bytes& f, const Layout& l) {
         if (*name == '_') ++name;
         if (std::strncmp(name, "Java_sun_tools_attach_", 22) == 0) return true;
     }
+    return false;
+}
+
+bool original_file_name(const Bytes& f, const Layout& l, std::wstring& name) try {
+    constexpr std::uint32_t kLargest = 256u << 10;  // a version resource is a kilobyte or two
+    constexpr int kVersion = 16;                    // RT_VERSION
+    name.clear();
+    if (!l.read) return false;
+    if (!l.usable || !l.resources.rva || l.resources.rva > 0xFFFFFFFFu - l.resources.size) return true;
+    // The type "version" → its first name → that name's first language → the entry that says where the
+    // resource lies. Where the walk ends early, the file either has no such resource or did not read.
+    Resources r{f, l};
+    std::uint32_t to = 0;
+    bool table = false;
+    if (!r.entry(0, kVersion, to, table) || !table) return r.read;
+    if (!r.entry(to, -1, to, table) || !table) return r.read;
+    if (!r.entry(to, -1, to, table) || table) return r.read;
+    IMAGE_RESOURCE_DATA_ENTRY where{};
+    if (!r.bytes(to, sizeof(where), &where)) return r.read;
+    if (where.Size < 6 || where.Size > kLargest) return true;
+    std::vector<unsigned char> v(where.Size);
+    if (!file_view(f, l, where.OffsetToData, where.Size, v.data())) return false;
+    VersionNode root;
+    if (!version_node(v, 0, where.Size, root) || root.key != L"VS_VERSION_INFO") return true;
+    // After the root's fixed part: "StringFileInfo" — a table of named strings per language — and
+    // "VarFileInfo". The length a string node gives for its value is counted in characters by some
+    // tools and in bytes by others, so the value is read up to its zero or the node's end.
+    for (std::uint32_t b = align4(root.value + root.value_len); b < root.end;) {
+        VersionNode block;
+        if (!version_node(v, b, root.end, block)) break;
+        if (block.key == L"StringFileInfo") {
+            for (std::uint32_t t = block.value; t < block.end;) {
+                VersionNode strings;
+                if (!version_node(v, t, block.end, strings)) break;
+                for (std::uint32_t s = strings.value; s < strings.end;) {
+                    VersionNode str;
+                    if (!version_node(v, s, strings.end, str)) break;
+                    if (str.key == L"OriginalFilename") {
+                        for (std::uint32_t c = str.value; str.end - c >= 2 && name.size() < 260; c += 2) {
+                            const auto ch = static_cast<wchar_t>(at<std::uint16_t>(v.data() + c));
+                            if (!ch) break;
+                            name.push_back(ch);
+                        }
+                        while (!name.empty() && name.back() == L' ') name.pop_back();  // some are padded
+                        return true;
+                    }
+                    s = align4(str.end);
+                }
+                t = align4(strings.end);
+            }
+        }
+        b = align4(block.end);
+    }
+    return true;
+} catch (const std::bad_alloc&) {
+    name.clear();
     return false;
 }
 
