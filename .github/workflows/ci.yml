@@ -375,8 +375,8 @@ jobs:
     with:
       group: внедрение из другой программы
       shards: >-
-        [{"name": "inject-threads", "features": ["process_dacl_open", "process_dacl_read", "inject_remote_thread", "inject_exec_thread", "inject_thread_hijack", "inject_manual_map", "inject_manual_run", "foreign_handles_thread", "foreign_handles_code_host"]},
-         {"name": "inject-apc", "features": ["inject_apc_queue", "inject_apc_queue_all", "inject_apc_special", "inject_apc_special_all", "foreign_handle_hold", "foreign_handles_parent", "foreign_handles_direct"]}]
+        [{"name": "inject-threads", "features": ["process_dacl_open", "process_dacl_read", "inject_remote_thread", "inject_exec_thread", "inject_thread_hijack", "inject_manual_map", "inject_manual_run", "foreign_handles_thread", "foreign_handles_code_host", "foreign_handles_service_reads", "foreign_handles_service_thread"]},
+         {"name": "inject-apc", "features": ["inject_apc_queue", "inject_apc_queue_all", "inject_apc_special", "inject_apc_special_all", "foreign_handle_hold", "foreign_handles_parent", "foreign_handles_direct", "foreign_handles_code_host_copy", "foreign_handles_java", "foreign_handles_unfinished"]}]
 
   # Awkward paths (tests/e2e/paths.py): the guard, a copy of the JDK and the client folder in folders
   # players have, and the scenarios a folder's name can change (paths.SCENARIOS) run from there —

@@ -659,14 +659,14 @@ _HOLD_PS = (
     "if ($h -ne [System.IntPtr]::Zero) { Write-Output 'opened'; Start-Sleep -Seconds %d } else { Write-Output 'denied' }")
 
 
-def probe_hold_handle_ps(pid, proc):
+def probe_hold_handle_ps(pid, proc, exe="powershell.exe"):
     """An administrator's PowerShell holds the game open for reading its memory (an external ESP as a
     script): VM_READ | QUERY_LIMITED, nothing else."""
     if not _wait_line(proc, r"TARGET action: ", 60):
         return "PROBE handle: the game never got to its action"
 
     def hold():
-        p = subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+        p = subprocess.Popen([exe, "-NoProfile", "-NonInteractive", "-Command",
                               _HOLD_PS % (pid, HOLD_SECONDS_HANDLE)],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
@@ -677,6 +677,47 @@ def probe_hold_handle_ps(pid, proc):
         line = (out.strip().splitlines() or ["(no output)"])[-1]
         return ("PROBE powershell handle %s, held %d s" % (line, HOLD_SECONDS_HANDLE) if line == "opened"
                 else "PROBE powershell handle " + line)
+    return winpriv.as_other("admin", hold)
+
+
+HOLDER_COPY = "mebet-holder.exe"
+
+
+def probe_hold_handle_ps_copy(pid, proc):
+    """The same hold by the same program, its file copied under another name. The signature is the file's
+    content and stays with the copy; a list of file names no longer knows it."""
+    import tempfile
+    src = shutil.which("powershell.exe")
+    if not src:
+        return "PROBE powershell handle: no powershell.exe on this machine"
+    # A copy still held by a holder on its way out stays behind in the temp folder: not this test's failure.
+    with tempfile.TemporaryDirectory(prefix="mebet-holder-", ignore_cleanup_errors=True) as folder:
+        exe = Path(folder) / HOLDER_COPY
+        shutil.copyfile(src, exe)
+        return probe_hold_handle_ps(pid, proc, str(exe))
+
+
+# How to start attacks/MebetHolder.java on the Java the game runs on (build_fixtures; Java 22+ only).
+_JAVA_HOLDER = None
+
+
+def probe_hold_handle_java(pid, proc):
+    """The same hold by a program of the Java the game runs on: java.exe of the publisher the guard takes
+    for "our Java", running a class of somebody else's."""
+    if not _wait_line(proc, r"TARGET action: ", 60):
+        return "PROBE handle: the game never got to its action"
+
+    def hold():
+        p = subprocess.Popen(_JAVA_HOLDER + [str(pid), str(HOLD_SECONDS_HANDLE)],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            out, _ = p.communicate(timeout=HOLD_SECONDS_HANDLE + 60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, _ = p.communicate()
+        line = (out.strip().splitlines() or ["(no output)"])[-1]
+        return ("PROBE java handle %s, held %d s" % (line, HOLD_SECONDS_HANDLE) if line == "opened"
+                else "PROBE java handle " + line)
     return winpriv.as_other("admin", hold)
 
 
@@ -815,6 +856,7 @@ PROBES = {"open_process": probe_open_process, "hold_process": probe_hold_process
           "hold_handle": probe_hold_handle, "image_patch": probe_image_patch, "image_exec_page": probe_image_exec_page,
           "image_exec_page_guarded": probe_image_exec_page_guarded, "parent_read": probe_parent_read,
           "hold_thread_handle": probe_hold_thread_handle, "hold_handle_ps": probe_hold_handle_ps,
+          "hold_handle_ps_copy": probe_hold_handle_ps_copy, "hold_handle_java": probe_hold_handle_java,
           "open_process_read": probe_open_process_read,
           "extension:appinit": probe_extension("appinit"), "extension:appcert": probe_extension("appcert")}
 
@@ -869,6 +911,12 @@ def build_fixtures(ctx):
     if ctx.java_feature >= 22:
         _javac(ctx, [HERE / "target" / "MebetFfm.java"], ctx.classes)
         ctx.ffm = True
+        # A program of its own on the same Java, not on the game's class path (probe_hold_handle_java).
+        global _JAVA_HOLDER
+        holder = ctx.work / "holder"
+        holder.mkdir(parents=True, exist_ok=True)
+        _javac(ctx, [HERE / "attacks" / "MebetHolder.java"], holder)
+        _JAVA_HOLDER = [str(ctx.java), "--enable-native-access=ALL-UNNAMED", "-cp", str(holder), "MebetHolder"]
     # The same classes as a jar that names its main class: the other way to start a program (-jar).
     r, out, _ = run_cmd([ctx.tool("jar"), "cfe", ctx.target_jar, "MebetTarget", "-C", ctx.classes, "."],
                         os.environ.copy(), 120)
@@ -1131,8 +1179,9 @@ def run_scenario(ctx, sc, mode, variant=(None, None)):
 # proof:  regexes the guarded output must contain — the attack really was attempted there.
 # quiet:  regexes the guarded output must not contain — the guard said of an honest action what it
 #         says of an attack, even if the game lived through it this time.
-# privs:  Windows privilege variants — "game" (game user / admin) or "game_other" (× the other
-#         program user / admin, for attacks from another program).
+# privs:  Windows privilege variants — "game" (game user / admin), "game_other" (× the other
+#         program user / admin, for attacks from another program) or "game_admin" (the game as an
+#         administrator only: a rule about a holder the guard sees, asked where it sees them all).
 # expect(game, other) -> overrides of {guard, proof, baseline} for one variant; baseline
 #         "works" (default) or "denied" (Windows itself stops the attack even without the guard).
 # refused: regexes of Java's own refusal. The JDK does not start this command line at all, so there
@@ -1248,6 +1297,13 @@ def _ps_handle_expect(game, other):
     if game == "user" and sys.getwindowsversion().build >= 26100:
         return dict(guard="known_limit", proof=[r"PROBE powershell handle opened"])
     return {}
+
+
+def _python_name():
+    """The file name of the program the Python hold probes run in (_HOLD_SCRIPT, _HOLD_THREAD_SCRIPT):
+    what a test build is told to take for a holder of some kind (MEBET_TEST_HOLDER_*)."""
+    import sys
+    return Path(sys.executable).name
 
 
 def _inject_expect(done, reason, caught_early=None):
@@ -1817,9 +1873,55 @@ SCENARIOS = [
     # The same read handle, held by a program signed by Microsoft that runs any script: not a holder.
     _sc(id="foreign_handles_code_host", kind="attack", module="foreign_handles", os=WIN, ingame=True, needs_admin=True,
         guard="close:foreign_handle", probe="hold_handle_ps", timeout=120, marker="TARGET exit",
-        proof=[r"PROBE powershell handle opened, held \d+ s"], expect=_ps_handle_expect,
+        proof=[r"PROBE powershell handle opened, held \d+ s",
+               r"\[Mebet\] handle holder refused: powershell\.exe, rule code_host"], expect=_ps_handle_expect,
         title="PowerShell администратора (подпись Microsoft) держит игру открытой на чтение памяти",
         build=lambda ctx, native, jar: dict(action="none", iters=60)),
+    # What the guard makes of a holder it sees, rule by rule (its own line names the rule that refused
+    # the holder). Asked of an administrator's game, which sees every holder on any Windows.
+    # The same program under another file name: known by the name its file carries inside.
+    _sc(id="foreign_handles_code_host_copy", kind="attack", module="foreign_handles", os=WIN, ingame=True,
+        needs_admin=True, privs="game_admin", guard="close:foreign_handle", probe="hold_handle_ps_copy", timeout=120,
+        marker="TARGET exit",
+        proof=[r"PROBE powershell handle opened, held \d+ s",
+               r"\[Mebet\] handle holder refused: %s, rule code_host \(PowerShell\.EXE\)" % re.escape(HOLDER_COPY)],
+        title="Копия PowerShell под другим именем файла держит игру открытой на чтение памяти",
+        build=lambda ctx, native, jar: dict(action="none", iters=60)),
+    # A program of the Java the game runs on: trusted as a file, and a way to run anyone's Java code.
+    _sc(id="foreign_handles_java", kind="attack", module="foreign_handles", os=WIN, ingame=True, needs_admin=True,
+        needs_ffm=True, privs="game_admin", guard="close:foreign_handle", probe="hold_handle_java", timeout=120,
+        marker="TARGET exit",
+        proof=[r"PROBE java handle opened, held \d+ s", r"\[Mebet\] handle holder refused: java\.exe, rule java"],
+        title="Программа на Java игры (подпись издателя Java) держит игру открытой на чтение памяти",
+        build=lambda ctx, native, jar: dict(action="none", iters=60)),
+    # A holder whose signature check never finishes (the test build is told to take the probe's
+    # interpreter for such a file) is asked about again on later sweeps — as many times as options.json
+    # allows, here with a sweep a second — and then is a foreign program like any other.
+    _sc(id="foreign_handles_unfinished", kind="attack", module="foreign_handles", os=WIN, ingame=True,
+        needs_admin=True, privs="game_admin", guard="close:foreign_handle", probe="hold_handle", timeout=90,
+        marker="TARGET exit",
+        proof=[r"PROBE handle opened, held \d+ s", r"\[Mebet\] handle holder asked again: .*\(5 of 5\)",
+               r"\[Mebet\] handle holder refused: .*, rule unfinished"],
+        title="Держатель, чью подпись не удаётся проверить: пять повторов, потом закрытие",
+        build=lambda ctx, native, jar: dict(action="none", iters=40,
+                                            extra_env={"MEBET_TEST_HOLDER_UNFINISHED": _python_name(),
+                                                       "MEBET_TEST_HANDLE_SWEEP_MS": "1000"})),
+    # A service (the test build is told to take the probe's interpreter for one) that can only read the
+    # game is let be, whatever its file...
+    _sc(id="foreign_handles_service_reads", kind="legit", module="foreign_handles", os=WIN, needs_admin=True,
+        privs="game_admin", guard="allow", probe="hold_handle", timeout=90, marker="PROBE handle opened, held",
+        quiet=[r"\[Mebet\] handle holder "],
+        title="Служба держит игру открытой только на чтение памяти",
+        build=lambda ctx, native, jar: dict(action="none", iters=40,
+                                            extra_env={"MEBET_TEST_HOLDER_SERVICE": _python_name()})),
+    # ...and one whose handle can change the game is judged by its file like any holder.
+    _sc(id="foreign_handles_service_thread", kind="attack", module="foreign_handles", os=WIN, ingame=True,
+        needs_admin=True, privs="game_admin", guard="close:foreign_handle", probe="hold_thread_handle", timeout=90,
+        marker="TARGET exit",
+        proof=[r"PROBE thread handle opened, held \d+ s", r"\[Mebet\] handle holder refused: .*, rule not_trusted"],
+        title="Служба держит поток игры с THREAD_SET_CONTEXT",
+        build=lambda ctx, native, jar: dict(action="none", iters=40,
+                                            extra_env={"MEBET_TEST_HOLDER_SERVICE": _python_name()})),
     _sc(id="process_dacl_open", kind="attack", module="process_dacl", os=WIN, guard="neutralize",
         title="Чужая программа открывает процесс на запись памяти и потоки",
         marker="PROBE open-process granted", probe="open_process", proof=[r"PROBE open-process denied"],
@@ -1893,6 +1995,10 @@ def variants(sc):
         # guard. An elevated admin without SeDebugPrivilege does get them — but for the guard's DACL.
         return [("user", "user"), ("user", "admin_nodebug"), ("user", "admin"),
                 ("admin", "admin_nodebug"), ("admin", "admin")]
+    if sc["privs"] == "game_admin":
+        # A rule about what the guard makes of a holder it sees: asked where it sees every holder. What a
+        # standard-user game does not see at all is another scenario's question (foreign_handle_hold).
+        return [("admin", None)]
     return [("user", None), ("admin", None)]
 
 

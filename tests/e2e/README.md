@@ -287,6 +287,11 @@ pytest tests/e2e -v -rP --paths cyrillic --guard <MebetGuard> --java <JAVA_HOME>
 | `foreign_handles` | своя программа запускает стража с меткой первой стадии и читает память хэндлом от `CreateProcess` | нейтрализовать: запущенный процесс сам становится первой стадией | — | ✅ (Windows) |
 | `foreign_handles` | программа администратора держит поток игры с `THREAD_SET_CONTEXT` | закрыть | 227 | ✅ (Windows, админ) |
 | `foreign_handles` | PowerShell администратора (подпись Microsoft) держит игру на чтение памяти | закрыть | 227 | ✅ (Windows, админ) |
+| `foreign_handles` | копия PowerShell под другим именем файла держит игру на чтение памяти — узнаётся по имени внутри файла | закрыть | 227 | ✅ (Windows, админ) |
+| `foreign_handles` | программа на Java игры (`java.exe` с подписью издателя Java) держит игру на чтение памяти | закрыть | 227 | ✅ (Windows x64/arm64, админ) |
+| `foreign_handles` | держатель, чью подпись не удаётся проверить (`MEBET_TEST_HOLDER_UNFINISHED` тестовой сборки): пять повторов на следующих обходах | закрыть | 227 | ✅ (Windows, админ) |
+| `foreign_handles` | служба (`MEBET_TEST_HOLDER_SERVICE` тестовой сборки) держит игру только на чтение памяти | пропустить | — | ✅ (Windows, админ) |
+| `foreign_handles` | служба держит поток игры с `THREAD_SET_CONTEXT` | закрыть | 227 | ✅ (Windows, админ) |
 | `foreign_threads` | APC: `QueueUserAPC(LoadLibraryW)` в alertable-поток игры и во все потоки | закрыть (слой, который увидит) | 210/213/215/227 | ✅ (Windows x64/arm64) |
 | `foreign_threads` | special user APC: `NtQueueApcThreadEx`, без экспортированной функции | закрыть (слой, который увидит) | 213/215/227 | ✅ (Windows x64/arm64) |
 | `foreign_threads` | перехват потока: контекст работающего потока уведён на загрузчик и возвращён | закрыть (слой, который увидит) | 210/213/215/227 | ✅ (Windows) |
