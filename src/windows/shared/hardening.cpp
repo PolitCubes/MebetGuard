@@ -144,11 +144,13 @@ bool only_system_libraries() {
 
 
 // ---- The DACL, as early as the process can have it -------------------------------------------
-// The agent sets the process and thread DACL at step 6 — after the hooks, the start-up scan and
-// jli.dll: hundreds of milliseconds in which a program of the player's own user that waits for the
-// game could open it for its memory, and keep that handle for good (a DACL takes back no handle).
-// The same rights here, first thing in the wrapper, through ntdll only (the wrapper imports nothing
-// but kernel32). The agent sets them again later; this only closes the window before.
+// The game's DACLs — the agent's (process/dacl.cpp) — in the two places that come before the agent, through
+// ntdll only (the wrapper imports nothing but kernel32):
+//   game_security()          as security descriptors for CreateProcess: the first stage creates the game
+//                            with them, the game's process and first thread are never open at all;
+//   protect_process_early()  on the calling process and thread, first thing in the wrapper: how a first
+//                            stage, which the launcher created with the default DACL, closes itself.
+// The agent sets the process's again at step 6, with every thread's.
 namespace {
 
 using NtOpenProcessTokenFn = NTSTATUS(NTAPI*)(HANDLE, ACCESS_MASK, PHANDLE);
@@ -168,56 +170,71 @@ T ntdll_proc(const char* name) {
     return reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), name)));
 }
 
-bool set_dacl(HANDLE object, PSID user, ACCESS_MASK user_rights) {
+// The user this process runs as, read into `buf`; nullptr when the token does not tell.
+PSID token_user(unsigned char (&buf)[256]) {
+    const auto open_token = ntdll_proc<NtOpenProcessTokenFn>("NtOpenProcessToken");
+    const auto query_token = ntdll_proc<NtQueryInformationTokenFn>("NtQueryInformationToken");
+    const auto close = ntdll_proc<NtCloseFn>("NtClose");
+    if (!open_token || !query_token || !close) return nullptr;
+    HANDLE token = nullptr;
+    if (!nt::ok(open_token(nt::current_process(), TOKEN_QUERY, &token))) return nullptr;
+    ULONG got = 0;
+    const bool have = nt::ok(query_token(token, 1 /* TokenUser */, buf, sizeof(buf), &got));
+    close(token);
+    return have ? reinterpret_cast<TOKEN_USER*>(buf)->User.Sid : nullptr;
+}
+
+// A descriptor with a protected DACL, its ACL kept in `acl_buf`: the user gets `user_rights`, OWNER
+// RIGHTS (S-1-3-4) READ_CONTROL only — the owner does not keep the implicit WRITE_DAC, with which it
+// would give itself the rest back.
+bool build_sd(PSID user, ACCESS_MASK user_rights, SECURITY_DESCRIPTOR& sd, unsigned char (&acl_buf)[256]) {
     const auto length_sid = ntdll_proc<RtlLengthSidFn>("RtlLengthSid");
     const auto create_acl = ntdll_proc<RtlCreateAclFn>("RtlCreateAcl");
     const auto add_ace = ntdll_proc<RtlAddAccessAllowedAceFn>("RtlAddAccessAllowedAce");
     const auto create_sd = ntdll_proc<RtlCreateSecurityDescriptorFn>("RtlCreateSecurityDescriptor");
     const auto set_sd_dacl = ntdll_proc<RtlSetDaclSecurityDescriptorFn>("RtlSetDaclSecurityDescriptor");
     const auto set_control = ntdll_proc<RtlSetControlSecurityDescriptorFn>("RtlSetControlSecurityDescriptor");
-    const auto set_security = ntdll_proc<NtSetSecurityObjectFn2>("NtSetSecurityObject");
-    if (!length_sid || !create_acl || !add_ace || !create_sd || !set_sd_dacl || !set_control || !set_security)
-        return false;
-    // OWNER RIGHTS (S-1-3-4): the owner keeps only READ_CONTROL, not the implicit WRITE_DAC.
+    if (!length_sid || !create_acl || !add_ace || !create_sd || !set_sd_dacl || !set_control) return false;
     struct {
         BYTE revision = 1, count = 1;
         BYTE authority[6] = {0, 0, 0, 0, 0, 3};
         DWORD sub = 4;
     } owner_rights;
     PSID owner = &owner_rights;
-    alignas(8) unsigned char acl_buf[512];
     const ULONG size = sizeof(ACL) + 2 * sizeof(ACCESS_ALLOWED_ACE) + length_sid(user) + length_sid(owner);
     if (size > sizeof(acl_buf)) return false;
     auto* acl = reinterpret_cast<PACL>(acl_buf);
-    SECURITY_DESCRIPTOR sd{};
     return nt::ok(create_acl(acl, size, ACL_REVISION)) && nt::ok(add_ace(acl, ACL_REVISION, user_rights, user)) &&
            nt::ok(add_ace(acl, ACL_REVISION, READ_CONTROL, owner)) &&
            nt::ok(create_sd(&sd, SECURITY_DESCRIPTOR_REVISION)) && nt::ok(set_sd_dacl(&sd, TRUE, acl, FALSE)) &&
-           nt::ok(set_control(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)) &&
+           nt::ok(set_control(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED));
+}
+
+bool set_dacl(HANDLE object, PSID user, ACCESS_MASK user_rights) {
+    const auto set_security = ntdll_proc<NtSetSecurityObjectFn2>("NtSetSecurityObject");
+    alignas(8) unsigned char acl_buf[256];
+    SECURITY_DESCRIPTOR sd{};
+    return set_security && build_sd(user, user_rights, sd, acl_buf) &&
            nt::ok(set_security(object, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, &sd));
 }
 
 }  // namespace
 
+bool game_security(GameSecurity& out) {
+    alignas(8) unsigned char buf[256];
+    const PSID user = token_user(buf);
+    return user && build_sd(user, kGameProcessRights, out.process, out.process_acl) &&
+           build_sd(user, kGameThreadRights, out.thread, out.thread_acl);
+}
+
 void protect_process_early() {
     if (!config::enabled(config::Module::process_dacl)) return;
-    const auto open_token = ntdll_proc<NtOpenProcessTokenFn>("NtOpenProcessToken");
-    const auto query_token = ntdll_proc<NtQueryInformationTokenFn>("NtQueryInformationToken");
-    const auto close = ntdll_proc<NtCloseFn>("NtClose");
-    if (!open_token || !query_token || !close) return;
-    HANDLE token = nullptr;
-    if (!nt::ok(open_token(nt::current_process(), TOKEN_QUERY, &token))) return;
     alignas(8) unsigned char buf[256];
-    ULONG got = 0;
-    const bool have = nt::ok(query_token(token, 1 /* TokenUser */, buf, sizeof(buf), &got));
-    close(token);
-    if (!have) return;
-    PSID user = reinterpret_cast<TOKEN_USER*>(buf)->User.Sid;
-    // As the agent's (process/dacl.cpp): OBS opens the game with QUERY_INFORMATION | SYNCHRONIZE, Task
-    // Manager needs TERMINATE. No memory rights, no thread rights. Not the main thread here: its DACL
-    // would take WRITE_DAC from the agent too, which sets every thread's DACL itself at step 6.
-    set_dacl(nt::current_process(), user,
-             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE);
+    const PSID user = token_user(buf);
+    if (!user) return;
+    set_dacl(nt::current_process(), user, kGameProcessRights);
+    // The pseudo-handle has every right on the thread whatever DACL the thread carries.
+    set_dacl(nt::current_thread(), user, kGameThreadRights);
 }
 
 }  // namespace mebet::win

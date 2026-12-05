@@ -202,6 +202,24 @@ HANDLE inheritable(DWORD which) {
     return copy;
 }
 
+// Test builds, MEBET_TEST_BORN_HOLD=<file>: the game — created, not yet let run — is named on the log with
+// this stage and its thread, and the stage waits until that file is there (a minute at most). A test reads
+// what the game's process and first thread are open to before the game has run one instruction — what
+// they were created with — and what the stage that holds it is open to.
+void hold_newborn(const PROCESS_INFORMATION& born) {
+    wchar_t flag[1024];
+    const DWORD n = GetEnvironmentVariableW(L"MEBET_TEST_BORN_HOLD", flag, 1024);
+    if (n == 0 || n >= 1024) return;
+    const std::string line = "[Mebet] game born: pid " + std::to_string(born.dwProcessId) + " thread " +
+                             std::to_string(born.dwThreadId) + ", first stage: pid " +
+                             std::to_string(GetCurrentProcessId()) + " thread " +
+                             std::to_string(GetCurrentThreadId()) + "\n";
+    DWORD written = 0;
+    const HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    if (err && err != INVALID_HANDLE_VALUE) WriteFile(err, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    for (int i = 0; i < 3000 && GetFileAttributesW(flag) == INVALID_FILE_ATTRIBUTES; ++i) Sleep(20);
+}
+
 [[noreturn]] void run_launcher_stage(const std::wstring& exe) {
     // From here on no library that Microsoft did not sign loads into this process (Windows 10 and later;
     // an older Windows has no such rule, and the stage goes on without it).
@@ -243,6 +261,19 @@ HANDLE inheritable(DWORD which) {
     si.StartupInfo.hStdError = std_err;
     si.lpAttributeList = have_list ? attrs : nullptr;
 
+    // The game is created closed: its process and its first thread get the game's DACLs in the call that
+    // makes them. There is no moment — not while the game waits here suspended, not in its first
+    // instructions — in which a program of the player's could open them and keep that handle for the whole
+    // session. The handles CreateProcess returns have every right whatever the DACL, so the job and the
+    // wait below work as before. A game that cannot be created closed is not created.
+    static mebet::win::GameSecurity closed;
+    SECURITY_ATTRIBUTES process_sa{sizeof(process_sa), nullptr, FALSE}, thread_sa{sizeof(thread_sa), nullptr, FALSE};
+    if (mebet::config::enabled(mebet::config::Module::process_dacl)) {
+        if (!mebet::win::game_security(closed)) fail(Reason::internal_error, L"game DACL");
+        process_sa.lpSecurityDescriptor = &closed.process;
+        thread_sa.lpSecurityDescriptor = &closed.thread;
+    }
+
     // The same command line, the same folder, the same environment (with the stage set).
     const wchar_t* cl = GetCommandLineW();
     std::wstring cmd(cl ? cl : L"");
@@ -250,8 +281,8 @@ HANDLE inheritable(DWORD which) {
     PROCESS_INFORMATION pi{};
     const DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | (have_list ? EXTENDED_STARTUPINFO_PRESENT : 0);
     // Inheriting is on only when there are standard handles to pass, and then only they go: the list.
-    const BOOL started = CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, count != 0 ? TRUE : FALSE, flags,
-                                        nullptr, nullptr, &si.StartupInfo, &pi);
+    const BOOL started = CreateProcessW(exe.c_str(), &cmd[0], &process_sa, &thread_sa, count != 0 ? TRUE : FALSE,
+                                        flags, nullptr, nullptr, &si.StartupInfo, &pi);
     const DWORD error = GetLastError();
     if (have_list) DeleteProcThreadAttributeList(attrs);
     for (HANDLE h : {std_in, std_out, std_err})
@@ -288,6 +319,7 @@ HANDLE inheritable(DWORD which) {
         stop_game(pi.hProcess, L"DuplicateHandle " + std::to_wstring(GetLastError()));  // nothing to wait on
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    if (mebet::config::kTestBuild) hold_newborn(pi);
     // From here on a failure ends this process, and the job ends the game with it.
     if (ResumeThread(first_thread) == static_cast<DWORD>(-1))
         fail(Reason::internal_error, L"ResumeThread " + std::to_wstring(GetLastError()));
@@ -309,8 +341,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     boot.exe_module = instance;
     boot.start_ms = GetTickCount64();
 
-    // Step 0 — no program of the player may open this process for its memory, from the very start. It does
-    // not wait for the mode: this protection is the same in every one.
+    // Step 0 — no program of the player may open this process for its memory, or this thread for its
+    // context, from the very start. The game is created that way by its first stage (run_launcher_stage);
+    // the first stage itself is created by the launcher and closes here. It does not wait for the mode:
+    // this protection is the same in every one.
     mebet::win::protect_process_early();
 
     // The mode (config/<mode>/) — which program this process guards. Every list and every setting read

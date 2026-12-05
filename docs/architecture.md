@@ -28,7 +28,7 @@
 
 | Шаг | Где | Что |
 |---|---|---|
-| 0 | `src/windows/exe/main.cpp` (`started_by_first_stage`, `run_launcher_stage`) | exe запускается дважды, оба процесса начинают с раннего DACL (`protect_process_early`). Игра — только процесс, запущенный первой стадией: его родитель работает из того же exe и оставил в окружении свой id (`MEBET_GAME_STAGE`); любой другой запуск exe — первая стадия. Первая стадия запрещает себе библиотеки, не подписанные Microsoft (`only_system_libraries`, политика процесса Windows 10+), запускает игру своим дочерним процессом (та же строка) приостановленной, в job с `KILL_ON_JOB_CLOSE` (в нём только сама игра), оставляет себе на её процесс хэндл `SYNCHRONIZE \| QUERY_LIMITED`, на её первый поток — ничего (полный хэндл от `CreateProcess` закрыт до того, как игра пошла), ждёт и отдаёт её код выхода; всё ниже — в процессе игры |
+| 0 | `src/windows/exe/main.cpp` (`started_by_first_stage`, `run_launcher_stage`) | exe запускается дважды, оба процесса первой инструкцией ставят DACL игры на себя и на свой поток (`protect_process_early`) — первая стадия, которую создаёт лаунчер, закрывается именно здесь. Игра — только процесс, запущенный первой стадией: его родитель работает из того же exe и оставил в окружении свой id (`MEBET_GAME_STAGE`); любой другой запуск exe — первая стадия. Первая стадия запрещает себе библиотеки, не подписанные Microsoft (`only_system_libraries`, политика процесса Windows 10+), создаёт игру своим дочерним процессом (та же строка) приостановленной и сразу с DACL игры на процессе и первом потоке (`game_security` → `CreateProcess`: открытой программам игрока игра не бывает ни мгновения), в job с `KILL_ON_JOB_CLOSE` (в нём только сама игра), оставляет себе на её процесс хэндл `SYNCHRONIZE \| QUERY_LIMITED`, на её первый поток — ничего (полный хэндл от `CreateProcess` закрыт до того, как игра пошла), ждёт и отдаёт её код выхода; всё ниже — в процессе игры |
 | 1 | `src/windows/exe/main.cpp`, `src/windows/shared/hardening.cpp` | порядок поиска DLL, отключение точек расширения, очистка окружения — до загрузки любой DLL; exe импортирует только `kernel32`, `user32` — отложенно |
 | 2 | `exe/main.cpp`, `shared/pe_hash.cpp` | агент проверяется по вшитому хэшу (не меняется от подписи) и грузится по полному пути через тот же открытый дескриптор |
 | 3 | `agent/entry.cpp` → `window/splash.cpp` | заставка в своём потоке |
@@ -37,7 +37,7 @@
 | 6 | `system/environment.cpp` | дев-режим (всегда), ВМ |
 | 7 | `scan/scans.cpp` (`startup_check`) | всё, что загрузилось раньше агента: модули, исполняемая память, потоки |
 | 8 | `launch/launch.cpp` | `jli.dll` через шлюз, `JLI_InitArgProcessing(false, true)`, `JLI_CmdToArgs`, проверка файлов и аргументов |
-| 9 | `process/dacl.cpp`, `core/guard.cpp` | DACL процесса и потоков, рабочий поток |
+| 9 | `process/dacl.cpp`, `core/guard.cpp` | DACL процесса (ещё раз) и всех потоков, что уже есть (первый создан с ним), дальше — каждого нового при старте; рабочий поток |
 | 10 | `launch/launch.cpp` (`run_jvm`) | `JLI_Launch` со своим `-agentpath` |
 | 11 | `src/common/jvm_guard.cpp` | `Agent_OnLoad`: JVMTI `ThreadStart`, `VMInit` (таблица JNI), `ClassFileLoadHook`, `VMDeath` |
 
@@ -62,7 +62,7 @@
 | `hook_self_check` | `hooks/hook_check.cpp` (канарейка + байты входа) |
 | `virtual_machine`, `dev_mode`, `kernel_state`, `driver_names`, `wine`, `debugger`, `time_check`, `extension_points` | `system/environment.cpp` |
 | `input_source`, `window_identity` | `window/game_window.cpp` |
-| `process_dacl` | `process/dacl.cpp` |
+| `process_dacl` | `process/dacl.cpp`; при создании игры и первой инструкцией exe — `shared/hardening.cpp` (`game_security`, `protect_process_early`) |
 | `foreign_handles` | `scan/handles.cpp` (раз в 5 с и один раз до `JLI_Launch`; хэндлы на процесс игры и на её потоки; держатель судится по подписи своего exe; служба — тоже, если может менять игру, а только читающую не трогают; хосты кода — по имени файла и по имени внутри него — и программы Java игры не годятся; недопроверенная подпись — не больше `holder_recheck_max` повторов; без исключения для родителя и для exe стража — `exe/main.cpp`) |
 | `splash` | `window/splash.cpp` |
 | `linux_wsl`, `posix_preload` | `src/posix/agent/entry.cpp` |
