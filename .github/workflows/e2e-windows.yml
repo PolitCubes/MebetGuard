@@ -74,6 +74,7 @@ jobs:
         whole_game_held whole_game_held_ended whole_game_held_new
         tamper_freeze_guard tamper_kill_guard tamper_unload_guard tamper_jam_sweep
         inject_apc_queue inject_apc_queue_all inject_apc_special inject_apc_special_all
+        foreign_handles_java
     steps:
       - uses: actions/checkout@v7
         with:

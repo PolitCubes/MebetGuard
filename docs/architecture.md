@@ -28,7 +28,7 @@
 
 | Шаг | Где | Что |
 |---|---|---|
-| 0 | `src/windows/exe/main.cpp` (`started_by_first_stage`, `run_launcher_stage`) | exe запускается дважды, оба процесса начинают с раннего DACL (`protect_process_early`). Игра — только процесс, запущенный первой стадией: его родитель работает из того же exe и оставил в окружении свой id (`MEBET_GAME_STAGE`); любой другой запуск exe — первая стадия. Первая стадия запрещает себе библиотеки, не подписанные Microsoft (`only_system_libraries`, политика процесса Windows 10+), запускает игру своим дочерним процессом (та же строка) приостановленной, в job с `KILL_ON_JOB_CLOSE` (в нём только сама игра), оставляет себе хэндл `SYNCHRONIZE \| QUERY_LIMITED`, ждёт и отдаёт её код выхода; всё ниже — в процессе игры |
+| 0 | `src/windows/exe/main.cpp` (`started_by_first_stage`, `run_launcher_stage`) | exe запускается дважды, оба процесса начинают с раннего DACL (`protect_process_early`). Игра — только процесс, запущенный первой стадией: его родитель работает из того же exe и оставил в окружении свой id (`MEBET_GAME_STAGE`); любой другой запуск exe — первая стадия. Первая стадия запрещает себе библиотеки, не подписанные Microsoft (`only_system_libraries`, политика процесса Windows 10+), запускает игру своим дочерним процессом (та же строка) приостановленной, в job с `KILL_ON_JOB_CLOSE` (в нём только сама игра), оставляет себе на её процесс хэндл `SYNCHRONIZE \| QUERY_LIMITED`, на её первый поток — ничего (полный хэндл от `CreateProcess` закрыт до того, как игра пошла), ждёт и отдаёт её код выхода; всё ниже — в процессе игры |
 | 1 | `src/windows/exe/main.cpp`, `src/windows/shared/hardening.cpp` | порядок поиска DLL, отключение точек расширения, очистка окружения — до загрузки любой DLL; exe импортирует только `kernel32`, `user32` — отложенно |
 | 2 | `exe/main.cpp`, `shared/pe_hash.cpp` | агент проверяется по вшитому хэшу (не меняется от подписи) и грузится по полному пути через тот же открытый дескриптор |
 | 3 | `agent/entry.cpp` → `window/splash.cpp` | заставка в своём потоке |
@@ -63,7 +63,7 @@
 | `virtual_machine`, `dev_mode`, `kernel_state`, `driver_names`, `wine`, `debugger`, `time_check`, `extension_points` | `system/environment.cpp` |
 | `input_source`, `window_identity` | `window/game_window.cpp` |
 | `process_dacl` | `process/dacl.cpp` |
-| `foreign_handles` | `scan/handles.cpp` (раз в 5 с и один раз до `JLI_Launch`; без исключения для родителя и для exe стража — `exe/main.cpp`) |
+| `foreign_handles` | `scan/handles.cpp` (раз в 5 с и один раз до `JLI_Launch`; хэндлы на процесс игры и на её потоки; держатель судится по подписи своего exe; служба — тоже, если может менять игру, а только читающую не трогают; хосты кода — по имени файла и по имени внутри него — и программы Java игры не годятся; недопроверенная подпись — не больше `holder_recheck_max` повторов; без исключения для родителя и для exe стража — `exe/main.cpp`) |
 | `splash` | `window/splash.cpp` |
 | `linux_wsl`, `posix_preload` | `src/posix/agent/entry.cpp` |
 

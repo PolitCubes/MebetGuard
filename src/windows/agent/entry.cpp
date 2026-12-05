@@ -12,6 +12,7 @@
 //   7. JLI_Launch with our -agentpath; JVMTI takes over inside the JVM
 #include <atomic>
 #include <cstdio>
+#include <cwchar>
 #include <string>
 
 #include "boot_info.hpp"
@@ -267,7 +268,14 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot_arg) {
     guard::add_periodic("threads", sweep, &scan::thread_sweep, config::Module::foreign_threads);
     // Between the sweeps: a one-second look that starts the memory sweep at once on a new find.
     guard::add_periodic("memory-quick", 1000, &scan::quick_memory_look, config::Module::foreign_exec_memory);
-    guard::add_periodic("handles", sweep, &handles::sweep, config::Module::foreign_handles);
+    // Test builds: MEBET_TEST_HANDLE_SWEEP_MS=<ms> runs the handle sweep that often, so that a test of
+    // what several sweeps in a row do (a holder asked about again) fits into one hold of its probe.
+    unsigned handle_sweep = sweep;
+    if (config::kTestBuild) {
+        const unsigned long ms = std::wcstoul(win::env(L"MEBET_TEST_HANDLE_SWEEP_MS").c_str(), nullptr, 10);
+        if (ms >= 100 && ms < sweep) handle_sweep = static_cast<unsigned>(ms);
+    }
+    guard::add_periodic("handles", handle_sweep, &handles::sweep, config::Module::foreign_handles);
     guard::add_periodic("integrity", sweep, &integrity::sweep, config::Module::image_integrity);
     guard::add_periodic("exec-pages", sweep, &integrity::exec_pages_sweep, config::Module::image_exec_pages);
     guard::add_periodic("debugger", sweep, &env::check_debugger, config::Module::debugger);
