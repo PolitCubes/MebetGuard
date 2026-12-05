@@ -686,12 +686,16 @@ void sweep_threads(SweepMode mode) {
         const bool known = it != t.known.end() && it->second == created;
         ReleaseSRWLockShared(&t.lock);
         if (known) continue;
-        // Not seen yet (SKIP_THREAD_ATTACH, or before the agent): its DACL is still the default.
-        HANDLE h = OpenThread(THREAD_QUERY_INFORMATION | WRITE_DAC | READ_CONTROL, FALSE, tid);
+        // Not seen yet (SKIP_THREAD_ATTACH, or before the agent): its DACL is still the default. One thread
+        // is not like that — the game's first, created with the game's DACL (exe/main.cpp), which gives
+        // these rights to nobody, the game included. The start-up look runs on that very thread, and a
+        // thread needs no opening to ask about itself: its own pseudo-handle has every right.
+        const bool self = tid == GetCurrentThreadId();
+        HANDLE h = self ? nt::current_thread() : OpenThread(THREAD_QUERY_INFORMATION | WRITE_DAC | READ_CONTROL, FALSE, tid);
         if (!h) continue;
         const std::uintptr_t start = start_address(h);
         dacl::protect_thread(h);
-        CloseHandle(h);
+        if (!self) CloseHandle(h);
         AcquireSRWLockExclusive(&t.lock);
         t.known[tid] = created;
         ReleaseSRWLockExclusive(&t.lock);

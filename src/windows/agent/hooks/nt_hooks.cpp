@@ -475,24 +475,27 @@ Target g_targets[kHookCount] = {
 constexpr int kRequiredHooks = 6;  // the six of the ТЗ; the Ex variants only where ntdll has them
 constexpr unsigned kMandatoryMask = (1u << kRequiredHooks) - 1;  // always in the self-check mask
 
-// Other threads must not run inside the bytes being patched: Detours suspends them.
+// Other threads must not run inside the bytes being patched: Detours suspends them. The walk asks for no
+// more than every thread of the game gives its own process — the first thread carries the game's DACL
+// from its creation — and each other thread is opened by its id for what Detours needs (the walk's
+// handle is still held then: the id is that thread's).
 std::vector<HANDLE> other_threads() {
     std::vector<HANDLE> out;
     const auto& a = nt::api();
     if (!a.NtGetNextThread) return out;
     const DWORD self = GetCurrentThreadId();
-    const ACCESS_MASK access =
-        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
+    const ACCESS_MASK access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT;
     HANDLE prev = nullptr;
     for (int guard_count = 0; guard_count < 4096; ++guard_count) {
         HANDLE next = nullptr;
-        if (!nt::ok(a.NtGetNextThread(nt::current_process(), prev, access, 0, 0, &next)) || !next) break;
-        // NtGetNextThread does not close the previous handle; keep those Detours needs.
-        if (prev && GetThreadId(prev) == self) CloseHandle(prev);
-        if (GetThreadId(next) != self) out.push_back(next);
+        if (!nt::ok(a.NtGetNextThread(nt::current_process(), prev, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &next)) || !next) break;
+        if (prev) CloseHandle(prev);  // NtGetNextThread does not close the previous handle
         prev = next;
+        const DWORD tid = GetThreadId(next);
+        if (tid == self) continue;
+        if (HANDLE h = OpenThread(access, FALSE, tid)) out.push_back(h);
     }
-    if (prev && GetThreadId(prev) == self) CloseHandle(prev);
+    if (prev) CloseHandle(prev);
     return out;
 }
 

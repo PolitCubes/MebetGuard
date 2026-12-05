@@ -4,6 +4,10 @@
 // and writing memory, creating threads, duplicating handles, suspending, changing rights;
 // on threads — SET_CONTEXT (APC, thread hijack) and SUSPEND_RESUME. SYSTEM and an
 // administrator with SeDebugPrivilege pass by any DACL; handles opened before are not revoked.
+//
+// The game's process and its first thread carry these DACLs from their creation: the wrapper's first
+// stage creates the game with them (shared/hardening.hpp, game_security). Here they go onto every other
+// thread — the ones that are there at step 6, and each new one as it starts.
 #pragma once
 
 #include "nt.hpp"

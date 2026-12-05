@@ -851,7 +851,105 @@ def probe_image_exec_page_guarded(pid, proc):
     return _in_jvm_image(pid, proc, "image-exec-page-guarded", make_executable)
 
 
+# The game's DACLs as Windows spells them (SDDL), the tests' own user written USER. Process: the user may
+# ask about it, wait for it and end it (0x101401 = QUERY_LIMITED | QUERY | SYNCHRONIZE | TERMINATE). Thread:
+# ask and wait (0x100800). The owner keeps READ_CONTROL (RC to OW) and nothing more; nothing is inherited (P).
+GAME_PROCESS_DACL = "D:P(A;;0x101401;;;USER)(A;;RC;;;OW)"
+GAME_THREAD_DACL = "D:P(A;;0x100800;;;USER)(A;;RC;;;OW)"
+# The first stage of a test build, asked to (MEBET_TEST_BORN_HOLD): the game it has created and not yet let
+# run — its process and first thread — and the stage itself with the thread it runs on.
+BORN_LINE = r"\[Mebet\] game born: pid (\d+) thread (\d+), first stage: pid (\d+) thread (\d+)"
+BORN_CLOSED = ("PROBE game born closed: process %s, first thread %s, first stage %s, its thread %s"
+               % (GAME_PROCESS_DACL, GAME_THREAD_DACL, GAME_PROCESS_DACL, GAME_THREAD_DACL))
+_OWN_USER = None
+
+
+def _sddl():
+    """advapi32's two conversions between a security descriptor and its text, and kernel32 to free with."""
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+    k32.LocalFree.restype = ctypes.c_void_p
+    to_text = adv.ConvertSecurityDescriptorToStringSecurityDescriptorW
+    to_text.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
+    from_text = adv.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    from_text.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
+    return ctypes, k32, adv, to_text, from_text
+
+
+def _own_user():
+    """The user the tests run as, the way SDDL spells it in a DACL: its SID — or the two letters SDDL has
+    for a few accounts (LA for the built-in Administrator, which a CI machine may well run as). Found by
+    asking Windows to spell a DACL with that SID in it. The game's user is that same account at either
+    level (winpriv: "user" is a standard-user version of the same token)."""
+    global _OWN_USER
+    if _OWN_USER is None:
+        out = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True).stdout
+        m = re.search(r"S-1-[\d-]+", out.decode("ascii", "replace"))
+        _OWN_USER = m.group(0) if m else "no SID"
+        ctypes, k32, adv, to_text, from_text = _sddl()
+        sd, spelled = ctypes.c_void_p(), ctypes.c_void_p()
+        if m and from_text("D:(A;;GA;;;%s)" % _OWN_USER, 1, ctypes.byref(sd), None):
+            if to_text(sd, 1, 4, ctypes.byref(spelled), None):
+                again = re.search(r";;;([^;)]+)\)", ctypes.wstring_at(spelled.value))
+                _OWN_USER = again.group(1) if again else _OWN_USER
+            k32.LocalFree(spelled)
+            k32.LocalFree(sd)
+    return _OWN_USER
+
+
+def _dacl_text(of, ident):
+    """The DACL of a process ("process", pid) or of a thread ("thread", tid), as SDDL, the tests' own user
+    written USER. The object is opened for READ_CONTROL alone — the one right the game's DACL leaves its
+    owner — and nothing is done to it."""
+    ctypes, k32, adv, to_text, _ = _sddl()
+    opener = k32.OpenProcess if of == "process" else k32.OpenThread
+    opener.restype = ctypes.c_void_p
+    opener.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    adv.GetSecurityInfo.restype = ctypes.c_uint32
+    adv.GetSecurityInfo.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32] + [ctypes.c_void_p] * 5
+    h = opener(0x00020000, 0, ident)  # READ_CONTROL
+    if not h:
+        return "unread (open error %d)" % ctypes.get_last_error()
+    sd, spelled = ctypes.c_void_p(), ctypes.c_void_p()
+    try:
+        err = adv.GetSecurityInfo(h, 6, 4, None, None, None, None, ctypes.byref(sd))  # a kernel object's DACL
+        if err:
+            return "unread (GetSecurityInfo error %d)" % err
+        if not to_text(sd, 1, 4, ctypes.byref(spelled), None):
+            return "unread (SDDL error %d)" % ctypes.get_last_error()
+        return ctypes.wstring_at(spelled.value).replace(";;;%s)" % _own_user(), ";;;USER)")
+    finally:
+        k32.LocalFree(spelled)
+        k32.LocalFree(sd)
+        k32.CloseHandle(h)
+
+
+def probe_born(pid, proc, tid=0, stage=None):
+    """What a program of the player's own user finds the game open to: the DACL of its process and — when
+    the first stage has named them — of its first thread, of the stage and of the stage's thread. "closed"
+    when every one of them is exactly the game's DACL, "open" on anything else.
+
+    Through the guard this is asked while the first stage holds the game suspended (launch): the game has
+    not run one instruction, so what is read is what its process and thread were created with; the stage
+    is read as it stands while it holds the game. Plain Java never changes its own DACL: read at any time,
+    it is the one the process was created with."""
+    read = [("process", _dacl_text("process", pid))]
+    if tid:
+        read.append(("first thread", _dacl_text("thread", tid)))
+    if stage:
+        read += [("first stage", _dacl_text("process", stage[0])), ("its thread", _dacl_text("thread", stage[1]))]
+    text = ", ".join("%s %s" % r for r in read)
+    if "unread" in text:
+        return "PROBE game born unread: " + text
+    closed = all(dacl == (GAME_THREAD_DACL if "thread" in what else GAME_PROCESS_DACL) for what, dacl in read)
+    return "PROBE game born %s: %s" % ("closed" if closed else "open", text)
+
+
 PROBES = {"open_process": probe_open_process, "hold_process": probe_hold_process, "remote_code": probe_remote_code,
+          "born": probe_born,
           "hold_all_but_spinner": probe_hold_all_but_spinner, "remote_code_moving": probe_remote_code_moving,
           "hold_handle": probe_hold_handle, "image_patch": probe_image_patch, "image_exec_page": probe_image_exec_page,
           "image_exec_page_guarded": probe_image_exec_page_guarded, "parent_read": probe_parent_read,
@@ -1089,18 +1187,30 @@ def launch(ctx, mode, jvm_args=(), extra_env=None, action=None, iters=8, timeout
         if stop.exists():
             stop.unlink()
         pre.append("-Dmebet.stop=" + str(stop))
+    born = None
+    if probe == "born" and mode == "guarded":
+        # The first stage names the game it has created and keeps it suspended until this file is there
+        # (MEBET_TEST_BORN_HOLD of a test build): the probe runs before the game has run an instruction.
+        born = ctx.work / "born_hold.flag"
+        if born.exists():
+            born.unlink()
+        env["MEBET_TEST_BORN_HOLD"] = str(born)
     head = ctx.guard if mode == "guarded" else ctx.java
     cmd = [head] + pre + list(jvm_args) + ["-cp", ctx.classes, "MebetTarget"]
     limit = timeout or (10 + iters)
     start = time.monotonic()
     proc = winpriv.UserProc(cmd, env, str(ctx.work)) if game == "user" else Proc(cmd, env, str(ctx.work))
     if probe:
-        pid = 0
+        pid = tid = 0
+        stage = None
+        up = BORN_LINE if born else r"TARGET up pid=(\d+)"
         while not pid and time.monotonic() - start < limit:
             for line in list(proc.lines):
-                m = re.search(r"TARGET up pid=(\d+)", line)
+                m = re.search(up, line)
                 if m:
                     pid = int(m.group(1))
+                    if born:
+                        tid, stage = int(m.group(2)), (int(m.group(3)), int(m.group(4)))
                     break
             else:
                 if proc.wait(0.05):
@@ -1109,6 +1219,8 @@ def launch(ctx, mode, jvm_args=(), extra_env=None, action=None, iters=8, timeout
             inject = probe.startswith("inject:")
             if inject:  # the injection probes need the fixtures' paths, and start a process of their own
                 fn = lambda: probe_inject(probe.split(":", 1)[1], other)(pid, proc, ctx)  # noqa: E731
+            elif born:  # the stage's line names the game's first thread, and the stage with its own
+                fn = lambda: probe_born(pid, proc, tid, stage)  # noqa: E731
             else:
                 fn = lambda: PROBES[probe](pid, proc)  # noqa: E731
             # An injector as "user" gets that token as its own (probe_inject); impersonating on top of
@@ -1117,6 +1229,8 @@ def launch(ctx, mode, jvm_args=(), extra_env=None, action=None, iters=8, timeout
             proc.lines.append((winpriv.as_other(other, fn) if wrap else fn()) + "\n")
     if stop is not None:
         stop.write_text("probe done\n", encoding="utf-8")
+    if born is not None:
+        born.write_text("read\n", encoding="utf-8")  # the first stage lets the game run
     timed_out = not proc.wait(max(0.0, limit - (time.monotonic() - start)))
     if timed_out:
         proc.kill()
@@ -1950,6 +2064,17 @@ SCENARIOS = [
         marker="PROBE open-process-read granted", probe="open_process_read",
         proof=[r"PROBE open-process-read denied"], privs="game_other", expect=_dacl_expect,
         build=lambda ctx, native, jar: dict(action="none", iters=16)),
+    # The game's first moments. A DACL takes back no handle, so a game that puts its DACL on itself is
+    # open until it has done so, and what a waiting program opened by then it keeps. The first stage
+    # creates the game with its DACLs: read while the stage still holds the game suspended, the game's
+    # process and first thread carry exactly them — and so do the stage and the thread it runs on, which
+    # hold every right on the game at that moment. No attempt on the game is made: the scenarios above
+    # show what these DACLs keep out.
+    _sc(id="process_dacl_born", kind="attack", module="process_dacl", os=WIN, guard="neutralize",
+        title="Игра в момент создания: процесс и первый поток открыты программам пользователя",
+        marker="PROBE game born open", probe="born",
+        proof=[re.escape(BORN_CLOSED)],
+        build=lambda ctx, native, jar: dict(action="none", iters=8)),
 
     # ---- attacks: on the guard itself ------------------------------------------------------------
     _sc(id="tamper_freeze_guard", kind="attack", module="guard_watchdog", os=WIN, needs_native=True, ingame=True,

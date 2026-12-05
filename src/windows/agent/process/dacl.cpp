@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "config.hpp"
+#include "hardening.hpp"
 
 namespace mebet::dacl {
 
@@ -69,9 +70,9 @@ bool prepare() {
     if (g_ready) return true;
     const std::vector<unsigned char> user = token_user_sid();
     if (user.empty()) return false;
-    // OBS opens the game with QUERY_INFORMATION | SYNCHRONIZE; Task Manager needs TERMINATE (ТЗ §7).
-    g_process_sd = build(user, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE);
-    g_thread_sd = build(user, THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE);
+    // The rights the wrapper created the game with (hardening.hpp): one definition for both.
+    g_process_sd = build(user, win::kGameProcessRights);
+    g_thread_sd = build(user, win::kGameThreadRights);
     g_ready = !g_process_sd.empty() && !g_thread_sd.empty();
     return g_ready;
 }
@@ -94,13 +95,20 @@ void protect_existing_threads() {
     if (!config::enabled(config::Module::process_dacl) || !g_ready) return;
     const auto& a = nt::api();
     if (!a.NtGetNextThread) return;
+    // The walk asks only what every thread of the game grants, whichever DACL it carries, and each thread
+    // is then opened by id for the right to change its DACL. A thread that has the game's DACL already —
+    // the first one, created with it (exe/main.cpp) — refuses that, to the game itself as well, and is
+    // left as it is; the walk does not depend on what Windows does with a thread it may not open.
     HANDLE prev = nullptr;
     for (int i = 0; i < 4096; ++i) {
         HANDLE next = nullptr;
-        if (!nt::ok(a.NtGetNextThread(nt::current_process(), prev, WRITE_DAC | READ_CONTROL, 0, 0, &next)) || !next) break;
+        if (!nt::ok(a.NtGetNextThread(nt::current_process(), prev, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &next)) || !next) break;
         if (prev) CloseHandle(prev);
-        apply(next, g_thread_sd);
         prev = next;
+        if (HANDLE h = OpenThread(WRITE_DAC | READ_CONTROL, FALSE, GetThreadId(next))) {
+            apply(h, g_thread_sd);
+            CloseHandle(h);
+        }
     }
     if (prev) CloseHandle(prev);
 }
