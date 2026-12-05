@@ -16,6 +16,7 @@
 #include "hooks/load_gate.hpp"
 #include "mebet_trust_data.hpp"
 #include "strings.hpp"
+#include "trust/pe_file.hpp"
 
 namespace mebet::trust {
 
@@ -28,6 +29,7 @@ struct State {
     std::vector<std::wstring> display_dirs;  // WHQL rule (ТЗ §6 «Правила сверки подписей»)
     FileIdentity self_id{}, exe_id{};
     bool self_known = false, exe_known = false;
+    std::wstring system_device;  // the volume Windows runs from, by its device: decisions are kept for it alone
     bool catalog_broken = false;
 };
 
@@ -36,32 +38,106 @@ State& state() {
     return *s;
 }
 
+// --- Whose file it is (which decisions are kept) --------------------------------------------
+
+bool admin_sid(PSID sid) {
+    if (!sid || !IsValidSid(sid)) return false;
+    if (IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) return true;
+    // NT SERVICE\TrustedInstaller, the owner of Windows' own files.
+    static const DWORD kInstaller[] = {80, 956008885u, 3418522649u, 1831038044u, 1853292631u, 2271478464u};
+    const SID_IDENTIFIER_AUTHORITY nt_authority = SECURITY_NT_AUTHORITY;
+    if (std::memcmp(GetSidIdentifierAuthority(sid), &nt_authority, sizeof(nt_authority)) != 0 ||
+        *GetSidSubAuthorityCount(sid) != 6)
+        return false;
+    for (DWORD i = 0; i < 6; ++i)
+        if (*GetSidSubAuthority(sid, i) != kInstaller[i]) return false;
+    return true;
+}
+
+// Owner and access list of an open file, into `buf`. The loader's handle is not opened to read them:
+// then through a handle of that very file reopened for it.
+bool security_of(HANDLE file, std::vector<unsigned char>& buf) {
+    const SECURITY_INFORMATION what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    auto read = [&](HANDLE h) {
+        DWORD need = 0;
+        buf.resize(2048);
+        if (GetKernelObjectSecurity(h, what, buf.data(), static_cast<DWORD>(buf.size()), &need)) return true;
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || need > (1u << 20)) return false;
+        buf.resize(need);
+        return GetKernelObjectSecurity(h, what, buf.data(), need, &need) != 0;
+    };
+    if (read(file)) return true;
+    const HANDLE again = ReOpenFile(file, READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+    if (again == INVALID_HANDLE_VALUE) return false;
+    const bool ok = read(again);
+    CloseHandle(again);
+    return ok;
+}
+
+// Its owner and everyone its access list lets write the file behind this handle — its data, its access
+// list or its owner — is the system, the Administrators group or TrustedInstaller. Whatever cannot be
+// read or is not understood (no access list, an entry of another kind) counts as "someone else can".
+bool only_admins_write(HANDLE file) {
+    std::vector<unsigned char> buf;
+    if (!security_of(file, buf)) return false;
+    PSECURITY_DESCRIPTOR sd = buf.data();
+    PSID owner = nullptr;
+    BOOL defaulted = FALSE, present = FALSE;
+    PACL dacl = nullptr;
+    if (!GetSecurityDescriptorOwner(sd, &owner, &defaulted) || !admin_sid(owner)) return false;
+    if (!GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) || !present || !dacl) return false;
+    ACL_SIZE_INFORMATION info{};
+    if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation)) return false;
+    constexpr DWORD kChange = FILE_WRITE_DATA | FILE_APPEND_DATA | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    for (DWORD i = 0; i < info.AceCount; ++i) {
+        void* ace = nullptr;
+        if (!GetAce(dacl, i, &ace)) return false;
+        const auto* head = static_cast<const ACE_HEADER*>(ace);
+        if (head->AceFlags & INHERIT_ONLY_ACE) continue;        // for what is created under it, not for it
+        if (head->AceType == ACCESS_DENIED_ACE_TYPE) continue;  // takes access away
+        if (head->AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
+        auto* allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+        if ((allowed->Mask & kChange) && !admin_sid(&allowed->SidStart)) return false;
+    }
+    return true;
+}
+
+// Nobody but an administrator can change the content of this file: a decision about it may be kept,
+// and a kept one used for it (engine.hpp).
+bool content_stays(const State& st, HANDLE file) {
+    return !st.system_device.empty() && volume_device(file) == st.system_device && only_admins_write(file);
+}
+
 // --- Collected list: native libraries by SHA-256 (ТЗ §6) ---------------------------------
 
 bool hash_size_listed(std::uint64_t size) {
-    const auto* begin = config::kNativeHashes;
-    const auto* end = config::kNativeHashes + config::kNativeHashCount;
+    const config::TrustDef& t = config::trust();
+    const auto* begin = t.hashes;
+    const auto* end = t.hashes + t.hash_count;
     const auto* it = std::lower_bound(begin, end, size, [](const config::HashDef& h, std::uint64_t s) { return h.size < s; });
     return it != end && it->size == size;
 }
 
 const char* hash_listed(std::uint64_t size, const Sha256Digest& d) {
-    for (unsigned i = 0; i < config::kNativeHashCount; ++i) {
-        const auto& h = config::kNativeHashes[i];
+    const config::TrustDef& t = config::trust();
+    for (unsigned i = 0; i < t.hash_count; ++i) {
+        const auto& h = t.hashes[i];
         if (h.size == size && std::memcmp(h.sha256, d.bytes, 32) == 0) return h.label;
     }
     return nullptr;
 }
 
 bool denylist_has_file_hashes() {
-    for (unsigned i = 0; i < config::kDenylistCount; ++i)
-        if (config::kDenylist[i].kind == config::DenyKind::file_sha256) return true;
+    const config::TrustDef& t = config::trust();
+    for (unsigned i = 0; i < t.deny_count; ++i)
+        if (t.denylist[i].kind == config::DenyKind::file_sha256) return true;
     return false;
 }
 
 const char* denied_file_hash(const Sha256Digest& d) {
-    for (unsigned i = 0; i < config::kDenylistCount; ++i) {
-        const auto& e = config::kDenylist[i];
+    const config::TrustDef& t = config::trust();
+    for (unsigned i = 0; i < t.deny_count; ++i) {
+        const auto& e = t.denylist[i];
         if (e.kind == config::DenyKind::file_sha256 && std::memcmp(e.sha256, d.bytes, 32) == 0) return e.id;
     }
     return nullptr;
@@ -70,8 +146,9 @@ const char* denied_file_hash(const Sha256Digest& d) {
 const char* denied_signer(const Signer& s, const std::wstring& file_name) {
     const std::string cn = normalize_name(s.cn), o = normalize_name(s.o), issuer = normalize_name(s.issuer_cn);
     const std::string file = to_utf8(lower_ascii(file_name));
-    for (unsigned i = 0; i < config::kDenylistCount; ++i) {
-        const auto& e = config::kDenylist[i];
+    const config::TrustDef& t = config::trust();
+    for (unsigned i = 0; i < t.deny_count; ++i) {
+        const auto& e = t.denylist[i];
         switch (e.kind) {
             case config::DenyKind::leaf_sha256:
                 if (std::memcmp(e.sha256, s.leaf_sha256.bytes, 32) == 0) return e.id;
@@ -141,17 +218,19 @@ int publisher_of(const Signer& s, const std::wstring& path, bool* new_cert) {
     *new_cert = false;
     if (s.pinned_mask == 0) return -1;
     const std::string cn = normalize_name(s.cn), o = normalize_name(s.o), issuer = normalize_name(s.issuer_cn);
-    for (const auto& d : config::kSigners) {
-        const auto& p = config::kPublishers[d.publisher];
+    const config::TrustDef& t = config::trust();
+    for (unsigned k = 0; k < t.signer_count; ++k) {
+        const auto& d = t.signers[k];
+        const auto& p = t.publishers[d.publisher];
         if ((p.root_mask & s.pinned_mask) == 0 || cn != d.cn || o != d.o) continue;
         if (d.issuer_cn && issuer != d.issuer_cn) continue;
         if (p.min_product_version && compare_versions(product_version(path), p.min_product_version) < 0) continue;
         bool seen = false;
         bool any_observation = false;
-        for (unsigned i = 0; i < config::kObservationCount; ++i) {
-            if (config::kObservations[i].publisher != d.publisher) continue;
+        for (unsigned i = 0; i < t.observation_count; ++i) {
+            if (t.observations[i].publisher != d.publisher) continue;
             any_observation = true;
-            const char* pre = config::kObservations[i].serial_prefix;
+            const char* pre = t.observations[i].serial_prefix;
             if (s.serial.compare(0, std::strlen(pre), pre) == 0) seen = true;
         }
         *new_cert = any_observation && !seen;
@@ -184,9 +263,9 @@ bool apply_signers(const Signatures& sigs, const std::wstring& path, Verdict& v)
         if (p >= 0) {
             v.allowed = true;
             v.publisher = p;
-            v.trust = std::strcmp(config::kPublishers[p].group, "java") == 0 ? Trust::java : Trust::publisher;
+            v.trust = std::strcmp(config::trust().publishers[p].group, "java") == 0 ? Trust::java : Trust::publisher;
             v.rule = "publisher";
-            v.matched = config::kPublishers[p].id;
+            v.matched = config::trust().publishers[p].id;
             v.new_certificate = fresh;
             return true;
         }
@@ -285,6 +364,10 @@ void init_engine(const std::wstring& java_home) {
     const DWORD self_err = GetLastError();
     s.exe_known = identity_of_path(win::module_path(nullptr), s.exe_id);
     const DWORD exe_err = GetLastError();
+    if (const HANDLE ntdll = open_read(win::image_system_dir() + L"\\ntdll.dll"); ntdll != INVALID_HANDLE_VALUE) {
+        s.system_device = volume_device(ntdll);
+        CloseHandle(ntdll);
+    }
     // Test builds: say when our own files cannot be identified — they would be refused next.
     if (config::kTestBuild && (!s.self_known || !s.exe_known)) {
         std::fprintf(stderr, "[Mebet] own identity: agent=%s (error %lu) exe=%s (error %lu) %s\n",
@@ -405,16 +488,16 @@ Decision decide(HANDLE file, const std::wstring& path_hint) {
     if (f.identity_known) {
         AcquireSRWLockShared(&st.lock);
         auto it = st.cache.find(f.identity);
-        // A cached verdict is reused only when the sampled fingerprint still matches: an unload and an
-        // in-place overwrite with cheat code of the same size (its mtime restorable with SetFileTime)
-        // keeps the id, but not this fingerprint, so it is verified again rather than let in. A 0
-        // fingerprint (nothing read) never matches — an unreadable file is re-judged, not waved through.
-        if (it != st.cache.end() && f.content_edge != 0 && it->second.facts.content_edge == f.content_edge) {
-            Decision cached = it->second;
-            ReleaseSRWLockShared(&st.lock);
-            return cached;
-        }
+        // Only files nobody but an administrator can change are kept here (see the end of this
+        // function), and a kept verdict is used only for such a file: one made anew under the same id,
+        // size and time is its maker's. The sampled fingerprint stays as a second look: a kept verdict
+        // is reused only while it still matches. A 0 fingerprint (nothing read) never matches — an
+        // unreadable file is re-judged, not waved through.
+        const bool kept = it != st.cache.end() && f.content_edge != 0 && it->second.facts.content_edge == f.content_edge;
+        Decision cached;
+        if (kept) cached = it->second;
         ReleaseSRWLockShared(&st.lock);
+        if (kept && content_stays(st, file)) return cached;
         if (st.self_known && f.identity == st.self_id) {
             d.verdict.allowed = true;
             d.verdict.trust = Trust::self;
@@ -497,32 +580,44 @@ Decision decide(HANDLE file, const std::wstring& path_hint) {
         const double seen_ms = static_cast<double>(watchdog::witnessed_100ns() - witnessed0) / 10000.0 + 1500.0;
         if (seen_ms < judged_ms) judged_ms = seen_ms;
     }
-    if (judged_ms > static_cast<double>(config::opt::verify_timeout_ms)) {
+    if (judged_ms > static_cast<double>(config::opt().verify_timeout_ms)) {
         v.allowed = false;
         v.reason = config::Reason::verify_timeout;
         v.rule = "timeout";
     }
 
-    if (f.identity_known && v.reason != config::Reason::verify_timeout) {
+    // What the library is, for the gate's last word on an allowed file (hooks/load_gate.cpp admit).
+    if (v.allowed) {
+        const pe::Bytes bytes(file);
+        f.jvm_agent = pe::exports_jvm_agent(bytes, pe::read_layout(bytes));
+    }
+
+    // Kept only for a file whose content cannot change under the verdict (engine.hpp).
+    if (f.identity_known && v.reason != config::Reason::verify_timeout && content_stays(st, file)) {
         AcquireSRWLockExclusive(&st.lock);
-        st.cache.emplace(f.identity, d);
+        st.cache.insert_or_assign(f.identity, d);
         ReleaseSRWLockExclusive(&st.lock);
     }
     return d;
 }
 
-Decision decide_path(const std::wstring& path) {
+Decision decide_path(const std::wstring& path, HANDLE* judged) {
     watchdog::SlowWork slow;  // the open itself can wait on a slow disk
-    HANDLE f = open_read(path);
-    if (f == INVALID_HANDLE_VALUE) {
+    *judged = open_read(path);
+    if (*judged == INVALID_HANDLE_VALUE) {
         Decision d;
         d.facts.path = path;
         d.verdict.allowed = false;
         d.verdict.rule = "unreadable";
         return d;
     }
-    Decision d = decide(f, path);
-    CloseHandle(f);
+    return decide(*judged, path);
+}
+
+Decision decide_path(const std::wstring& path) {
+    HANDLE f = INVALID_HANDLE_VALUE;
+    Decision d = decide_path(path, &f);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
     return d;
 }
 

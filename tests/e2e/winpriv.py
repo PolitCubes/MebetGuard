@@ -15,6 +15,7 @@ admin / user. Imported on Windows only.
 import ctypes
 import subprocess
 import threading
+import time
 from ctypes import wintypes as wt
 
 _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -270,10 +271,16 @@ class UserProc:
         envbuf = (ctypes.c_wchar * len(block))(*block)
         cmdbuf = ctypes.create_unicode_buffer(subprocess.list2cmdline([str(c) for c in cmd]))
         pi = PROCESS_INFORMATION()
-        ok = _CreateProcessAsUserW(user_token(), None, cmdbuf, None, None, True,
-                                   CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, envbuf,
-                                   str(cwd) if cwd else None, ctypes.byref(si), ctypes.byref(pi))
-        err = ctypes.get_last_error()
+        # A just-built exe is caught by the on-write scan and the start fails with WinError 225
+        # ("the file contains a virus") before the process exists; a moment later it is over.
+        for attempt in range(6):
+            ok = _CreateProcessAsUserW(user_token(), None, cmdbuf, None, None, True,
+                                       CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, envbuf,
+                                       str(cwd) if cwd else None, ctypes.byref(si), ctypes.byref(pi))
+            err = ctypes.get_last_error()
+            if ok or err != 225 or attempt == 5:
+                break
+            time.sleep(1.5)
         _CloseHandle(w)
         _CloseHandle(nul)
         if not ok:

@@ -1,0 +1,7 @@
+{
+  "$comment": "Режим «лаунчер»: опции JVM, разрешённые в строке запуска самого лаунчера, — вдобавок к общим (config/common/jvm_options.json). Строку собирает перезапуск-обёртка лаунчера (ClientLauncherWrapper): -Djdk.attach.allowAttachSelf, -XX:+DisableAttachMechanism, -Dlauncher.wrappedLaunch=true, -Xmx<launcher.memoryLimit>M, launcher.customJvmOptions из LaunchServer.json, classpath и главный класс. Каждая опция из customJvmOptions должна быть здесь или в общем списке, иначе лаунчер под стражем закроется с 208. Виды записи — в общем файле.",
+  "options": [
+    { "arg": "-Dlauncher.wrappedLaunch=true", "why": "перезапуск лаунчера через обёртку (ClientLauncherWrapper): ставит её сам лаунчер" }
+  ],
+  "test": []
+}

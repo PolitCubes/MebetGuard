@@ -14,6 +14,7 @@
 #include "json_writer.hpp"
 #include "mebet_trust_data.hpp"
 #include "report/cards.hpp"
+#include "scan/image_integrity.hpp"
 #include "strings.hpp"
 
 namespace mebet::gate {
@@ -90,7 +91,7 @@ void report_inventory(const trust::Decision& d) {
     const trust::Verdict& v = d.verdict;
     if (v.trust != trust::Trust::publisher && v.trust != trust::Trust::whql) return;
     const std::string file = to_utf8(lower_ascii(win::file_name_of(d.facts.path)));
-    const std::string publisher = v.publisher >= 0 ? config::kPublishers[v.publisher].id : "whql";
+    const std::string publisher = v.publisher >= 0 ? config::trust().publishers[v.publisher].id : "whql";
     trust::Decision copy = d;
     guard::defer([copy, file, publisher]() {
         report::Event ev;
@@ -120,6 +121,8 @@ void report_inventory(const trust::Decision& d) {
 
 // ТЗ §10: the JVM's own debugging and instrumentation agents are signed by BellSoft like
 // the rest of our Java, so the publisher rule would let them in; they never belong in the game.
+// By name here; by what the library exports — the same five in every JDK measured, and under any
+// name — in the trust engine's facts (FileFacts::jvm_agent).
 bool java_agent_module(const std::wstring& path) {
     static const wchar_t* const kNames[] = {L"instrument.dll", L"jdwp.dll", L"attach.dll", L"dt_socket.dll",
                                             L"dt_shmem.dll"};
@@ -129,30 +132,29 @@ bool java_agent_module(const std::wstring& path) {
     return false;
 }
 
-void deny_java_agent(const trust::Decision& d) {
-    report::Event ev;
-    ev.type = "close.jvm_agent_module";
-    ev.level = report::Level::error;
-    ev.title = "Closed: JVM agent library " + to_utf8(win::file_name_of(d.facts.path));
-    JsonWriter w;
-    w.begin_object();
-    w.key("file").raw(cards::file_card_json(d));
-    w.end_object();
-    ev.extra_json = w.take();
-    ev.fingerprint = {"close.jvm_agent_module", to_utf8(lower_ascii(win::file_name_of(d.facts.path)))};
-    guard::signal(config::Module::jvm_agents, config::Reason::jvm_agent_module, win::file_name_of(d.facts.path),
-                  std::move(ev));
+void deny_java_agent(const trust::Decision& d, config::Module m, const char* told_by) {
+    const std::wstring name = win::file_name_of(d.facts.path);
+    const std::string by = told_by;
+    // Inside the load hook, on the loading thread: the file's card is built here only when the game
+    // closes for the library; where it is only reported, the worker builds it (guard::signal).
+    guard::signal(m, config::Reason::jvm_agent_module, name, [d, name, by]() {
+        report::Event ev;
+        ev.type = "close.jvm_agent_module";
+        ev.level = report::Level::error;
+        ev.title = "Closed: JVM agent library " + to_utf8(name);
+        JsonWriter w;
+        w.begin_object();
+        w.key("file").raw(cards::file_card_json(d));
+        w.field("told_by", by);
+        w.end_object();
+        ev.extra_json = w.take();
+        ev.fingerprint = {"close.jvm_agent_module", to_utf8(lower_ascii(name))};
+        return ev;
+    });
 }
 
 bool decide_and_apply(const trust::Decision& d, const char* phase) {
-    if (d.verdict.allowed && java_agent_module(d.facts.path) && config::enabled(config::Module::jvm_agents)) {
-        deny_java_agent(d);
-        return !config::closes(config::Module::jvm_agents);
-    }
-    if (d.verdict.allowed) {
-        report_inventory(d);
-        return true;
-    }
+    if (d.verdict.allowed) return admit(d);
     deny_module(d, d.verdict.reason, phase);
     return !config::closes(config::Module::module_trust);
 }
@@ -164,30 +166,73 @@ VOID NTAPI on_loader_event(ULONG reason, const nt::LdrDllNotificationData* data,
     // frozen worker never carries out. The loader always calls this on a thread with its TLS in place.
     watchdog::check_from_hook();
     const auto base = reinterpret_cast<std::uintptr_t>(data->DllBase);
-    if (reason == nt::kLdrDllNotificationUnloaded) {
-        modules::remove_unloading(base);
-        return;
-    }
+    // Unloaded: nothing to do. The image is still mapped — the loader unmaps it next — and its record
+    // goes with the view, in the unmap hook (module_table.hpp).
     if (reason != nt::kLdrDllNotificationLoaded) return;
     if (modules::find(base)) return;  // mapped through our hook: already decided
     // Mapped past the hooks (a direct system call, a view another process mapped): decide now. The DLL
-    // entry point has not run yet; the close is requested before it can matter much.
+    // entry point has not run yet; the close is requested before it can matter much. No hook saw the
+    // section made, so the file's verdict alone says nothing about what the image holds: its code is
+    // compared with the file (scan/image_integrity.hpp).
     std::wstring path = win::mapped_file_name(data->DllBase);
     if (path.empty() && data->FullDllName && data->FullDllName->Buffer)
         path.assign(data->FullDllName->Buffer, data->FullDllName->Length / sizeof(wchar_t));
     timing::Scope scope(config::Module::module_trust);
-    const trust::Decision d = trust::decide_path(path);
-    if (d.verdict.allowed) {
-        // The size the kernel has mapped, not the one in the loader's data.
-        if (const std::size_t extent = win::image_extent(base))
-            modules::add(base, extent, d.verdict.trust, d.facts.path, d.facts.identity_known ? &d.facts.identity : nullptr);
-        report_inventory(d);
-    } else {
+    const std::size_t extent = win::image_extent(base);  // what the kernel has mapped, not the loader's data
+    const integrity::Judged j = integrity::judge_view(base, extent, path);
+    const trust::Decision& d = j.d;
+    if (!d.verdict.allowed) {
         deny_module(d, d.verdict.reason, "loader_notification");
+    } else if (admit(d) && extent &&
+               (j.clean() || !integrity::refuse_foreign(base, d, j.origin, j.where, "loader_notification"))) {
+        modules::add(base, extent, d.verdict.trust, d.facts.path, d.facts.identity_known ? &d.facts.identity : nullptr);
+        report_past_hooks(d, base, "loader_notification");
     }
 }
 
 }  // namespace
+
+bool admit(const trust::Decision& d) {
+    // An agent library by its name answers to jvm_agents, as it always has; one told only by what it
+    // exports — under another name — to jvm_agent_exports, a report in release until the field shows
+    // no honest library exports such an entry point.
+    const bool named = java_agent_module(d.facts.path);
+    const config::Module m = named ? config::Module::jvm_agents : config::Module::jvm_agent_exports;
+    if ((named || d.facts.jvm_agent) && config::enabled(m)) {
+        deny_java_agent(d, m, named ? "name" : "exports");
+        return !config::closes(m);
+    }
+    report_inventory(d);
+    return true;
+}
+
+void report_past_hooks(const trust::Decision& d, std::uintptr_t base, const char* entrance) {
+    const std::string file = to_utf8(lower_ascii(win::file_name_of(d.facts.path)));
+    const std::string by = entrance;
+    trust::Decision copy = d;
+    guard::defer([copy, file, by, base]() {
+        if (config::kTestBuild) {  // test builds: which image, so an e2e run can tell it was reported
+            std::fprintf(stderr, "[Mebet] image past the hooks, reported: %s (%s)\n", to_utf8(copy.facts.path).c_str(),
+                         by.c_str());
+            std::fflush(stderr);
+        }
+        report::Event ev;
+        ev.type = "report.image_past_hooks";
+        ev.level = report::Level::warning;
+        ev.title = "Signal: allowed image mapped past the hooks " + cards::file_label(copy);
+        ev.tags.emplace_back("module", config::module(config::Module::hidden_images).id);
+        ev.fingerprint = {"report.image_past_hooks", file};
+        ev.dedupe_key = "image_past_hooks:" + file;
+        JsonWriter w;
+        w.begin_object();
+        w.key("file").raw(cards::file_card_json(copy));
+        w.field("base", cards::address_hex(base));
+        w.field("entrance", by);
+        w.end_object();
+        ev.extra_json = w.take();
+        report::Reporter::instance().submit(std::move(ev));
+    });
+}
 
 OwnReadScope::OwnReadScope() { ++t_own_read; }
 OwnReadScope::~OwnReadScope() { --t_own_read; }
@@ -269,38 +314,47 @@ bool on_image_view(HANDLE section, void* base, SIZE_T size) {
     // on a cold disk, and the sweep must not take the view for an image mapped around the loader
     // meanwhile: it is marked as being judged. Not recorded: a record would exempt it from every
     // later sweep, and a judging thread that never finishes would leave it so for good.
+    //
+    // This hook did not see the section made — nothing ties what it holds to the file but the mapping's
+    // name. So the view is admitted on the file's verdict and on its code being that file's code
+    // (scan/image_integrity.hpp): nothing has run in it yet, and nobody has written to it.
     const std::wstring path = win::mapped_file_name(base);
     modules::add_pending(b);
-    trust::Decision d;
+    integrity::Judged j;
     {
         timing::Scope scope(config::Module::module_trust);
-        d = trust::decide_path(path);
+        j = integrity::judge_view(b, size, path);
     }
+    const trust::Decision& d = j.d;
     if (d.verdict.allowed) {
-        modules::add(b, size, d.verdict.trust, d.facts.path, d.facts.identity_known ? &d.facts.identity : nullptr);
-        report_inventory(d);
-        return true;
-    }
-    deny_module(d, d.verdict.reason, "map");
-    if (!config::closes(config::Module::module_trust)) {
-        modules::add(b, size, trust::Trust::unknown, d.facts.path);
-        return true;
+        if (admit(d) && (j.clean() || !integrity::refuse_foreign(b, d, j.origin, j.where, "map"))) {
+            modules::add(b, size, d.verdict.trust, d.facts.path, d.facts.identity_known ? &d.facts.identity : nullptr);
+            return true;
+        }
+    } else {
+        deny_module(d, d.verdict.reason, "map");
+        if (!config::closes(config::Module::module_trust)) {
+            modules::add(b, size, trust::Trust::unknown, d.facts.path);
+            return true;
+        }
     }
     modules::remove(b);  // the caller unmaps the view
     return false;
 }
 
-void on_view_unmapped(void* base) { modules::remove(reinterpret_cast<std::uintptr_t>(base)); }
+void on_view_unmapped(void* base, std::uint64_t serial) {
+    modules::remove_if(reinterpret_cast<std::uintptr_t>(base), serial);
+}
 
 void register_loader_notifications() {
     const auto& a = nt::api();
     if (a.LdrRegisterDllNotification) a.LdrRegisterDllNotification(0, &on_loader_event, nullptr, &g_cookie);
 }
 
-trust::Decision decide_loaded_module(std::uintptr_t base, std::size_t, const std::wstring& peb_name) {
+trust::Decision decide_loaded_module(std::uintptr_t base, std::size_t, const std::wstring& peb_name, HANDLE* judged) {
     std::wstring path = win::mapped_file_name(reinterpret_cast<void*>(base));
     if (path.empty()) path = peb_name;
-    return trust::decide_path(path);
+    return trust::decide_path(path, judged);
 }
 
 void deny_module(const trust::Decision& d, config::Reason reason, const char* phase) {

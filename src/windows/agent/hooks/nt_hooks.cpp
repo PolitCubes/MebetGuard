@@ -7,15 +7,19 @@
 #include <detours.h>
 
 #include <cstring>
+#include <cwchar>
 #include <vector>
 
+#include "config.hpp"
 #include "core/exec_table.hpp"
 #include "core/guard.hpp"
 #include "core/module_table.hpp"
 #include "core/watchdog.hpp"
+#include "core/win_util.hpp"
 #include "hooks/exec_guard.hpp"
 #include "hooks/load_gate.hpp"
 #include "strings.hpp"
+#include "trust/file_identity.hpp"
 
 // The CRT's index of this module's implicit TLS block (tlssup).
 extern "C" unsigned long _tls_index;
@@ -35,6 +39,57 @@ nt::NtCreateSectionExFn real_NtCreateSectionEx = nullptr;
 nt::NtMapViewOfSectionExFn real_NtMapViewOfSectionEx = nullptr;
 nt::NtUnmapViewOfSectionExFn real_NtUnmapViewOfSectionEx = nullptr;
 nt::NtAllocateVirtualMemoryExFn real_NtAllocateVirtualMemoryEx = nullptr;
+
+// Test builds: MEBET_TEST_UNMAP_DELAY_MS=<ms> holds back the unmap of a judged library's view (the
+// loader unloading it) for that long. The image then stays mapped after the loader has announced the
+// unload and dropped it from its list — the window a thread descheduled between the notification and its
+// unmap leaves on a busy machine, made long and certain (e2e unload_window): the record, which lives as
+// long as the view, must carry the image through it. Not the guard's own resource views (unknown trust).
+// Read once at install; release builds never read it (config::kTestBuild in the condition itself).
+DWORD g_test_unmap_delay_ms = 0;
+
+// Test builds: MEBET_TEST_BLIND_IMAGE=<file name> makes the section and view hooks look away from images
+// of a file with that name — neither judged nor recorded: to the guard, what an image mapped past its
+// hooks is (a direct system call, a view another process mapped). The sweep must find it and judge it by
+// its file (e2e image_past_hooks, image_past_hooks_trusted). Read once at install; release builds never
+// read it.
+std::wstring* g_test_blind_image = nullptr;
+
+bool test_blind(const std::wstring& path) {
+    return config::kTestBuild && g_test_blind_image && iequals_ascii(win::file_name_of(path), *g_test_blind_image);
+}
+
+// Test builds: MEBET_TEST_BLIND_PATCH (any value), with MEBET_TEST_BLIND_IMAGE: the image the hooks look
+// away from also gets 32 bytes of its code changed as it is mapped — the last bytes of the last page of
+// its first code section, past the end of the code, where nothing runs. To the guard: an image that came
+// past its hooks and does not hold the code of the allowed file it is mapped from. The sweep must not
+// record it on the file's verdict alone (e2e image_past_hooks_not_file). Read once at install; release
+// builds never read it.
+bool g_test_blind_patch = false;
+
+// In a function of its own: structured exception handling cannot share one with objects that have
+// destructors.
+void test_patch_blind(void* base, nt::NtProtectVirtualMemoryFn protect) {
+    __try {
+        const auto b = reinterpret_cast<std::uintptr_t>(base);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(b);
+        const auto* nth = reinterpret_cast<const IMAGE_NT_HEADERS*>(b + static_cast<std::uintptr_t>(dos->e_lfanew));
+        const IMAGE_SECTION_HEADER* s = IMAGE_FIRST_SECTION(nth);
+        for (WORD i = 0; i < nth->FileHeader.NumberOfSections; ++i, ++s) {
+            if (!(s->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+            const std::uintptr_t end = b + ((std::uintptr_t{s->VirtualAddress} + s->Misc.VirtualSize + 0xFFF) & ~std::uintptr_t{0xFFF});
+            auto* at = reinterpret_cast<unsigned char*>(end - 32);
+            PVOID page = at;
+            SIZE_T n = 32;
+            ULONG old = 0;
+            if (!nt::ok(protect(nt::current_process(), &page, &n, PAGE_EXECUTE_READWRITE, &old))) return;
+            for (int k = 0; k < 32; ++k) at[k] ^= 0x5A;
+            protect(nt::current_process(), &page, &n, old, &old);
+            return;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
 
 // Canary tokens: an argument pointer only the self-check passes (ТЗ §7 «канарейка»).
 // With our hook in place the call never reaches the kernel; without it the kernel sees
@@ -106,6 +161,7 @@ NTSTATUS create_section(PHANDLE section, ULONG allocation, HANDLE file, Real rea
     if (!image_attributes(allocation) || !file || guard::shutting_down() || gate::own_read_on_this_thread()) {
         return real();  // fast path
     }
+    if (config::kTestBuild && g_test_blind_image && test_blind(trust::final_path(file))) return real();
     if (!gate::on_image_section(file)) return kAccessDenied;
     const NTSTATUS s = real();
     if (nt::ok(s) && section) gate::on_section_created(*section);
@@ -197,6 +253,12 @@ NTSTATUS map_view(const char* operation, HANDLE section, HANDLE process, PVOID* 
         return s;
     }
     if (k == View::code_image) {
+        if (config::kTestBuild && g_test_blind_image && test_blind(win::mapped_file_name(lbase))) {
+            if (g_test_blind_patch) test_patch_blind(lbase, real_NtProtectVirtualMemory);
+            exec::op_end(op);  // see g_test_blind_image: mapped, and neither judged nor recorded
+            give_back(out_base, out_size);
+            return s;
+        }
         // A trusted view is recorded as a module; a handle we cannot prove is the game's own may not
         // plant one, so an image on such a handle is taken back rather than recorded.
         if (!confirmed || !gate::on_image_view(section, lbase, lsize)) {
@@ -246,20 +308,26 @@ NTSTATUS NTAPI hook_NtMapViewOfSectionEx(HANDLE section, HANDLE process, PVOID* 
 template <typename Real>
 NTSTATUS unmap_view(HANDLE process, PVOID base, Real real) {
     if (tls_ready()) watchdog::check_from_hook();
-    if (guard::shutting_down() || !base) return real();
+    if (guard::shutting_down() || !base || !execguard::is_current_process(process)) return real();
     const auto addr = reinterpret_cast<std::uintptr_t>(base);
-    // The kernel takes any address inside the view, so the module is found by range and
-    // forgotten by its own base: forgotten by the address the caller passed, a view unmapped
-    // through an address in its middle stayed in the table with its trust.
+    // The kernel takes any address inside the view, so the module is found by range — and its record as
+    // it is now, before the unmap, is the one forgotten after it (module_table.hpp: a record lives as
+    // long as its view). By the address the caller passed, a view unmapped through an address in its
+    // middle stayed in the table with its trust; by the base alone, the record of a new image another
+    // thread mapped there between the real unmap and this went instead.
     std::uintptr_t module_base = 0;
-    const bool is_module = modules::find(addr, nullptr, &module_base);
-    if ((!is_module && !exec::find(addr)) || !execguard::is_current_process(process)) return real();
+    modules::Record rec{};
+    const bool is_module = modules::find(addr, nullptr, &module_base) && modules::record_at(module_base, &rec);
+    if (config::kTestBuild && g_test_unmap_delay_ms && is_module && rec.trust != trust::Trust::unknown &&
+        module_base == addr)
+        Sleep(g_test_unmap_delay_ms);  // see g_test_unmap_delay_ms
+    if (!is_module && !exec::find(addr)) return real();
     std::uintptr_t begin = 0, end = 0;
     const bool range = execguard::allocation_range(addr, &begin, &end);
     const NTSTATUS s = real();
     if (nt::ok(s)) {
         if (range) exec::forget(begin, end);
-        if (is_module) gate::on_view_unmapped(reinterpret_cast<void*>(module_base));
+        if (is_module) gate::on_view_unmapped(reinterpret_cast<void*>(module_base), rec.serial);
     }
     return s;
 }
@@ -444,6 +512,13 @@ void allow_trampoline_regions() {
 }  // namespace
 
 bool install(std::string* failed) {
+    if (config::kTestBuild) {
+        const std::wstring delay = win::env(L"MEBET_TEST_UNMAP_DELAY_MS");
+        g_test_unmap_delay_ms = delay.empty() ? 0 : static_cast<DWORD>(std::wcstoul(delay.c_str(), nullptr, 10));
+        const std::wstring blind = win::env(L"MEBET_TEST_BLIND_IMAGE");
+        if (!blind.empty()) g_test_blind_image = new std::wstring(blind);
+        g_test_blind_patch = !win::env(L"MEBET_TEST_BLIND_PATCH").empty();
+    }
     const auto& a = nt::api();
     real_NtCreateSection = a.NtCreateSection;
     real_NtMapViewOfSection = a.NtMapViewOfSection;

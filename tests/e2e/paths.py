@@ -5,8 +5,18 @@ C:\\Users\\Иван\\AppData\\Roaming\\.politcubes or D:\\Игры\\Мой кл�
 
 relocate() puts the guard (a copy of its own two files), the game Java (a real copy: a junction
 would hide the name from the guard) and the work dir — the client dir: the working directory, -cp,
-the marker agent, the unsigned native — into folders named by the variant, and every selected
-scenario then runs from there, without the guard and through it, with the usual oracle.
+the marker agent, the unsigned native — into folders named by the variant, and the scenarios of
+SCENARIOS then run from there, without the guard and through it, with the usual oracle.
+
+SCENARIOS: the ones a folder's name can change — those that start the guard and the JVM from these
+folders and hand them paths: the guard's own library (its path, up to 254 characters), JAVA_HOME
+(compared as Windows compares, 8.3 names, the other case), the JDK's libraries the load gate judges
+by their path, the client's classes, agents and unsigned native, what is preloaded on Linux. An
+injection from another program (by pid), a DACL, an APC, a patch in memory or an attack on the guard
+itself does the same in any folder: running them again here only repeated the plain run — every
+scenario, in every variant, ten jobs of 5-9 minutes. Deselected here, not by -k in CI, so a local
+--paths run is the same.
+
 
 Variants (every OS):
   cyrillic  — "Игра Тест".
@@ -45,6 +55,22 @@ import shutil
 from pathlib import Path
 
 VARIANTS = ("cyrillic", "specials", "beyond", "ukrainian", "latin")
+# The scenarios a folder's name can change (see above); every other one is deselected under --paths.
+SCENARIOS = frozenset({
+    "clean_launch",          # the guard, the JVM and the client start from the folders
+    "trusted_native_load",   # a JDK library judged by its path inside JAVA_HOME
+    "ffm_benign",            # JDK libraries through FFM, by path
+    "native_load_churn",     # JDK libraries loaded and unloaded, judged again by path every time
+    "resource_read_unsigned",  # an unsigned file of the client folder mapped as data
+    "module_trust_load",     # the unsigned native in the client folder: still refused
+    "jvm_agent_module",      # the JDK's instrument.dll from the Java folder: still refused
+    "ex_image_map",          # an image mapped from the client folder past the loader
+    "jvm_agents_javaagent",  # -javaagent:<jar in the client folder>
+    "jvm_agents_agentpath",  # -agentpath:<library in the client folder>
+    "env_hardening_jto",     # JAVA_TOOL_OPTIONS naming files in these folders
+    "env_hardening_jdk",     # JDK_JAVA_OPTIONS likewise
+    "preload_foreign",       # Linux: LD_PRELOAD of a library in the client folder
+})
 CYRILLIC = "Игра Тест"
 UKRAINIAN = "Ґанок Їжак Єнот іграшка"
 LATIN = "Größe Straße Äpfel Übung ñandú Canción ¿Qué tal ¡Sí"

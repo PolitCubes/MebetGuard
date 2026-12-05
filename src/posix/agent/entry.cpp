@@ -70,7 +70,7 @@ const char* arch() {
     ev.tags.emplace_back("exit_code", std::to_string(d.exit_code));
     std::fprintf(stderr, "[Mebet] closed: %s (code %d) %s\n", d.id, d.exit_code, detail.c_str());
     std::fflush(stderr);
-    report::Reporter::instance().send_now(std::move(ev), config::opt::close_report_wait_ms);
+    report::Reporter::instance().send_now(std::move(ev), config::opt().close_report_wait_ms);
     _exit(d.exit_code);
 }
 
@@ -214,7 +214,7 @@ void report_libraries() {
 void check_agent_args(const jvmargs::Inspection& in, std::vector<int>& remove) {
     for (const auto& f : in.findings) {
         if (f.kind == jvmargs::Kind::unlisted) {
-            // An option config/jvm_options.json does not allow. Only its name goes out: the value
+            // An option the mode's jvm_options.json does not allow. Only its name goes out: the value
             // may be a path with the user's name in it.
             report::Event ev;
             ev.type = "close.jvm_option";
@@ -309,12 +309,17 @@ MEBET_EXPORT int MEBET_CALL MebetGuardMain(const BootInfo* boot) {
         return run_jli(boot->argc, boot->argv);
     }
 
+    // The mode the wrapper decided on, before anything here reads a level or a list.
+    if (boot->mode >= static_cast<std::uint32_t>(config::Mode::count_)) return 200;
+    config::set_mode(static_cast<config::Mode>(boot->mode));
+
     std::vector<std::string> argv;
     for (int i = 0; i < boot->argc; ++i) argv.emplace_back(boot->argv[i] ? boot->argv[i] : "");
     jvmargs::Inspection in = jvmargs::inspect(argv);
     report::Reporter::instance().configure(in.reports_enabled, in.errors_enabled);
     auto& r = report::Reporter::instance();
     r.set_tag("guard_version", config::kVersion);
+    r.set_tag("mode", config::active().id);
     r.set_tag("arch", arch());
     utsname u{};
     if (uname(&u) == 0) {

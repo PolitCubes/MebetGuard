@@ -287,7 +287,7 @@ void check_agent_args(Context& ctx) {
     std::vector<int> remove;
     for (const auto& f : ctx.args.findings) {
         if (f.kind == jvmargs::Kind::unlisted) {
-            // An option config/jvm_options.json does not allow (ТЗ §4: unknown — close). The name
+            // An option the mode's jvm_options.json does not allow (ТЗ §4: unknown — close). The name
             // groups the issue; the whole argument goes in anonymized, its value may be a path.
             if (!config::enabled(config::Module::jvm_options)) continue;
             report::Event ev = event("close.jvm_option", "Closed: Java option outside the allowed list: ");

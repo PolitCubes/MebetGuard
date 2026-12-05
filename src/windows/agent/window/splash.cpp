@@ -84,8 +84,8 @@ LRESULT CALLBACK splash_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
             if (!s) break;
             const std::uint64_t now = win::now_ms();
             const std::uint64_t elapsed = now - s->shown_at;
-            const unsigned fade = config::opt::splash_fade_ms ? config::opt::splash_fade_ms : 1;
-            const bool may_hide = (g_game_shown.load() && elapsed >= config::opt::splash_min_ms) || elapsed >= kMaxLifetimeMs;
+            const unsigned fade = config::opt().splash_fade_ms ? config::opt().splash_fade_ms : 1;
+            const bool may_hide = (g_game_shown.load() && elapsed >= config::opt().splash_min_ms) || elapsed >= kMaxLifetimeMs;
             if (g_hide.load()) {
                 DestroyWindow(hwnd);
                 return 0;

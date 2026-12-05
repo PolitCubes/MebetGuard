@@ -39,6 +39,6 @@ linking independent modules such as this agent.
 
 ## Root certificates
 
-`config/roots/*.pem` are public root CA certificates exported from the Windows trusted
+`config/common/allow/roots/*.pem` are public root CA certificates exported from the Windows trusted
 root store. They are public data, embedded so that chains can be built on Windows 7
 without root updates.

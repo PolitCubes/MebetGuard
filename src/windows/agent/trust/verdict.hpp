@@ -15,7 +15,7 @@ enum class Trust : unsigned char {
     os,         // Microsoft: Windows components, Microsoft runtimes (rule, not a list entry)
     known_dll,  // mapped from \KnownDlls — created by the system at boot
     java,       // our Java (Liberica, publisher BELLSOFT)
-    publisher,  // trusted publisher from config/publishers.json
+    publisher,  // trusted publisher from allow/publishers.json (config/common or the mode's)
     whql,       // WHQL-only file inside the active display driver folder
     hash,       // game / mod native library, by SHA-256
     self,       // the agent itself
@@ -27,7 +27,7 @@ const char* trust_name(Trust t);
 struct Verdict {
     bool allowed = false;
     Trust trust = Trust::unknown;
-    int publisher = -1;  // index into config::kPublishers when trust == publisher/java
+    int publisher = -1;  // index into config::trust().publishers when trust == publisher/java
     config::Reason reason = config::Reason::untrusted_module;  // when !allowed
     std::string rule;     // short name of the deciding rule, for the report card
     std::string matched;  // matched list entry, or empty

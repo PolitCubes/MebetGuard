@@ -35,6 +35,12 @@ bool identity_of(HANDLE file, FileIdentity& out);
 // DOS path of an open file, from the kernel (GetFinalPathNameByHandleW), without "\\?\".
 std::wstring final_path(HANDLE file);
 
+// The device of the volume an open file lies on, as the kernel names it, with the backslash that ends
+// the name ("\Device\HarddiskVolume3\"); empty when the kernel does not say. It tells one volume from
+// another where a serial number does not: the number is written on a volume by whoever formats it, a
+// device is one volume for as long as that volume is there.
+std::wstring volume_device(HANDLE file);
+
 // Opens a file for reading; shares everything so that a check never blocks another program.
 HANDLE open_read(const std::wstring& path);
 

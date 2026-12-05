@@ -55,6 +55,7 @@ void gpu(std::string& vendor, std::string& driver) {
 void init() {
     auto& r = report::Reporter::instance();
     r.set_tag("guard_version", config::kVersion);
+    r.set_tag("mode", config::active().id);
     r.set_tag("arch", arch());
     if (win::is_wow64()) r.set_tag("wow64", "yes");
     const auto& v = win::os_version();

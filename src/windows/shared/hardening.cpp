@@ -17,6 +17,10 @@ constexpr int kProcessExtensionPointDisablePolicy = 6;
 struct ExtensionPointDisablePolicy {
     DWORD Flags;  // bit 0: DisableExtensionPoints
 };
+constexpr int kProcessSignaturePolicy = 8;
+struct BinarySignaturePolicy {
+    DWORD Flags;  // bit 0: MicrosoftSignedOnly
+};
 
 using SetDefaultDllDirectoriesFn = BOOL(WINAPI*)(DWORD);
 using SetProcessMitigationPolicyFn = BOOL(WINAPI*)(int, PVOID, SIZE_T);
@@ -111,7 +115,7 @@ void harden_process(BootInfo& boot) {
         set_var("VK_LOADER_LAYERS_DISABLE", kVulkanLayersDisable);
         set_var("VK_LOADER_LAYERS_ALLOW", kVulkanLayersAllow);
         boot.hardening |= kBootEnvCleared | kBootVulkanFiltered;
-        if (config::opt::nvidia_shim_mccompat) set_var(kShimMcCompatName, kShimMcCompatValue);
+        if (config::opt().nvidia_shim_mccompat) set_var(kShimMcCompatName, kShimMcCompatValue);
     }
 }
 
@@ -121,6 +125,21 @@ bool extension_points_disabled() {
     ExtensionPointDisablePolicy p{0};
     if (!get_policy(GetCurrentProcess(), kProcessExtensionPointDisablePolicy, &p, sizeof(p))) return false;
     return (p.Flags & 1) != 0;
+}
+
+// The first stage is the process that creates the game: until it lets the game run, it holds every
+// right on it. Its whole work is done with Windows' own libraries, so from here on it loads none that
+// Microsoft did not sign — Windows itself brings a library into whoever calls CreateProcess
+// (AppCertDlls), and that library would sit next to the game's handle. The policy is Windows 10's; an
+// older Windows refuses it and the stage goes on as it is. The game cannot live by this rule (Java, the
+// GPU driver and the mods are not Microsoft's): there the agent's own gate judges every library. A
+// process does not pass the rule on to the processes it starts.
+bool only_system_libraries() {
+    if (!config::enabled(config::Module::extension_point_disable)) return false;
+    auto set_policy = reinterpret_cast<SetProcessMitigationPolicyFn>(kernel32_proc("SetProcessMitigationPolicy"));
+    if (!set_policy) return false;
+    BinarySignaturePolicy p{1};
+    return set_policy(kProcessSignaturePolicy, &p, sizeof(p)) != FALSE;
 }
 
 
@@ -149,79 +168,56 @@ T ntdll_proc(const char* name) {
     return reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), name)));
 }
 
-// A protected DACL in `sd` (pointing into `acl_buf`): the user gets `user_rights`, OWNER RIGHTS (S-1-3-4)
-// READ_CONTROL only — the owner does not keep the implicit WRITE_DAC to give itself the rest back.
-bool build_sd(PSID user, ACCESS_MASK user_rights, SECURITY_DESCRIPTOR& sd, unsigned char (&acl_buf)[512]) {
+bool set_dacl(HANDLE object, PSID user, ACCESS_MASK user_rights) {
     const auto length_sid = ntdll_proc<RtlLengthSidFn>("RtlLengthSid");
     const auto create_acl = ntdll_proc<RtlCreateAclFn>("RtlCreateAcl");
     const auto add_ace = ntdll_proc<RtlAddAccessAllowedAceFn>("RtlAddAccessAllowedAce");
     const auto create_sd = ntdll_proc<RtlCreateSecurityDescriptorFn>("RtlCreateSecurityDescriptor");
     const auto set_sd_dacl = ntdll_proc<RtlSetDaclSecurityDescriptorFn>("RtlSetDaclSecurityDescriptor");
     const auto set_control = ntdll_proc<RtlSetControlSecurityDescriptorFn>("RtlSetControlSecurityDescriptor");
-    if (!length_sid || !create_acl || !add_ace || !create_sd || !set_sd_dacl || !set_control) return false;
-    static struct {
+    const auto set_security = ntdll_proc<NtSetSecurityObjectFn2>("NtSetSecurityObject");
+    if (!length_sid || !create_acl || !add_ace || !create_sd || !set_sd_dacl || !set_control || !set_security)
+        return false;
+    // OWNER RIGHTS (S-1-3-4): the owner keeps only READ_CONTROL, not the implicit WRITE_DAC.
+    struct {
         BYTE revision = 1, count = 1;
         BYTE authority[6] = {0, 0, 0, 0, 0, 3};
         DWORD sub = 4;
     } owner_rights;
     PSID owner = &owner_rights;
+    alignas(8) unsigned char acl_buf[512];
     const ULONG size = sizeof(ACL) + 2 * sizeof(ACCESS_ALLOWED_ACE) + length_sid(user) + length_sid(owner);
     if (size > sizeof(acl_buf)) return false;
     auto* acl = reinterpret_cast<PACL>(acl_buf);
+    SECURITY_DESCRIPTOR sd{};
     return nt::ok(create_acl(acl, size, ACL_REVISION)) && nt::ok(add_ace(acl, ACL_REVISION, user_rights, user)) &&
            nt::ok(add_ace(acl, ACL_REVISION, READ_CONTROL, owner)) &&
            nt::ok(create_sd(&sd, SECURITY_DESCRIPTOR_REVISION)) && nt::ok(set_sd_dacl(&sd, TRUE, acl, FALSE)) &&
-           nt::ok(set_control(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED));
-}
-
-bool set_dacl(HANDLE object, PSID user, ACCESS_MASK user_rights) {
-    const auto set_security = ntdll_proc<NtSetSecurityObjectFn2>("NtSetSecurityObject");
-    alignas(8) unsigned char acl_buf[512];
-    SECURITY_DESCRIPTOR sd{};
-    return set_security && build_sd(user, user_rights, sd, acl_buf) &&
+           nt::ok(set_control(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)) &&
            nt::ok(set_security(object, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, &sd));
 }
-
-// The user's SID, into `buf` (a TOKEN_USER); nullptr when it cannot be read.
-PSID token_user(unsigned char (&buf)[256]) {
-    const auto open_token = ntdll_proc<NtOpenProcessTokenFn>("NtOpenProcessToken");
-    const auto query_token = ntdll_proc<NtQueryInformationTokenFn>("NtQueryInformationToken");
-    const auto close = ntdll_proc<NtCloseFn>("NtClose");
-    if (!open_token || !query_token || !close) return nullptr;
-    HANDLE token = nullptr;
-    if (!nt::ok(open_token(nt::current_process(), TOKEN_QUERY, &token))) return nullptr;
-    ULONG got = 0;
-    const bool have = nt::ok(query_token(token, 1 /* TokenUser */, buf, sizeof(buf), &got));
-    close(token);
-    return have ? reinterpret_cast<TOKEN_USER*>(buf)->User.Sid : nullptr;
-}
-
-// As the agent's (process/dacl.cpp): OBS opens the game with QUERY_INFORMATION | SYNCHRONIZE, Task
-// Manager needs TERMINATE. No memory rights, no thread rights.
-constexpr ACCESS_MASK kProcessRights =
-    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE;
-constexpr ACCESS_MASK kThreadRights = THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
 
 }  // namespace
 
 void protect_process_early() {
     if (!config::enabled(config::Module::process_dacl)) return;
+    const auto open_token = ntdll_proc<NtOpenProcessTokenFn>("NtOpenProcessToken");
+    const auto query_token = ntdll_proc<NtQueryInformationTokenFn>("NtQueryInformationToken");
+    const auto close = ntdll_proc<NtCloseFn>("NtClose");
+    if (!open_token || !query_token || !close) return;
+    HANDLE token = nullptr;
+    if (!nt::ok(open_token(nt::current_process(), TOKEN_QUERY, &token))) return;
     alignas(8) unsigned char buf[256];
-    const PSID user = token_user(buf);
-    if (!user) return;
-    set_dacl(nt::current_process(), user, kProcessRights);
-    // The main thread too, with the very DACL the agent gives every thread at step 6: until then a
-    // program of the user's could open it to move its context or queue it APCs, and keep that handle.
-    // The pseudo-handle has every right on the thread whatever its DACL; the agent then finds this
-    // thread already done (its own NtGetNextThread asking WRITE_DAC is refused, and nothing is lost).
-    set_dacl(nt::current_thread(), user, kThreadRights);
-}
-
-bool game_security(GameSecurity& out) {
-    if (!config::enabled(config::Module::process_dacl)) return false;
-    const PSID user = token_user(out.user);
-    return user && build_sd(user, kProcessRights, out.process, out.process_acl) &&
-           build_sd(user, kThreadRights, out.thread, out.thread_acl);
+    ULONG got = 0;
+    const bool have = nt::ok(query_token(token, 1 /* TokenUser */, buf, sizeof(buf), &got));
+    close(token);
+    if (!have) return;
+    PSID user = reinterpret_cast<TOKEN_USER*>(buf)->User.Sid;
+    // As the agent's (process/dacl.cpp): OBS opens the game with QUERY_INFORMATION | SYNCHRONIZE, Task
+    // Manager needs TERMINATE. No memory rights, no thread rights. Not the main thread here: its DACL
+    // would take WRITE_DAC from the agent too, which sets every thread's DACL itself at step 6.
+    set_dacl(nt::current_process(), user,
+             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE);
 }
 
 }  // namespace mebet::win

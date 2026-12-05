@@ -206,7 +206,7 @@ std::uint32_t pinned_mask_of(PCCERT_CHAIN_CONTEXT chain) {
     return mask;
 }
 
-// Chain engine whose only anchors are the roots pinned in config/roots.json. Used when
+// Chain engine whose only anchors are the roots pinned in config/common/allow/roots.json. Used when
 // the system store does not know a root (Windows 7 without root updates, ТЗ §6).
 HCERTCHAINENGINE pinned_engine() {
     static HCERTCHAINENGINE engine = [] {

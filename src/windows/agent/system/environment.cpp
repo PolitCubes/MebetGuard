@@ -231,7 +231,7 @@ void check_dev_mode() {
     const bool test_sign = ci_ok && (o & nt::kCiTestSign);
     const bool debug_mode = ci_ok && (o & nt::kCiDebugModeEnabled);
     // ТЗ §8: on 32-bit Windows the default of 0x01 is not measured yet; the rule waits.
-    const bool require_ci = !win::is_native_x86_os() || config::opt::devmode_require_ci_on_x86;
+    const bool require_ci = !win::is_native_x86_os() || config::opt().devmode_require_ci_on_x86;
     const bool ci_off = ci_ok && require_ci && !(o & nt::kCiEnabled);
     if (!(test_sign || debug_mode || ci_off || kd_enabled || kd_present)) return;
 
@@ -294,7 +294,7 @@ void check_virtual_machine() {
             close = second_sign;
         } else {
             cls = "hyperv_guest";
-            close = config::opt::vm_close_hyperv_guest && second_sign;
+            close = config::opt().vm_close_hyperv_guest && second_sign;
         }
     } else {
         cls = "unknown_hypervisor";

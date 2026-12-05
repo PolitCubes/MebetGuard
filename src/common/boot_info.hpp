@@ -20,7 +20,7 @@
 
 namespace mebet {
 
-inline constexpr std::uint32_t kBootInfoVersion = 1;
+inline constexpr std::uint32_t kBootInfoVersion = 2;
 inline constexpr unsigned kMaxClearedEnv = 32;
 
 // What step 1 of the wrapper achieved (bit flags).
@@ -44,6 +44,9 @@ struct BootInfo {
     int argc;            // POSIX: argv of main(); Windows: 0 (the agent reads GetCommandLine via JLI)
     char** argv;
     const char* exe_path;  // UTF-8 path of the wrapper
+    // The mode the wrapper decided on (config::Mode, config.hpp): which program this process guards. The
+    // agent works in the same one — the two never decide it separately.
+    std::uint32_t mode;
 };
 
 using MebetGuardMainFn = int(MEBET_CALL*)(const BootInfo* boot);
